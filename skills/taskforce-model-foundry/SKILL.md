@@ -44,6 +44,16 @@ license: MIT
    evaluation as a failed deliverable; diagnose it instead of weakening gates
    after seeing results. Finish with the report path, metrics, and gate verdict.
 
+   A failed quality gate does not by itself prove a shortage of usable data.
+   Before declaring the whole objective blocked, inventory separately: (a)
+   already-provenanced data and checkpoints that can support a bounded
+   single-variable candidate, (b) newly proposed data that still needs
+   provenance/independent review, and (c) genuine resource or evaluation
+   blockers. Scope each gate to its own input: missing review for new examples
+   forbids using those examples, not every trial on unchanged approved data.
+   Freeze the hypothesis and budget for any new trial; do not mistake reused
+   development suites for an untouched acceptance holdout.
+
 7. Export only a passing job, preferably pinning its reviewed evaluation report.
    Verify `checksums.txt` from the bundle directory. HF/PEFT exports include adapter
    bytes but reference the local base model: record its identity and availability.

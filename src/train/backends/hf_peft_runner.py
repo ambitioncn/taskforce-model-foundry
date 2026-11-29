@@ -32,6 +32,23 @@ def emit(payload):
     sys.stdout.flush()
 
 
+def write_training_progress(out_dir, step, max_steps, checkpoint_step=0):
+    """Publish small, atomic progress independent of buffered trainer stdout."""
+    payload = {
+        "format": "tmf-train-progress-v1",
+        "step": int(step),
+        "maxSteps": int(max_steps),
+        "checkpointStep": int(checkpoint_step),
+        "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    target = os.path.join(out_dir, "train-progress.json")
+    temporary = f"{target}.tmp-{os.getpid()}-{time.time_ns()}"
+    with open(temporary, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+        fh.write("\n")
+    os.replace(temporary, target)
+
+
 def apply_limits(spec):
     applied = {}
     mem_mb = spec.get("maxMemoryMb")
@@ -206,17 +223,28 @@ def op_train(spec):
     max_seconds = budget.get("maxSeconds")
     stop_state = {"reason": None}
 
+    out_dir = spec["outDir"]
+    os.makedirs(out_dir, exist_ok=True)
+    max_steps = int(budget.get("maxSteps", 20))
+    resume = spec.get("resumeFrom")
+    checkpoint_step = int(os.path.basename(resume).removeprefix("checkpoint-")) if resume else 0
+
     class BudgetCallback(TrainerCallback):
         """Cooperative stop: checked between steps, never mid-kernel."""
 
         def on_step_end(self, args, state, control, **kwargs):
+            write_training_progress(out_dir, state.global_step, max_steps, checkpoint_step)
             if max_seconds and (time.time() - started) > float(max_seconds):
                 stop_state["reason"] = "time_budget"
                 control.should_training_stop = True
             return control
 
-    out_dir = spec["outDir"]
-    os.makedirs(out_dir, exist_ok=True)
+        def on_save(self, args, state, control, **kwargs):
+            nonlocal checkpoint_step
+            checkpoint_step = int(state.global_step)
+            write_training_progress(out_dir, state.global_step, max_steps, checkpoint_step)
+            return control
+
     save_steps = int(budget.get("checkpointEvery", 0) or 0)
     args_kwargs = dict(
         output_dir=out_dir,
@@ -268,7 +296,6 @@ def op_train(spec):
     trainer = Trainer(model=model, args=args, train_dataset=ds, data_collator=collator, callbacks=[BudgetCallback()])
 
     before = trainable_snapshot(model, torch)
-    resume = spec.get("resumeFrom")
     result = trainer.train(resume_from_checkpoint=resume if resume else None)
     after = trainable_snapshot(model, torch)
 

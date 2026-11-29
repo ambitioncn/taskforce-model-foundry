@@ -1,5 +1,5 @@
 // Durable CLI/host training request, outside the caller's process lifetime.
-import { mkdir } from 'node:fs/promises';
+import { mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../config.mjs';
@@ -14,7 +14,28 @@ async function location({ baseDir, configFile, jobId, requestId }) {
   const { file, config } = await loadConfig({ file: configFile, baseDir });
   const root = path.join(config.runRootAbsolute, requireJobId(jobId), 'background-training');
   const dir = path.join(root, requestId);
-  return { file, root, dir, statusFile: path.join(dir, 'status.json') };
+  return { file, root, dir, statusFile: path.join(dir, 'status.json'),
+    progressFile: path.join(config.runRootAbsolute, jobId, 'model', 'train-progress.json') };
+}
+
+async function liveProgress(loc, status) {
+  if (!status.startedAt || status.state === 'queued') return null;
+  try {
+    const metadata = await stat(loc.progressFile);
+    if (metadata.mtimeMs < Date.parse(status.startedAt)) return null;
+    const progress = await readJsonIfExists(loc.progressFile);
+    if (progress?.format !== 'tmf-train-progress-v1' ||
+        !Number.isSafeInteger(progress.step) || progress.step < 0 ||
+        !Number.isSafeInteger(progress.maxSteps) || progress.maxSteps < 1 ||
+        progress.step > progress.maxSteps ||
+        !Number.isSafeInteger(progress.checkpointStep) ||
+        progress.checkpointStep < 0 || progress.checkpointStep > progress.step) return null;
+    return { step: progress.step, maxSteps: progress.maxSteps,
+      checkpointStep: progress.checkpointStep, updatedAt: progress.updatedAt };
+  } catch (err) {
+    if (err.code === 'ENOENT' || err instanceof SyntaxError) return null;
+    throw err;
+  }
 }
 
 export async function startBackgroundTraining({
@@ -117,7 +138,8 @@ export async function backgroundTrainingStatus({ baseDir, configFile, jobId, req
       }
     }
   }
-  return { ...withLaunch, statusFile: loc.statusFile };
+  const progress = await liveProgress(loc, status);
+  return { ...withLaunch, statusFile: loc.statusFile, ...(progress ? { progress } : {}) };
 }
 
 export async function cancelBackgroundTraining({ baseDir, configFile, jobId, requestId }) {

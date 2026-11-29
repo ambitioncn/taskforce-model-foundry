@@ -49,6 +49,25 @@ test('background training deduplicates, persists and exposes a stable receipt', 
   assert.equal(final.jobState, 'succeeded');
   assert.ok(final.checkpoint);
   assert.ok(final.logFile);
+  // The HF runner publishes this sidecar per step. A status read must expose
+  // current-attempt progress, but not stale progress after a retry/termination.
+  const savedStatus = JSON.parse(await fs.readFile(first.statusFile, 'utf8'));
+  const progressFile = path.join(dir, '.tmf-run', jobId, 'model', 'train-progress.json');
+  const running = { ...savedStatus, state: 'running', pid: process.pid,
+    startedAt: new Date(Date.now() - 1000).toISOString() };
+  await fs.writeFile(first.statusFile, JSON.stringify(running));
+  await fs.writeFile(progressFile, JSON.stringify({ format: 'tmf-train-progress-v1',
+    step: 3, maxSteps: 8, checkpointStep: 2, updatedAt: new Date().toISOString() }));
+  let observed = await backgroundTrainingStatus({ baseDir: dir, configFile, jobId, requestId: first.requestId });
+  assert.deepEqual(observed.progress, { step: 3, maxSteps: 8, checkpointStep: 2,
+    updatedAt: observed.progress.updatedAt });
+  await fs.utimes(progressFile, new Date(0), new Date(0));
+  observed = await backgroundTrainingStatus({ baseDir: dir, configFile, jobId, requestId: first.requestId });
+  assert.equal(observed.progress, undefined, 'a prior attempt cannot masquerade as live progress');
+  await fs.writeFile(first.statusFile, JSON.stringify(savedStatus));
+  await fs.utimes(progressFile, new Date(), new Date());
+  observed = await backgroundTrainingStatus({ baseDir: dir, configFile, jobId, requestId: first.requestId });
+  assert.equal(observed.progress?.step, 3, 'terminal receipt retains the final observed step');
   const resumeVariant = await startBackgroundTraining({ baseDir: dir, configFile, jobId, resumeCancelled: true });
   assert.equal(resumeVariant.requestId, first.requestId, 'resume-cancelled is an attempt option, not a second job owner');
   assert.equal(resumeVariant.attempt, 1);

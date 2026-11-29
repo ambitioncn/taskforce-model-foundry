@@ -115,6 +115,16 @@ changed config/device needs a new job ID. On Linux a user systemd unit
 keeps the worker outside the calling CLI or Gateway process; a direct detached
 fallback is reported as `restartDurable: false`. HF evaluation scores holdout,
 generates predictions and scores validation in one model load per side.
+For HF/PEFT training, `tmf train-status <job> <requestId> --json` includes
+`progress.step`, `progress.maxSteps`, `progress.checkpointStep`, and
+`progress.updatedAt` after the first step. The runner atomically writes
+`<runRoot>/<jobId>/model/train-progress.json` after each step and checkpoint;
+`train-status` ignores a sidecar older than the current attempt. Step progress
+is an observation, **not** a resumable checkpoint: only completed
+`checkpoint-<step>` directories are recoverable. During model loading, the
+receipt may be `running` without `progress`. The final receipt retains the
+last observed progress. Clients that need user notifications must watch
+state transitions themselves; Foundry does not send chat messages.
 The report records the actual evaluation device. See
 [`docs/external-quality.md`](docs/external-quality.md) to require separate,
 predeclared domain-quality gates before export.

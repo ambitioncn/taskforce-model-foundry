@@ -26,8 +26,8 @@ const controller = new AbortController();
 for (const signal of ['SIGTERM', 'SIGINT']) {
   process.on(signal, () => controller.abort(new Error(`operator cancelled with ${signal}`)));
 }
-const common = { ...old };
-await writeJson(statusFile, { ...common, state: 'running', pid: process.pid, startedAt: new Date().toISOString() });
+const common = { ...old, startedAt: new Date().toISOString() };
+await writeJson(statusFile, { ...common, state: 'running', pid: process.pid });
 if (await exists(cancelFile)) controller.abort(new Error('operator cancelled before training started'));
 try {
   const result = await train({

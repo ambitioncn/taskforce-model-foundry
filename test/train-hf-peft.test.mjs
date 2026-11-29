@@ -88,6 +88,11 @@ test('hf-peft trains, checkpoints, reloads, evaluates and generates for real', {
   assert.ok(trained.metrics.datasetTokens > 0, 'dataset token count is reported separately');
   assert.ok(trained.metrics.supervisedTokensSeen > 0 && trained.metrics.supervisedTokensSeen <= trained.metrics.tokensSeen);
   assert.ok(trained.checkpoints.length > 0, 'checkpointEvery must write checkpoints');
+  const progress = JSON.parse(fs.readFileSync(path.join(loraDir, 'train-progress.json'), 'utf8'));
+  assert.equal(progress.format, 'tmf-train-progress-v1');
+  assert.equal(progress.step, budget.maxSteps);
+  assert.equal(progress.maxSteps, budget.maxSteps);
+  assert.equal(progress.checkpointStep, budget.maxSteps);
 
   const file = path.join(loraDir, 'tuned.ckpt.json');
   await backend.saveModel({ handle: trained.handle, file, kind: 'adapter' });

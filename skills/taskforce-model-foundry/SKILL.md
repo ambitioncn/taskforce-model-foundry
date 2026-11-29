@@ -82,3 +82,20 @@ license: MIT
    intermediate result. If deadline, budget, or missing external evidence prevents
    further work, report blocked/needs-attention with the precise blocker and
    resume condition. Never represent a partial technical pass as model acceptance.
+
+10. For any long background train, set up status and notification coverage **at
+    launch**, not after someone asks why it is quiet. Record the request ID,
+    worker/unit, start time, `checkpointEvery`, expected checkpoint paths,
+    resource limits and next check. Use `train-status` as the durable receipt;
+    for versions without live `progress`, inspect only completed
+    `checkpoint-<step>/trainer_state.json` directories and never interpret the
+    job runner's orchestration-step count as training steps. A live progress
+    sidecar is an observation, not a resumable checkpoint. Arrange a same-job
+    continuation that checks worker state, resource monitor and checkpoints on
+    a bounded cadence, deduplicates checkpoint and heartbeat reports, and
+    sends one explicit notification on the first terminal success, failure,
+    cancellation or interruption with the error and next action. Verify that
+    this continuation is enabled, has a delivery route, and is actually
+    running; a saved schedule alone does not prove alerts work. Re-arm the
+    same continuation while authorized work remains. Foundry itself is
+    harness-neutral and does not send chat notifications.

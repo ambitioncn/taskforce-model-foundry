@@ -159,3 +159,61 @@ test('cancelled campaign requires explicit resume and keeps frozen inputs', asyn
   assert.equal(resumed.state, 'succeeded');
   assert.equal(resumed.result.status, 'technical_passed');
 });
+
+test('a deadline does not discard a candidate whose training already finished', async (t) => {
+  const { dir, planFile } = await fixture(t);
+  // An earlier attempt finished training c0, then the worker died before
+  // evaluating it; the campaign is resumed after its deadline.
+  const { train } = await import('../src/api.mjs');
+  await train({ configFile: path.join(dir, 'candidate-0.json'), baseDir: dir, jobId: 'fixture--c0' });
+  const plan = JSON.parse(await fs.readFile(planFile));
+  plan.budget.deadlineAt = '2000-01-01T00:00:00Z';
+  await fs.writeFile(planFile, JSON.stringify(plan));
+  const run = await runCampaign({ planFile });
+  assert.equal(run.result.trials[0].state, 'technical_passed');
+  assert.equal(run.result.trials[0].stepsCharged, 2);
+  assert.equal(run.result.selected.id, 'c0');
+});
+
+test('a system stop of the campaign worker is resumable by start; an operator cancel is not', async (t) => {
+  const { dir, planFile } = await fixture(t);
+  // Long enough that the worker is still training when it is signalled.
+  for (const name of ['candidate-0.json', 'candidate-1.json']) {
+    const file = path.join(dir, name);
+    const config = JSON.parse(await fs.readFile(file));
+    config.hyper.steps = 400;
+    await fs.writeFile(file, JSON.stringify(config));
+  }
+  const plan = JSON.parse(await fs.readFile(planFile));
+  plan.budget.maxTotalTrainSteps = 800;
+  await fs.writeFile(planFile, JSON.stringify(plan));
+  const old = process.env.TMF_BACKGROUND_LAUNCHER;
+  process.env.TMF_BACKGROUND_LAUNCHER = 'direct';
+  t.after(() => { if (old === undefined) delete process.env.TMF_BACKGROUND_LAUNCHER; else process.env.TMF_BACKGROUND_LAUNCHER = old; });
+  const { startCampaign, backgroundCampaignStatus, cancelCampaign } = await import('../src/controller/background.mjs');
+  const waitFor = async (predicate) => {
+    const deadline = Date.now() + 90000;
+    let status;
+    while (Date.now() < deadline) {
+      status = await backgroundCampaignStatus({ planFile });
+      if (predicate(status)) return status;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error(`timed out: ${JSON.stringify({ state: status?.state, worker: status?.workerResult })}`);
+  };
+  const first = await startCampaign({ planFile });
+  await waitFor((s) => s.run?.state === 'running');
+  process.kill(first.launch.pid, 'SIGTERM'); // e.g. systemd stop or logout, no cancel marker
+  const stopped = await waitFor((s) => s.workerResult);
+  assert.equal(stopped.workerResult.state, 'interrupted');
+  assert.equal(stopped.state, 'interrupted');
+  const resumed = await startCampaign({ planFile });
+  assert.equal(resumed.reused, false, 'a plain start continues an interrupted campaign');
+  await waitFor((s) => s.run?.state === 'running' && s.launch?.attempt === 2);
+  await cancelCampaign({ planFile });
+  const cancelled = await waitFor((s) => s.workerResult && s.launch?.attempt === 2);
+  assert.equal(cancelled.workerResult.state, 'cancelled');
+  const again = await startCampaign({ planFile });
+  assert.equal(again.reused, true);
+  assert.equal(again.state, 'cancelled', 'an operator cancel needs an explicit resumeCancelled');
+});

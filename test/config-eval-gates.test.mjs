@@ -55,3 +55,27 @@ test('duplicate gate ids and unknown eval keys are rejected', () => {
   assert.equal(unknown.ok, false);
   assert.ok(unknown.errors.some((e) => e.at === 'eval.strict'));
 });
+
+test('config validation rejects inherited comparators, infinite thresholds and null datasets', async () => {
+  const { validateConfig, exampleConfig } = await import('../src/config.mjs');
+  const withGate = (gate) => ({ ...exampleConfig(), eval: { gates: [{ id: 'g', metric: 'tuned.holdout.loss', comparator: 'lte', threshold: 1, ...gate }] } });
+  for (const comparator of ['toString', 'constructor', 'hasOwnProperty', '__proto__']) {
+    const result = validateConfig(withGate({ comparator }));
+    assert.equal(result.ok, false, comparator);
+    assert.ok(result.errors.some((e) => e.at === 'eval.gates[0].comparator'), comparator);
+  }
+  for (const threshold of [Infinity, -Infinity, NaN]) {
+    const result = validateConfig(withGate({ threshold }));
+    assert.ok(result.errors.some((e) => e.at === 'eval.gates[0].threshold'), String(threshold));
+  }
+  const nullDatasets = validateConfig({ ...exampleConfig(), data: { datasets: null, config: {} } });
+  assert.ok(nullDatasets.errors.some((e) => e.at === 'data.datasets'));
+});
+
+test('evaluateGates names an inherited comparator as unknown instead of crashing on it', async () => {
+  const { evaluateGates } = await import('../src/eval/gates.mjs');
+  assert.throws(
+    () => evaluateGates({ tuned: { holdout: { loss: 0.1 } } }, [{ id: 'g', metric: 'tuned.holdout.loss', comparator: 'toString', threshold: 1 }]),
+    /unknown gate comparator "toString"/,
+  );
+});

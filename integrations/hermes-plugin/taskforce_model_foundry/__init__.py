@@ -124,12 +124,11 @@ def _run_bridge(root: Path, args: list[str], timeout: int) -> dict[str, Any]:
 
 def _make_handler(root: Path, tool_name: str):
     def handler(args: Any = None, **kwargs: Any) -> str:
-        # Hosts differ: some dispatch handler(args_dict), others handler(**kwargs).
-        # Accept both and merge, keeping explicit keywords authoritative.
-        payload: dict[str, Any] = {}
-        if isinstance(args, dict):
-            payload.update(args)
-        payload.update(kwargs)
+        # Hosts differ: some dispatch handler(args_dict, **host_metadata) (for
+        # example task_id), others handler(**tool_args). When an args dict is
+        # given it is the whole tool call and keywords are host metadata, which
+        # must not leak into the tool's params; otherwise keywords are the args.
+        payload: dict[str, Any] = dict(args) if isinstance(args, dict) else dict(kwargs)
         result = _run_bridge(root, ["call", tool_name, json.dumps(payload)], _TIMEOUT_CALL)
         envelope = result.get("envelope") if isinstance(result, dict) else None
         if isinstance(envelope, dict) and isinstance(envelope.get("content"), str):

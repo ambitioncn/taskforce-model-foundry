@@ -5,7 +5,21 @@
   "version": "0.4.1",
   "configSchema": {
     "type": "object",
-    "properties": {},
+    "properties": {
+      "baseDir": {
+        "type": "string",
+        "description": "Workspace directory; every tool path param is confined to it. Defaults to the host's working directory."
+      },
+      "configFile": {
+        "type": "string",
+        "description": "Default Foundry config file for tool calls that do not name one."
+      },
+      "allowCompute": {
+        "type": "boolean",
+        "default": true,
+        "description": "false mounts the tools read-only: compute actions are refused with compute-not-authorized."
+      }
+    },
     "additionalProperties": false
   },
   "activation": {

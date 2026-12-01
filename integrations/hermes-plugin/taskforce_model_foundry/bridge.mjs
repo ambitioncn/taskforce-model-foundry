@@ -35,7 +35,13 @@ async function main() {
   }
   if (cmd === 'call') {
     const [tool, argsJson] = rest;
-    const adapter = hermes.createHermesAdapter({ baseDir: process.env.TMF_WORKSPACE || process.cwd() });
+    // TMF_ALLOW_COMPUTE=0 mounts the tools read-only (see docs/integration.md §4).
+    const allowCompute = !['0', 'false', 'no', 'off'].includes(String(process.env.TMF_ALLOW_COMPUTE ?? '').trim().toLowerCase());
+    const adapter = hermes.createHermesAdapter({
+      baseDir: process.env.TMF_WORKSPACE || process.cwd(),
+      configFile: process.env.TMF_CONFIG_FILE || null,
+      allowCompute,
+    });
     const envelope = await adapter.callTool(tool, argsJson === undefined ? '{}' : argsJson);
     out({ ok: envelope.ok !== false, envelope });
     return;

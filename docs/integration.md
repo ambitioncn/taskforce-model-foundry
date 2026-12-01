@@ -76,6 +76,10 @@ manifest();                            // static, side-effect free
 await adapter.invoke('doctor', {});
 ```
 
+Mounted as a plugin through `openclaw.plugin.json`, the same three keys
+(`baseDir`, `configFile`, `allowCompute`) are the plugin's declared config, so a
+host can set `allowCompute: false` there to mount the tools read-only.
+
 Envelopes:
 
 ```js
@@ -168,12 +172,19 @@ live gateway:
 - **A successful registration does not prove the tools are callable.** Hermes'
   `tools.registry.dispatch` invokes `entry.handler(args, **kwargs)` — the
   argument dict goes in *positionally* — while other hosts call
-  `handler(**kwargs)`. The plugin's handlers accept both shapes and merge them
-  (explicit keywords win); a keyword-only handler registers fine and then
+  `handler(**kwargs)`. The plugin's handlers accept both shapes: when an
+  argument dict is passed it is the whole tool call and any keywords are host
+  metadata (such as `task_id`) that never reach the tool's params; with no
+  dict, the keywords are the arguments. A keyword-only handler registers fine and then
   raises `TypeError` on the first real tool call. Likewise `ctx.log` is not
   guaranteed to exist, and anything raised out of `register` rolls back every
   tool the plugin just registered, so the mount logs defensively and reports a
   missing checkout or a failed bridge probe as a skipped mount instead.
+
+- **Mount read-only with `TMF_ALLOW_COMPUTE=0`.** The plugin's bridge reads
+  `TMF_WORKSPACE` (the workspace every path is confined to),
+  `TMF_CONFIG_FILE` (default config) and `TMF_ALLOW_COMPUTE`; `0`, `false`,
+  `no` or `off` mount the tools read-only (§4). Unset keeps compute enabled.
 
 Both behaviours are pinned by `integrations/hermes-plugin/tests/test_register.py`,
 which `npm test` runs through `test/integration-hermes-plugin.test.mjs` (skipped

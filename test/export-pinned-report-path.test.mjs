@@ -38,14 +38,14 @@ test('a pinned report path is read, parsed and integrity-checked', async () => {
   const dir = await fixture();
   const file = path.join(dir, 'eval-report.json');
   await writeFile(file, JSON.stringify(report({ status: 'failed' })));
-  // Getting past the report check into artifact resolution (instead of the old
-  // "eval report must be an object") proves the path was read, parsed and
-  // integrity-checked exactly like an in-process report object.
+  // Reaching the delivery gate (instead of the old "eval report must be an
+  // object") proves the path was read, parsed and integrity-checked exactly
+  // like an in-process report object.
   await assert.rejects(
     () => exportModel({ config: config(dir), baseDir: dir, jobId: 'job-1', evalReport: file, outDir: path.join(dir, 'dist'), evaluateIfMissing: false }),
     (err) => {
       assert.doesNotMatch(err.message, /eval report must be an object/);
-      assert.match(err.message, /no durable job state/);
+      assert.match(err.message, /export blocked: evaluation status is failed/); // read, parsed, digest-checked, then gated
       return true;
     },
   );
@@ -59,7 +59,7 @@ test('a relative pinned report path resolves against the config baseDir', async 
     (err) => {
       // resolved relative to baseDir, so it never reports a missing file
       assert.doesNotMatch(err.message, /eval report file not found/);
-      assert.match(err.message, /no durable job state/);
+      assert.match(err.message, /export blocked: evaluation status is failed/); // read, parsed, digest-checked, then gated
       return true;
     },
   );

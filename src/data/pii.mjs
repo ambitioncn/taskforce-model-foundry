@@ -42,8 +42,16 @@ export const PII_RULES = [
     kind: 'credential',
     severity: 'critical',
     placeholder: '[REDACTED:CREDENTIAL]',
-    // Common secret shapes: provider keys plus generic assignments.
-    pattern: /\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
+    // Common secret shapes: provider keys (including hyphenated forms such as
+    // sk-proj-…), GitHub/GitLab tokens and JWTs. A trailing lookahead instead
+    // of \b so keys ending in "-" or "_" are matched in full.
+    pattern: /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})(?![A-Za-z0-9_-])/g,
+  },
+  {
+    kind: 'credential',
+    severity: 'critical',
+    placeholder: 'Bearer [REDACTED:CREDENTIAL]',
+    pattern: /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/g,
   },
   {
     kind: 'credential',
@@ -71,6 +79,15 @@ export const PII_RULES = [
     severity: 'high',
     placeholder: '[REDACTED:PHONE]',
     pattern: /(?:\+\d{1,3}[\s-]?)?\b1[3-9]\d{9}\b|\+\d{1,3}[\s-]?\d{3}[\s-]?\d{3}[\s-]?\d{4}\b/g,
+  },
+  {
+    kind: 'phone',
+    severity: 'high',
+    placeholder: '[REDACTED:PHONE]',
+    // North American numbers without a country code: (415) 555-0123,
+    // 415-555-0123, 415.555.0123. A separator is required between groups so
+    // plain 10-digit identifiers are not treated as phone numbers.
+    pattern: /(?:\([2-9]\d{2}\)\s?|\b[2-9]\d{2}[-.\s])[2-9]\d{2}[-.\s]\d{4}\b/g,
   },
   {
     kind: 'ip',
@@ -139,4 +156,49 @@ export function applyPiiPolicy(text, { policy = 'redact', blockSeverity = 'criti
   if (policy === 'drop') return { action: 'drop', text: String(text ?? ''), findings, worst };
   const { text: redacted, applied } = redactPii(text);
   return { action: 'redact', text: redacted, findings, worst, applied };
+}
+
+/**
+ * Record-level policy. Training reads `prompt` and `completion`, so each field
+ * is scanned and redacted on its own; the joined text alone is not enough (a
+ * phone number at the end of a prompt can lose its word boundary in the join).
+ * A secret that only appears once prompt and completion are joined cannot be
+ * redacted field by field, so such a record is dropped (or fails the job under
+ * `policy: 'fail'`) instead of training on its two halves.
+ */
+export function applyRecordPiiPolicy({ prompt = null, completion = null, text = '' }, options = {}) {
+  const { policy = 'redact', blockSeverity = 'critical' } = options;
+  const paired = prompt !== null && completion !== null;
+  const textIsJoin = paired && text === `${prompt}${completion}`;
+  const parts = {};
+  for (const [name, value] of [['prompt', prompt], ['completion', completion], ['text', textIsJoin ? null : text]]) {
+    if (value !== null) parts[name] = applyPiiPolicy(value, options);
+  }
+  let boundary = [];
+  if (paired) {
+    const redactedJoin = `${redactPii(prompt).text}${redactPii(completion).text}`;
+    boundary = scanPii(redactedJoin).map((finding) => ({ ...finding, boundary: true }));
+  }
+  const findings = [...Object.values(parts).flatMap((part) => part.findings), ...boundary];
+  if (findings.length === 0) {
+    return { action: 'keep', findings, prompt, completion, text: String(text ?? '') };
+  }
+  const worst = highestSeverity(findings);
+  if (boundary.length > 0) {
+    if (policy === 'fail' && SEVERITY_ORDER[worst] >= SEVERITY_ORDER[blockSeverity]) {
+      throw new Error(`pii policy "fail": ${worst} sensitive data spans the prompt/completion boundary`);
+    }
+    return { action: 'drop', reason: 'boundary', findings, worst, prompt, completion, text };
+  }
+  if (policy === 'drop') return { action: 'drop', findings, worst, prompt, completion, text };
+  const redactedPrompt = parts.prompt?.text ?? prompt;
+  const redactedCompletion = parts.completion?.text ?? completion;
+  return {
+    action: 'redact',
+    findings,
+    worst,
+    prompt: redactedPrompt,
+    completion: redactedCompletion,
+    text: textIsJoin ? `${redactedPrompt}${redactedCompletion}` : (parts.text?.text ?? text),
+  };
 }

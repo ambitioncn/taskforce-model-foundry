@@ -193,3 +193,61 @@ test('runJob validates its own contract', async () => {
   await assert.rejects(runJob({ jobId: 'j', kind: 'train', root, steps: [] }), /at least one step/);
   await assert.rejects(runJob({ jobId: 'j', kind: 'train', root, steps: [{ name: 'a' }] }), /requires \{ name, run \}/);
 });
+
+test('wall-clock budget accumulates across cancel and resume', async () => {
+  const root = await freshRoot('wallclock-resume');
+  let clock = 0;
+  const now = () => clock;
+  // Four 80 ms steps against a 200 ms budget. Uninterrupted, the charge before
+  // the fourth step (at 240 ms) exceeds it; pausing between steps must not
+  // reset the clock and let the job finish.
+  const steps = ['a', 'b', 'c', 'd'].map((name) => ({ name, cost: { steps: 1 }, run: async () => { clock += 80; return name; } }));
+  const runOnce = async () => {
+    const controller = new AbortController();
+    // Cancel right after the next step completes, as an operator would.
+    const wrapped = steps.map((step) => ({ ...step, run: async (ctx) => { const out = await step.run(ctx); controller.abort('pause'); return out; } }));
+    return runJob({ jobId: 'j', kind: 'test', root, steps: wrapped, budget: { maxWallClockMs: 200 },
+      signal: controller.signal, now, resumeCancelled: true }).catch((err) => err);
+  };
+  let outcome;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    outcome = await runOnce();
+    const state = await readJobState(root, 'j');
+    if (['budget_exceeded', 'succeeded'].includes(state.state)) break;
+  }
+  const state = await readJobState(root, 'j');
+  assert.equal(state.state, 'budget_exceeded', JSON.stringify(state.budget));
+  assert.equal(state.budget.usage.wallClockMs, 240, 'every attempt\'s time is counted');
+  assert.ok(outcome instanceof Error);
+});
+
+test('a resume cannot raise or remove a recorded budget limit', async () => {
+  const root = await freshRoot('frozen-limits');
+  const controller = new AbortController();
+  const steps = [
+    { name: 'a', run: async () => { controller.abort('pause'); return 1; } },
+    { name: 'b', run: async () => 2 },
+  ];
+  await runJob({ jobId: 'j', kind: 'test', root, steps, budget: { maxSteps: 5 }, signal: controller.signal }).catch(() => null);
+  assert.equal((await readJobState(root, 'j')).state, 'cancelled');
+  for (const budget of [{ maxSteps: 50 }, { maxSteps: null }]) {
+    await assert.rejects(() => runJob({ jobId: 'j', kind: 'test', root, steps, budget, resumeCancelled: true }), /cannot raise or remove/);
+  }
+  const done = await runJob({ jobId: 'j', kind: 'test', root, steps, budget: { maxSteps: 4 }, resumeCancelled: true });
+  assert.equal(done.state, 'succeeded');
+});
+
+test('a torn audit line is reported without hiding the rest of the log, and later appends stay readable', async () => {
+  const root = await freshRoot('torn-audit');
+  await runJob({ jobId: 'j', kind: 'test', root, steps: [{ name: 'a', run: async () => 1 }] });
+  const file = `${root}/j/audit.jsonl`;
+  const before = (await readAuditLog(root, 'j')).length;
+  assert.ok(before > 0);
+  await fs.appendFile(file, '{"event":"half-writ'); // crash mid-append
+  const { appendJsonl } = await import('../src/core/fsx.mjs');
+  await appendJsonl(file, { event: 'after.crash' });
+  const rows = await readAuditLog(root, 'j');
+  assert.equal(rows.filter((row) => row.event !== 'audit.torn_line').length, before + 1);
+  assert.ok(rows.some((row) => row.event === 'after.crash'));
+  assert.equal(rows.filter((row) => row.event === 'audit.torn_line').length, 1);
+});

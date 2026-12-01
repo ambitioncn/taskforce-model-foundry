@@ -32,6 +32,48 @@ function reportMatches(report, status) {
   return report.reportDigest === sha256Json({ ...report, reportDigest: undefined });
 }
 
+// How long a request may stay `queued` before a dead launch is treated as an
+// interruption. A worker writes `running` within seconds of starting.
+export const QUEUE_GRACE_MS = 60000;
+
+/** True while the launched worker (systemd unit or detached pid) may still run. */
+export async function launchMayBeAlive(launch) {
+  if (launch?.launcher === 'systemd' && launch.unit) {
+    try {
+      const { stdout } = await execFileAsync('systemctl', ['--user', 'is-active', launch.unit], { timeout: 5000 });
+      return ['active', 'activating', 'reloading'].includes(stdout.trim());
+    } catch (err) {
+      // is-active exits non-zero for inactive units; anything we cannot read
+      // is treated as possibly alive rather than declared dead.
+      return !['inactive', 'failed'].includes(String(err?.stdout ?? '').trim());
+    }
+  }
+  if (launch?.pid) {
+    try {
+      process.kill(launch.pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code !== 'ESRCH';
+    }
+  }
+  return true;
+}
+
+/**
+ * A request whose worker died before writing `running` (crash at startup, OOM,
+ * failed precondition) would otherwise stay `queued` forever and could never
+ * be retried. After the grace period, a dead launch becomes `interrupted`.
+ */
+export async function reconcileQueued(status, launch, statusFile, now = Date.now()) {
+  if (status?.state !== 'queued' || !launch) return null;
+  if (now - Date.parse(status.createdAt) < QUEUE_GRACE_MS) return null;
+  if (await launchMayBeAlive(launch)) return null;
+  const interrupted = { ...status, ...launch, state: 'interrupted', finishedAt: new Date(now).toISOString(),
+    error: { code: 'WORKER_NEVER_STARTED', message: 'worker exited before reporting running; retry the same request explicitly' } };
+  await writeJson(statusFile, interrupted);
+  return interrupted;
+}
+
 export async function launchBackgroundWorker(workerPath, requestFile, statusFile, unit, logFile) {
   const launcher = process.env.TMF_BACKGROUND_LAUNCHER ?? process.env.TMF_EVAL_LAUNCHER;
   if (launcher !== 'direct' && process.platform === 'linux') {
@@ -108,6 +150,8 @@ export async function backgroundEvaluationStatus({ baseDir, configFile, jobId, r
     if (!(await exists(loc.dir))) throw new Error('background evaluation not found: ' + requestId);
     return { requestId, jobId, state: 'initializing', statusFile: loc.statusFile };
   }
+  const neverStarted = await reconcileQueued(status, status.launcher ? status : null, loc.statusFile);
+  if (neverStarted) return { ...neverStarted, statusFile: loc.statusFile };
   if (status.state === 'running' && status.pid) {
     try {
       process.kill(status.pid, 0);

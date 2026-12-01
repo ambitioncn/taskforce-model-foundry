@@ -35,7 +35,7 @@ export function readMetric(metrics, dottedPath) {
 
 export function evaluateGates(metrics, gates = DEFAULT_GATES) {
   const results = gates.map((gate) => {
-    const comparator = COMPARATORS[gate.comparator];
+    const comparator = Object.hasOwn(COMPARATORS, gate.comparator) ? COMPARATORS[gate.comparator] : undefined;
     if (!comparator) throw new Error(`unknown gate comparator "${gate.comparator}" on gate "${gate.id}"`);
     const actual = readMetric(metrics, gate.metric);
     if (actual === undefined || actual === null || Number.isNaN(actual)) {

@@ -37,3 +37,19 @@ test('hermes plugin python regression suite passes', (t) => {
   assert.ok(ran, `could not find test count in output:\n${report}`);
   assert.ok(Number(ran[1]) >= 8, `expected at least 8 plugin tests, ran ${ran[1]}`);
 });
+
+test('the Hermes bridge honours TMF_ALLOW_COMPUTE=0 as a read-only mount', async (t) => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const os = await import('node:os');
+  const ws = await mkdtemp(path.join(os.tmpdir(), 'tmf-bridge-ro-'));
+  t.after(() => rm(ws, { recursive: true, force: true }));
+  const bridge = fileURLToPath(new URL('../integrations/hermes-plugin/taskforce_model_foundry/bridge.mjs', import.meta.url));
+  const call = (env) => JSON.parse(spawnSync(process.execPath, [bridge, 'call', 'tmf_synthesize', '{"count":5}'], {
+    encoding: 'utf8', env: { ...process.env, TMF_FOUNDRY_ROOT: repoRoot, TMF_WORKSPACE: ws, ...env },
+  }).stdout.trim().split('\n').pop());
+  const readOnly = call({ TMF_ALLOW_COMPUTE: '0' });
+  assert.equal(readOnly.envelope.ok, false);
+  assert.match(JSON.stringify(readOnly.envelope), /compute-not-authorized/);
+  const allowed = call({ TMF_ALLOW_COMPUTE: '' });
+  assert.equal(allowed.envelope.ok, true, JSON.stringify(allowed));
+});

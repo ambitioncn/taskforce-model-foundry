@@ -6,7 +6,7 @@ import { loadConfig } from '../config.mjs';
 import { ensureDir, exists, readJsonIfExists, writeJson } from '../core/fsx.mjs';
 import { sha256File, sha256Json } from '../core/hash.mjs';
 import { status as trainingStatus } from '../api.mjs';
-import { launchBackgroundWorker, requireJobId } from './async-evaluate.mjs';
+import { launchBackgroundWorker, requireJobId, reconcileQueued } from './async-evaluate.mjs';
 
 const workerFile = fileURLToPath(new URL('./async-train-worker.mjs', import.meta.url));
 
@@ -119,6 +119,8 @@ export async function backgroundTrainingStatus({ baseDir, configFile, jobId, req
   }
   const launch = await readJsonIfExists(path.join(loc.dir, `attempt-${status.attempt}`, 'launch.json'));
   const withLaunch = launch ? { ...status, ...launch } : status;
+  const neverStarted = await reconcileQueued(status, launch, loc.statusFile);
+  if (neverStarted) return { ...neverStarted, statusFile: loc.statusFile };
   if (status.state === 'running' && status.pid) {
     try {
       process.kill(status.pid, 0);

@@ -42,7 +42,12 @@ post-hoc edit makes replay fail instead of silently changing the experiment.
 `maxTotalTrainSteps` charges each attempted candidate's declared `hyper.steps`
 conservatively. The UTC deadline prevents starting another candidate after it;
 active training/evaluation is not forcibly killed by that deadline, so each
-candidate must also set its own resource/time budgets.
+candidate must also set its own resource/time budgets. A candidate whose
+training already finished before an interruption is still evaluated and
+recorded after the deadline; one with partial training is recorded as
+`skipped_deadline` with its declared steps charged. Each trial trains,
+evaluates and is judged on the configs and datasets hashed at submission: they
+are re-verified before training, before evaluation and before the decision.
 
 ## Create new candidates
 
@@ -161,8 +166,10 @@ tmf campaign start --plan campaign.json --resume-cancelled
 `start` is idempotent. It prefers a transient user systemd unit on Linux,
 falling back to a detached process where systemd is unavailable. The worker
 persists a campaign state, audit log, per-candidate job states and evaluation
-reports. If the worker exits unexpectedly, `status` reports `interrupted`;
-run `start` again to continue from completed step receipts. For a supervised
+reports. If the worker exits unexpectedly, or is stopped by the system (a
+unit stop, logout or shutdown sends SIGTERM), `status` reports `interrupted`;
+run `start` again to continue from completed step receipts. Only `tmf campaign
+cancel` (or SIGINT) is an operator cancel, which needs `--resume-cancelled`. For a supervised
 foreground run use `tmf campaign run --plan campaign.json`.
 The direct fallback is not guaranteed to survive a host's cgroup shutdown;
 use a service manager for that durability requirement. A failed campaign is

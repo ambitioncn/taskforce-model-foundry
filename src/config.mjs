@@ -138,11 +138,13 @@ function validateGate(errors, at, raw) {
     metric: requireString(errors, `${at}.metric`, raw.metric, ''),
     comparator: requireString(errors, `${at}.comparator`, raw.comparator, ''),
   };
-  if (gate.comparator && !COMPARATORS[gate.comparator]) {
+  // Own keys only: "toString" or "constructor" must not pass as a comparator.
+  if (gate.comparator && !Object.hasOwn(COMPARATORS, gate.comparator)) {
     errors.add(`${at}.comparator`, `must be one of ${Object.keys(COMPARATORS).join(', ')}`);
   }
-  if (typeof raw.threshold !== 'number' || Number.isNaN(raw.threshold)) {
-    errors.add(`${at}.threshold`, 'must be a number');
+  // Finite only: an infinite threshold turns a gate into one that can never fail.
+  if (typeof raw.threshold !== 'number' || !Number.isFinite(raw.threshold)) {
+    errors.add(`${at}.threshold`, 'must be a finite number');
   } else {
     gate.threshold = raw.threshold;
   }
@@ -304,7 +306,8 @@ export function validateConfig(raw, { baseDir = process.cwd() } = {}) {
   if (modelRaw.hf !== undefined) model.hf = validateHfOptions(errors, modelRaw.hf);
 
   const dataRaw = requireObject(errors, 'data', raw.data, {});
-  const datasets = validateDatasets(errors, dataRaw.datasets ?? []);
+  // Only an absent key falls back to []; an explicit null is a config error.
+  const datasets = validateDatasets(errors, dataRaw.datasets === undefined ? [] : dataRaw.datasets);
   if (datasets.length === 0 && Array.isArray(dataRaw.datasets)) {
     errors.add('data.datasets', 'at least one dataset is required to train');
   }

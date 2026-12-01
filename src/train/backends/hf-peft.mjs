@@ -195,9 +195,13 @@ const BINDING_FILE = 'run-binding.json';
 // Identity of a training run: everything that shapes the weights, plus the
 // content of the examples. A checkpoint is only resumed by the run it belongs
 // to, so a different run sharing an outDir cannot continue foreign weights.
-async function runBinding(spec) {
-  const { outDir, resumeFrom, examplesFile, op, ...shape } = spec;
-  return sha256Json({ format: 'tmf-hf-run-binding-v1', ...shape, examplesSha256: await sha256File(examplesFile) });
+export async function runBinding(spec) {
+  const { outDir, resumeFrom, examplesFile, op, budget = {}, ...shape } = spec;
+  // Stop conditions (token caps, wall clock, checkpoint cadence) do not change
+  // the training trajectory, and a resume may legitimately tighten them; only
+  // what shapes the weights (incl. maxSteps, which drives the LR schedule) binds.
+  const { maxTokens, hardMaxTokens, maxSeconds, checkpointEvery, ...trajectory } = budget;
+  return sha256Json({ format: 'tmf-hf-run-binding-v1', ...shape, budget: trajectory, examplesSha256: await sha256File(examplesFile) });
 }
 
 function trainerStateReadable(dir) {

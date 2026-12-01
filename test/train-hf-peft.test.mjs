@@ -8,8 +8,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 import { spawnSync } from 'node:child_process';
-import backend, { trainTimeoutMs, failureCode, bindResumeCheckpoint } from '../src/train/backends/hf-peft.mjs';
+import backend, { trainTimeoutMs, failureCode, bindResumeCheckpoint, runBinding } from '../src/train/backends/hf-peft.mjs';
 
 const root = process.cwd();
 const modelId = path.join(root, '.tmf-run/fixtures/tiny-llama');
@@ -296,4 +297,19 @@ test('hf-peft train() rejects a call with neither examples nor examplesFile', as
     () => backend.train({ handle: { modelId: 'local/tiny', mode: 'lora' }, outDir: path.join(runDir, 'no-examples'), budget: { maxSteps: 1 } }),
     (err) => /requires examplesFile or examples/.test(err.message) || err.code === 'BACKEND_UNAVAILABLE',
   );
+});
+
+test('the hf-peft run binding ignores stop conditions so a tightened resume keeps its checkpoints', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmf-binding-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const examplesFile = path.join(dir, 'train.jsonl');
+  fs.writeFileSync(examplesFile, '{"prompt":"a","completion":"b"}\n');
+  const spec = (budget, extra = {}) => ({ op: 'train', modelId: 'm', mode: 'lora', examplesFile, outDir: dir, resumeFrom: null,
+    lr: 0.001, seed: 1, budget: { maxSteps: 10, maxTokens: 1000, hardMaxTokens: 5000, maxSeconds: 60, checkpointEvery: 2, ...budget }, ...extra });
+  const base = await runBinding(spec({}));
+  assert.equal(await runBinding(spec({ maxTokens: 10, hardMaxTokens: 20, maxSeconds: 5, checkpointEvery: 1 })), base);
+  assert.notEqual(await runBinding(spec({ maxSteps: 11 })), base, 'maxSteps drives the LR schedule');
+  assert.notEqual(await runBinding(spec({}, { lr: 0.002 })), base);
+  fs.writeFileSync(examplesFile, '{"prompt":"a","completion":"c"}\n');
+  assert.notEqual(await runBinding(spec({})), base, 'different data is a different run');
 });

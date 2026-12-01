@@ -134,10 +134,17 @@ The report records the actual evaluation device. See
 [`docs/external-quality.md`](docs/external-quality.md) to require separate,
 predeclared domain-quality gates before export.
 `restartDurable: true` means isolated from a **Gateway process restart**, not
-survival of a host reboot or power loss. HF `maxTokens` stops before the next
-over-budget batch; after a hard-killed attempt, tokens spent since the last
-durable training-step receipt cannot be reconstructed and must not be reported
-as a verified cumulative total.
+survival of a host reboot or power loss. Token caps are checked before a batch
+trains, on both backends, and count only batches that actually trained:
+`trainBudget.maxTokens` stops the run gracefully (`stopReason: max_tokens`,
+adapter saved), while the job's `budget.maxTokens` is a hard cap that fails the
+job (`budget_exceeded`) instead of training the batch that would cross it.
+After a hard-killed attempt, tokens spent since the last durable training-step
+receipt cannot be reconstructed and must not be reported as a verified
+cumulative total. `hf-peft` takes its step count from `trainBudget.maxSteps`,
+then `hyper.steps` (20 if neither is set), honours the job `seed`, trains
+plain-text records on every position, and only kills its worker on wall clock
+when `trainBudget.maxSeconds` is set.
 
 Cancel and resume are stated at the precision the evidence supports.
 `Ctrl-C` or `SIGTERM` during `tmf train` aborts the job's `AbortSignal`: the

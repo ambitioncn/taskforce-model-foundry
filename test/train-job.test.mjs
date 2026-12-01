@@ -170,6 +170,34 @@ test('a token budget trips inside the training loop and stops the job', async ()
   assert.equal(history, null, 'an over-budget job must not leave a tuned checkpoint behind');
 });
 
+test('the job token cap refuses the over-budget batch before it trains', async () => {
+  const base = await fixture();
+  // Spy on every step the backend actually applies to the weights.
+  const applied = [];
+  const spy = {
+    ...builtin,
+    train: (args) => builtin.train({
+      ...args,
+      hooks: { ...args.hooks, onStep: async (entry, ctx) => { applied.push(entry.tokens); return args.hooks.onStep(entry, ctx); } },
+    }),
+  };
+  await assert.rejects(
+    () => runTrainingJob({ ...base, backend: spy, jobId: 'budget-pre', trainBudget: { maxSteps: 400 }, budget: { maxTokens: 300 } }),
+    (error) => error.code === 'JOB_BUDGET_EXCEEDED' && error.details.limit === 'maxTokens',
+  );
+  assert.ok(applied.length > 0);
+  assert.ok(Math.max(...applied) <= 300, `a trained step crossed the cap: ${Math.max(...applied)} tokens`);
+});
+
+test('trainBudget.maxTokens stops gracefully before the batch that would cross it', async () => {
+  const base = await fixture();
+  const job = await runTrainingJob({ ...base, jobId: 'soft-tokens', trainBudget: { maxSteps: 400, maxTokens: 120 } });
+  assert.equal(job.state, 'succeeded');
+  const { metrics } = await readJson(path.join(WORK, 'soft-tokens', 'model', 'train-history.json'));
+  assert.equal(metrics.stopReason, 'max_tokens');
+  assert.ok(metrics.tokensSeen > 0 && metrics.tokensSeen <= 120, `tokensSeen ${metrics.tokensSeen} crossed the cap`);
+});
+
 test('an unsupported mode is rejected before any work happens', async () => {
   const base = await fixture();
   await assert.rejects(

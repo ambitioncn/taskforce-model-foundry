@@ -16,7 +16,7 @@ import { Rng } from '../../core/rng.mjs';
 import { TransformerModel, snapshotParams, l2Delta, DEFAULT_MODEL_CONFIG, DEFAULT_LORA_CONFIG } from '../../model/transformer.mjs';
 import { Tokenizer } from '../../model/tokenizer.mjs';
 import { AdamW, lrSchedule, DEFAULT_OPTIMIZER_CONFIG } from '../optimizer.mjs';
-import { makeBatches, countTokens, encodeRecords } from '../dataset.mjs';
+import { makeBatches, countTokens, encodeRecords, supervisedTokenCount } from '../dataset.mjs';
 
 export const CHECKPOINT_FORMAT = 'tmf-checkpoint-v1';
 
@@ -226,8 +226,12 @@ const backend = {
         if (limits.maxSteps !== null && step >= limits.maxSteps) { stopReason = 'max_steps'; break outer; }
         const elapsed = (Date.now() - startedAt) / 1000;
         if (limits.maxSeconds !== null && elapsed >= limits.maxSeconds) { stopReason = 'max_seconds'; break outer; }
-        if (limits.maxTokens !== null && tokensSeen >= limits.maxTokens) { stopReason = 'max_tokens'; break outer; }
+        // Token caps are checked against this batch before it trains, so a cap
+        // is never crossed by the batch that reaches it.
+        const nextTokens = batch.reduce((n, example) => n + supervisedTokenCount(example), 0);
+        if (limits.maxTokens !== null && tokensSeen + nextTokens > limits.maxTokens) { stopReason = 'max_tokens'; break outer; }
         if (hooks.shouldCancel && (await hooks.shouldCancel({ step, elapsed }))) { stopReason = 'cancelled'; break outer; }
+        await hooks.beforeStep?.({ step: step + 1, tokens: nextTokens, tokensSeen });
 
         optimizer.zeroGrad();
         let batchLoss = 0;

@@ -3,6 +3,7 @@
 // response envelope. This module imports no agent harness package.
 import * as api from './api.mjs';
 import path from 'node:path';
+import { realpath } from 'node:fs/promises';
 import { startBackgroundEvaluation, backgroundEvaluationStatus } from './jobs/async-evaluate.mjs';
 import { startBackgroundTraining, backgroundTrainingStatus, cancelBackgroundTraining } from './jobs/async-train.mjs';
 import { startCampaign, backgroundCampaignStatus, cancelCampaign } from './controller/background.mjs';
@@ -111,7 +112,22 @@ export const PARAM_SCHEMA = Object.freeze({
   resume: { type: 'boolean', description: 'Resume an interrupted training job.' },
   resumeCancelled: { type: 'boolean', description: 'Resume a cancelled training job.' },
   auditEveryStep: { type: 'integer', description: 'Audit-log cadence in training steps.' },
-  gates: { type: 'object', description: 'Predeclared evaluation gate thresholds.' },
+  gates: {
+    type: 'array',
+    description: 'Ad hoc evaluation gates for exploration. A report evaluated with gates other than the project\'s eval.gates can never be exported.',
+    items: {
+      type: 'object',
+      required: ['id', 'metric', 'comparator', 'threshold'],
+      properties: {
+        id: { type: 'string' },
+        metric: { type: 'string' },
+        comparator: { type: 'string' },
+        threshold: { type: 'number' },
+        sampleMetric: { type: 'string' },
+        minSamples: { type: 'integer' },
+      },
+    },
+  },
   reportFile: { type: 'string', description: 'Evaluation report path.' },
   maxNewTokens: { type: 'integer', description: 'Generation budget per eval sample.' },
   background: { type: 'boolean', description: 'Run in an independent worker and return a request id.' },
@@ -136,6 +152,40 @@ export function parametersFor(action) {
     type: 'object', additionalProperties: false, properties,
     ...(spec.required?.length ? { required: [...spec.required] } : {}),
   };
+}
+
+// Params that name files or directories. Hosts pass model-chosen values, so
+// each one is resolved inside the workspace or refused; symlinks are resolved
+// through the nearest existing ancestor so a link cannot point back out.
+const PATH_PARAMS = ['configFile', 'planFile', 'outDir', 'reportFile', 'evalReport', 'qualityReport'];
+
+async function realpathOfNearestExisting(target) {
+  let current = target;
+  const tail = [];
+  for (;;) {
+    try {
+      return path.join(await realpath(current), ...tail.reverse());
+    } catch (err) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') throw err;
+      const parent = path.dirname(current);
+      if (parent === current) return target;
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+async function confinePath(baseDir, name, value) {
+  if (typeof value !== 'string' || value.length === 0 || value.includes('\0')) {
+    throw Object.assign(new Error(`${name} must be a non-empty path string`), { code: 'invalid-params' });
+  }
+  const root = await realpathOfNearestExisting(path.resolve(baseDir));
+  const resolved = await realpathOfNearestExisting(path.resolve(baseDir, value));
+  const rel = path.relative(root, resolved);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw Object.assign(new Error(`${name} resolves outside the workspace: ${value}`), { code: 'path-outside-workspace' });
+  }
+  return resolved;
 }
 
 function fail(action, code, message) {
@@ -175,7 +225,11 @@ export function createOperationClient({ baseDir = process.cwd(), configFile = nu
       return fail(action, 'compute-not-authorized', `action "${action}" consumes compute and this client was mounted read-only`);
     }
     try {
-      const result = await spec.handler(ctx, params);
+      const confined = { ...params };
+      for (const name of PATH_PARAMS) {
+        if (confined[name] !== undefined && confined[name] !== null) confined[name] = await confinePath(baseDir, name, confined[name]);
+      }
+      const result = await spec.handler(ctx, confined);
       return { ok: true, contractVersion: CONTRACT_VERSION, action, result };
     } catch (err) {
       const code = err?.code && typeof err.code === 'string' ? err.code : err?.name === 'ConfigError' ? 'config-error' : 'action-failed';

@@ -14,6 +14,7 @@ import {
 } from '../eval/evaluator.mjs';
 import { sha256File, sha256Json } from '../core/hash.mjs';
 import { writeJson, exists } from '../core/fsx.mjs';
+import { pointerWeightDir, weightTreeDigest } from '../core/weights.mjs';
 
 // A report handed in from outside (`tmf export --report`) is only usable as a
 // gate record if it still hashes to its own `reportDigest`: otherwise the
@@ -43,7 +44,12 @@ export function assertReportIntegrity(report, { jobId = null } = {}) {
 async function checkpointRef(file) {
   if (!file) return null;
   if (!(await exists(file))) throw new Error(`checkpoint not found: ${file}`);
-  return { file, sha256: await sha256File(file) };
+  const ref = { file, sha256: await sha256File(file) };
+  // A pointer checkpoint names an external weight directory; bind its content
+  // too, so an export can prove it embeds the weights that were evaluated.
+  const weightDir = await pointerWeightDir(file);
+  if (weightDir && (await exists(weightDir))) ref.weightsDigest = await weightTreeDigest(weightDir);
+  return ref;
 }
 
 export async function runEvaluationJob({

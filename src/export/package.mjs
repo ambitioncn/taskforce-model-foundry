@@ -11,6 +11,8 @@ import { copyFile, readFile, readdir } from 'node:fs/promises';
 import { ensureDir, writeJson, writeFileAtomic, exists } from '../core/fsx.mjs';
 import { sha256File, sha256Json, stableStringify } from '../core/hash.mjs';
 import { VERSION } from '../version.mjs';
+import { assertReportIntegrity } from '../jobs/evaluate.mjs';
+import { EMBED_EXTENSIONS, EMBED_MAX_DEPTH, weightEntriesDigest } from '../core/weights.mjs';
 
 export const EXPORT_FORMAT = 'tmf.export/v1';
 
@@ -71,7 +73,7 @@ function renderModelCard({ name, version, createdAt, report, artifacts, config, 
   const num = (v) => (typeof v === 'number' ? v.toFixed(6) : 'n/a');
   const pct = (v) => (typeof v === 'number' ? `${(v * 100).toFixed(2)}%` : 'n/a');
   const gateRows = (report.gates?.results ?? [])
-    .map((r) => `| ${r.id} | ${r.metric} | ${r.comparator ?? ''} ${r.threshold} | ${num(r.value)} | ${r.passed ? 'pass' : 'FAIL'} |`)
+    .map((r) => `| ${r.id} | ${r.metric} | ${r.comparator ?? ''} ${r.threshold} | ${num(r.actual)} | ${r.ok ? 'pass' : 'FAIL'} |`)
     .join('\n');
   return `# Model card: ${name} ${version}
 
@@ -186,8 +188,6 @@ Rollback is complete when the served checksum matches \`weights/base.json\` in
 // Depth-bounded, extension-filtered copy of a weight directory into the bundle.
 // The same filter the `hf-peft` fingerprint uses, so what gets embedded is what
 // identifies the checkpoint.
-const EMBED_EXTENSIONS = ['.safetensors', '.bin', '.pt', '.json', '.model', '.txt'];
-const EMBED_MAX_DEPTH = 3;
 const EMBED_MAX_BYTES = 512 * 1024 * 1024;
 
 async function copyWeightTree(from, to, { depth = 0, budget } = {}) {
@@ -247,6 +247,54 @@ async function embedExternalWeights({ pointerFile, root, role }) {
   return files;
 }
 
+const CHECKPOINT_ROLES = ['base', 'adapter', 'tuned'];
+
+// Every exported checkpoint must be byte-identical to the one the passed
+// report evaluated; otherwise the verdict would vouch for untested weights.
+function assertEvaluatedCheckpoint(evalReport, role, sha256) {
+  const evaluated = evalReport.inputs?.[`${role}Checkpoint`]?.sha256 ?? null;
+  if (evaluated !== sha256) {
+    throw new ExportBlockedError(
+      `export blocked: the ${role} checkpoint differs from the one evaluated (sha256 ${sha256} vs ${evaluated ?? 'none'})`,
+      { status: 'checkpoint_mismatch' },
+    );
+  }
+}
+
+function assertEvaluatedWeights(evalReport, role, embedded) {
+  if (embedded.length === 0) return;
+  const evaluated = evalReport.inputs?.[`${role}Checkpoint`]?.weightsDigest ?? null;
+  const prefix = `weights/${role}-weights/`;
+  const actual = weightEntriesDigest(embedded.map((f) => [f.path.slice(prefix.length), f.sha256]));
+  if (evaluated !== actual) {
+    throw new ExportBlockedError(
+      evaluated
+        ? `export blocked: the ${role} weight directory changed after evaluation`
+        : `export blocked: the evaluation did not record the ${role} weight directory digest; re-evaluate before exporting`,
+      { status: 'checkpoint_mismatch' },
+    );
+  }
+}
+
+// The bundled eval-report.json must be the report that passed the gate.
+async function assertBundledReportIsEvaluated(file, evalReport) {
+  let bundled;
+  try {
+    bundled = JSON.parse(await readFile(file, 'utf8'));
+  } catch {
+    bundled = null;
+  }
+  let intact = false;
+  try {
+    intact = Boolean(bundled) && assertReportIntegrity(bundled) && true;
+  } catch {
+    intact = false;
+  }
+  if (!intact || bundled.reportDigest !== evalReport.reportDigest) {
+    throw new ExportBlockedError('export blocked: the report file to bundle is not the verified evaluation report', { status: 'report_mismatch' });
+  }
+}
+
 export async function exportModel({
   outDir,
   artifacts,
@@ -261,6 +309,12 @@ export async function exportModel({
   if (!outDir) throw new Error('exportModel requires outDir');
   if (!artifacts?.baseCheckpoint) throw new Error('exportModel requires training artifacts with a baseCheckpoint');
   assertDeliverable(evalReport);
+  for (const role of CHECKPOINT_ROLES) {
+    const evaluated = Boolean(evalReport.inputs?.[`${role}Checkpoint`]);
+    if (evaluated !== Boolean(artifacts[`${role}Checkpoint`])) {
+      throw new ExportBlockedError(`export blocked: the ${role} checkpoint being exported was not the one evaluated`, { status: 'checkpoint_mismatch' });
+    }
+  }
 
   const createdAt = clock();
   const root = path.resolve(outDir);
@@ -284,6 +338,8 @@ export async function exportModel({
     if (copy.role === 'external-quality-report' && copiedSha256 !== externalQuality.fileSha256) {
       throw new Error('external quality evidence changed between verification and export copy');
     }
+    if (copy.role === 'eval-report') await assertBundledReportIsEvaluated(dest, evalReport);
+    if (CHECKPOINT_ROLES.includes(copy.role)) assertEvaluatedCheckpoint(evalReport, copy.role, copiedSha256);
     files.push({ path: copy.to, role: copy.role, sha256: copiedSha256, source: copy.from });
   }
   // A `hf-peft` checkpoint file is a *pointer*: it names a local model dir and
@@ -295,6 +351,7 @@ export async function exportModel({
   for (const copy of copies) {
     if (!copy.to.startsWith('weights/')) continue;
     const embedded = await embedExternalWeights({ pointerFile: copy.from, root, role: copy.role });
+    assertEvaluatedWeights(evalReport, copy.role, embedded);
     for (const entry of embedded) files.push(entry);
   }
   if (!evalReport.reportFile) {

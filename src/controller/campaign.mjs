@@ -162,6 +162,29 @@ async function materializeProposal(loaded, candidate) {
   return file;
 }
 
+// The config a trial runs with must be the one hashed at submission. Proposal
+// candidates carry it in memory; explicit candidates are re-read and re-hashed.
+async function loadFrozenConfig(candidate, configFile, baseDir) {
+  if (candidate.config) return candidate.config;
+  if (await sha256File(configFile) !== candidate.configSha256) {
+    throw new Error(`${candidate.id}: config ${configFile} changed after campaign submission`);
+  }
+  const { config } = await loadConfig({ file: configFile, baseDir });
+  if (await sha256File(configFile) !== candidate.configSha256) {
+    throw new Error(`${candidate.id}: config ${configFile} changed after campaign submission`);
+  }
+  return config;
+}
+
+async function assertDatasetsFrozen(candidate, config) {
+  for (const dataset of candidate.datasetDigests ?? []) {
+    const file = path.resolve(config.baseDir, dataset.path);
+    if (!(await exists(file)) || await sha256File(file) !== dataset.sha256) {
+      throw new Error(`${candidate.id}: dataset ${dataset.path} changed after campaign submission`);
+    }
+  }
+}
+
 /** Runs a frozen, bounded campaign; replay skips every completed trial. */
 export async function runCampaign({ planFile, signal = null, resumeCancelled = false } = {}) {
   const loaded = await loadCampaign(planFile);
@@ -175,7 +198,12 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
     if (spent + candidate.steps > plan.budget.maxTotalTrainSteps) return { state: 'skipped_step_budget' };
     if (Date.now() >= Date.parse(plan.budget.deadlineAt)) return { state: 'skipped_deadline' };
     const configFile = await materializeProposal(loaded, candidate);
-    const trainResult = await train({ config: candidate.config ?? null, configFile, baseDir: loaded.baseDir,
+    // Train, evaluate and decide strictly on the snapshot taken at submission:
+    // the verified config object is passed on (never re-read from disk), and
+    // the datasets are re-hashed at every phase boundary.
+    const frozenConfig = await loadFrozenConfig(candidate, configFile, loaded.baseDir);
+    await assertDatasetsFrozen(candidate, frozenConfig);
+    const trainResult = await train({ config: frozenConfig, configFile, baseDir: loaded.baseDir,
       jobId: candidate.jobId, signal, resume: true, resumeCancelled });
     if (trainResult.job.state !== 'succeeded') throw new Error(`${candidate.id}: training did not succeed`);
     const reportFile = path.join(runRoot, candidate.jobId, 'eval-report.json');
@@ -183,21 +211,23 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
     let artifacts = trainResult.artifacts;
     if (report) {
       assertReportIntegrity(report, { jobId: candidate.jobId });
-      if (report.lineage?.externalQualityContractDigest !== candidate.qualityDigest ||
-          report.lineage?.gateDefinitionsDigest !== candidate.gatesDigest) {
-        throw new Error(`${candidate.id}: existing report has incompatible frozen gates or quality lineage`);
-      }
     } else {
-      ({ report, artifacts } = await evaluate({ config: candidate.config ?? null, configFile, baseDir: loaded.baseDir,
+      await assertDatasetsFrozen(candidate, frozenConfig);
+      ({ report, artifacts } = await evaluate({ config: frozenConfig, configFile, baseDir: loaded.baseDir,
         jobId: candidate.jobId, reportFile }));
     }
+    if (report.lineage?.externalQualityContractDigest !== candidate.qualityDigest ||
+        report.lineage?.gateDefinitionsDigest !== candidate.gatesDigest) {
+      throw new Error(`${candidate.id}: evaluation report has incompatible frozen gates or quality lineage`);
+    }
+    await assertDatasetsFrozen(candidate, frozenConfig);
     const technicalPassed = Boolean(report.verdict?.deliveryEligible);
     let quality = null;
     if (technicalPassed && qualityRunner) {
       if (await sha256File(qualityRunner.moduleFile) !== qualityRunner.moduleSha256) {
         throw new Error('quality runner changed after campaign submission');
       }
-      const context = await qualityContext({ config: candidate.config ?? null, configFile, baseDir: loaded.baseDir,
+      const context = await qualityContext({ config: frozenConfig, configFile, baseDir: loaded.baseDir,
         jobId: candidate.jobId, evalReport: report });
       const qualityReportFile = path.join(runRoot, candidate.jobId, 'quality-report.json');
       const verifyQuality = (evidence) => verifyExternalQuality({ contract: context.contract, evidence,

@@ -206,6 +206,19 @@ normally, and all seven compute actions are refused with
 partial job appears. Mount read-only wherever the host cannot itself vouch that
 training was authorized.
 
+**Workspace confinement.** Every path param is resolved against the mounted
+`baseDir` (following symlinks through the nearest existing ancestor) and
+refused with `path-outside-workspace` when it lands outside it. A `jobId` must
+name a single directory under the run root: separators, `.` and `..` are
+rejected.
+
+**Gates are project policy.** `tmf_evaluate` accepts an ad hoc `gates` array
+for exploration, but `tmf_export` only accepts a report evaluated with the
+project's own `eval.gates` (or the defaults when none are declared), for the job
+being exported, whose evaluated checkpoints — and, for pointer checkpoints, the
+referenced weight directory — are byte-identical to what is packaged. A model
+cannot loosen its own bar and ship.
+
 ## 5. Error codes
 
 Stable codes, shared by both adapters, returned as data rather than thrown.
@@ -220,6 +233,7 @@ A host can branch on `error.code` without parsing messages.
 | `invalid-params` | Arguments did not decode to a plain object. |
 | `unknown-params` | A param outside the action's accepted list was supplied. |
 | `missing-params` | A required param was absent or null. |
+| `path-outside-workspace` | A path param (`configFile`, `planFile`, `outDir`, `reportFile`, `evalReport`, `qualityReport`) resolves outside the mounted `baseDir`, directly or through a symlink. Nothing is read or written. |
 | `compute-not-authorized` | Compute action on an `allowCompute: false` mount. |
 | `config-error` | Config file missing, unparsable or internally inconsistent. |
 | `action-failed` | Fallback for any other handler failure; message carries the detail. |

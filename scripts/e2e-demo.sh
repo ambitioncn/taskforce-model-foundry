@@ -6,18 +6,28 @@
 # re-read from disk afterwards. No private data and no network are involved.
 #
 # Usage:
-#   bash scripts/e2e-demo.sh [workdir]
+#   bash scripts/e2e-demo.sh [workdir]           # a supplied workdir is never removed
 #   TMF_DEMO_KEEP=1 bash scripts/e2e-demo.sh    # keep the workdir for inspection
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMF="node $REPO/bin/tmf.mjs"
-WORKDIR="${1:-$(mktemp -d "${TMPDIR:-/tmp}/tmf-demo-XXXXXX")}"
+# Only a workdir this script created with mktemp is ever removed. A directory
+# passed by the caller belongs to the caller and is always kept.
+if [ -n "${1:-}" ]; then
+  WORKDIR="$1"
+  OWN_WORKDIR=0
+else
+  WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/tmf-demo-XXXXXX")"
+  OWN_WORKDIR=1
+fi
 mkdir -p "$WORKDIR"
 
 finish() {
   status=$?
-  if [ "${TMF_DEMO_KEEP:-0}" = "1" ] || [ "$status" -ne 0 ]; then
+  if [ "$OWN_WORKDIR" != "1" ]; then
+    echo "workdir kept (supplied by caller): $WORKDIR"
+  elif [ "${TMF_DEMO_KEEP:-0}" = "1" ] || [ "$status" -ne 0 ]; then
     echo "workdir kept for inspection: $WORKDIR"
   else
     rm -rf "$WORKDIR"

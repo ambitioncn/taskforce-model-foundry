@@ -163,6 +163,10 @@ a half-overridden gate set silently drops checks; an empty list, a duplicate
 gate id, an unknown comparator and a `minSamples` without its `sampleMetric`
 are all config errors reported by path. A project that narrows its gates is
 stating, on the record, which quality bar its deliverable was actually held to.
+Export enforces that bar: a report evaluated with ad hoc gates, for another
+job, or for checkpoints that differ from the ones being packaged is refused
+with `EXPORT_BLOCKED`. `hf-peft` reports written before weight-directory
+digests were recorded must be re-evaluated before export.
 
 `tmf doctor` grades an absent or unreadable config as a *warning* and still
 exits `0`, so the environment and backend verdict survives a project that has

@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { synthesize } from '../src/api.mjs';
+import { sha256File } from '../src/core/hash.mjs';
 import { buildProposalPool, chooseNextProposal, chooseReflectiveProposal, reflectOnFailedTrial, gateFailureSeverity } from '../src/controller/index.mjs';
 import { loadCampaign, runCampaign } from '../src/controller/campaign.mjs';
 
@@ -161,6 +163,95 @@ test('failed campaign trials retain reflection, proposed action, and frozen gate
   assert.equal(run.result.trials[1].proposal.parentId, 'p-1-1');
   assert.equal(run.result.trials[1].stepsCharged, 2);
   assert.equal((await runCampaign({ planFile })).replayed, true);
+});
+
+// A campaign whose local quality runner reports `rates[candidateId]` as
+// quality.passRate; the frozen gate requires passRate >= 0.95.
+async function qualityFixture(t, { rates, strategy = 'reflective', stopOnTechnicalPass = true }) {
+  const { dir, planFile } = await fixture(t);
+  const runnerFile = path.join(dir, 'quality-runner.mjs');
+  const qualityUrl = pathToFileURL(path.resolve('src/eval/external-quality.mjs')).href;
+  const hashUrl = pathToFileURL(path.resolve('src/core/hash.mjs')).href;
+  await fs.writeFile(runnerFile, `import fs from 'node:fs/promises';
+import { sealExternalQualityEvidence } from ${JSON.stringify(qualityUrl)};
+import { sha256Json } from ${JSON.stringify(hashUrl)};
+const RATES = ${JSON.stringify(rates)};
+export async function runQuality({ contract, jobId, evalReport, checkpointSha256, reportFile }) {
+  const rate = RATES[jobId.split('--').pop()];
+  const report = sealExternalQualityEvidence({ format: 'tmf.external-quality/v1', jobId,
+    suiteSha256: contract.suiteSha256, scorerSha256: contract.scorerSha256,
+    contractDigest: sha256Json(contract), checkpointSha256,
+    evalReportDigest: evalReport.reportDigest,
+    tunedFingerprint: evalReport.lineage.tunedFingerprint,
+    metrics: { quality: { passRate: rate, count: 120 } } });
+  await fs.writeFile(reportFile, JSON.stringify(report));
+}
+`);
+  const configFile = path.join(dir, 'base.json');
+  const config = JSON.parse(await fs.readFile(configFile));
+  config.eval.externalQuality = { suiteSha256: 'a'.repeat(64), scorerSha256: await sha256File(runnerFile),
+    gates: [{ id: 'quality-pass-rate', metric: 'quality.passRate', comparator: 'gte',
+      threshold: 0.95, sampleMetric: 'quality.count', minSamples: 120 }] };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  const plan = JSON.parse(await fs.readFile(planFile));
+  plan.proposal.strategy = strategy;
+  plan.policy = { stopOnTechnicalPass, rankMetric: 'quality.passRate', direction: 'max' };
+  plan.qualityRunner = { moduleFile: 'quality-runner.mjs' };
+  await fs.writeFile(planFile, JSON.stringify(plan));
+  return { dir, planFile, runnerFile };
+}
+
+test('external quality failure reflects and advances to a new bounded candidate', async (t) => {
+  const { planFile, runnerFile } = await qualityFixture(t, { rates: { 'p-1': 0.8, 'p-0': 1.0, 'p-2': 1.0 } });
+  const run = await runCampaign({ planFile });
+  assert.equal(run.result.trials[0].state, 'quality_failed');
+  assert.equal(run.result.trials[0].reflection.observation.failedGates[0].actual, 0.8);
+  assert.equal(run.result.trials[0].reflection.observation.failedGates[0].threshold, 0.95);
+  assert.equal(run.result.trials[1].state, 'quality_passed');
+  assert.equal(run.result.status, 'quality_passed');
+  assert.equal(run.result.exported, false);
+  assert.equal(run.result.technicalOnly, false);
+  assert.equal((await runCampaign({ planFile })).replayed, true);
+  await fs.writeFile(runnerFile, `${await fs.readFile(runnerFile)}\n// changed`);
+  await assert.rejects(() => runCampaign({ planFile }), /different input\/plan digest|module SHA-256 must match/);
+});
+
+test('quality campaigns rank passing candidates by the quality metric', async (t) => {
+  // p-1 runs first; p-0 has the better quality score and must be selected.
+  const { planFile } = await qualityFixture(t, { rates: { 'p-1': 0.96, 'p-0': 0.99, 'p-2': 0.97 },
+    strategy: 'best-neighbor', stopOnTechnicalPass: false });
+  const run = await runCampaign({ planFile });
+  assert.deepEqual(run.result.trials.map((trial) => [trial.id, trial.state, trial.score]),
+    [['p-1', 'quality_passed', 0.96], ['p-0', 'quality_passed', 0.99]]);
+  assert.equal(run.result.selected.id, 'p-0');
+  assert.equal(run.result.technicalOnly, false);
+});
+
+test('a stale partial quality report from a killed worker does not block the trial', async (t) => {
+  const { dir, planFile } = await qualityFixture(t, { rates: { 'p-1': 1.0, 'p-0': 1.0, 'p-2': 1.0 } });
+  const jobDir = path.join(dir, '.tmf-run', 'proposal-run--p-1');
+  await fs.mkdir(jobDir, { recursive: true });
+  await fs.writeFile(path.join(jobDir, 'quality-report.partial.json'), '{"format":');
+  const run = await runCampaign({ planFile });
+  assert.equal(run.result.trials[0].state, 'quality_passed');
+  assert.equal(run.result.trials[0].qualityReportFile, path.join(jobDir, 'quality-report.json'));
+  await assert.rejects(fs.access(path.join(jobDir, 'quality-report.partial.json')));
+});
+
+test('invalid quality evidence never becomes the final quality report', async (t) => {
+  const { dir, planFile, runnerFile } = await qualityFixture(t, { rates: { 'p-1': 1.0, 'p-0': 1.0, 'p-2': 1.0 } });
+  // Rewrite the runner to emit unsealed evidence, and re-pin its digest.
+  await fs.writeFile(runnerFile, `import fs from 'node:fs/promises';
+export async function runQuality({ reportFile }) { await fs.writeFile(reportFile, '{"format":"tmf.external-quality/v1"}'); }
+`);
+  const configFile = path.join(dir, 'base.json');
+  const config = JSON.parse(await fs.readFile(configFile));
+  config.eval.externalQuality.scorerSha256 = await sha256File(runnerFile);
+  await fs.writeFile(configFile, JSON.stringify(config));
+  await assert.rejects(() => runCampaign({ planFile }), /external quality report digest mismatch/);
+  const jobDir = path.join(dir, '.tmf-run', 'proposal-run--p-1');
+  await assert.rejects(fs.access(path.join(jobDir, 'quality-report.json')));
+  await fs.access(path.join(jobDir, 'quality-report.partial.json'));
 });
 
 test('reflective campaign completes in a standalone background worker', async (t) => {

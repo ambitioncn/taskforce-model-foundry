@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AdamW, lrSchedule, DEFAULT_OPTIMIZER_CONFIG } from '../src/train/optimizer.mjs';
-import { buildTokenizer, encodeRecord, encodeRecords, countTokens, makeBatches } from '../src/train/dataset.mjs';
+import { buildTokenizer, encodeRecord, encodeRecords, countTokens, makeBatches, supervisedTokenCount } from '../src/train/dataset.mjs';
 import {
   registerBackend, getBackend, listBackends, probeBackends,
   resolveBackend, clearBackends, loadDefaultBackends,
@@ -165,7 +165,18 @@ test('encodeRecord truncates to maxSeqLen and keeps promptLen in range', () => {
   const tok = buildTokenizer(records);
   const enc = encodeRecord(records[0], tok, { maxSeqLen: 6 });
   assert.equal(enc.ids.length, 6);
-  assert.ok(enc.promptLen <= enc.ids.length - 1);
+  assert.ok(enc.promptLen <= enc.ids.length);
+});
+
+test('a prompt that fills maxSeqLen is skipped, never trained as its own target', () => {
+  const tok = buildTokenizer(records);
+  // r1's prompt alone is longer than 6 tokens, so no completion token fits.
+  const { examples, skipped } = encodeRecords([records[0], records[2]], tok, { maxSeqLen: 6 });
+  assert.deepEqual(examples.map((e) => e.id), ['r3']);
+  assert.deepEqual(skipped, [{ id: 'r1', reason: 'prompt_fills_max_seq_len' }]);
+  // With room for the completion the record trains, and only on the completion.
+  const roomy = encodeRecords([records[0]], tok, { maxSeqLen: 96 }).examples[0];
+  assert.ok(supervisedTokenCount(roomy) > 0 && supervisedTokenCount(roomy) < roomy.ids.length - 1);
 });
 
 test('encodeRecords skips sequences too short to train on and reports why', () => {

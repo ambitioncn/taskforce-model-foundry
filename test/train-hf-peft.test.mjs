@@ -8,8 +8,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 import { spawnSync } from 'node:child_process';
-import backend from '../src/train/backends/hf-peft.mjs';
+import backend, { trainTimeoutMs, failureCode, bindResumeCheckpoint, runBinding } from '../src/train/backends/hf-peft.mjs';
 
 const root = process.cwd();
 const modelId = path.join(root, '.tmf-run/fixtures/tiny-llama');
@@ -131,16 +132,134 @@ test('hf-peft enforces the memory bound instead of ignoring it', { skip }, async
   );
 });
 
-test('hf-peft stops before a batch that would exceed the token budget', { skip }, async () => {
+const tokenHyper = { batchSize: 1, lr: 0.001, lora: { rank: 4, alpha: 8, targets: ['q_proj', 'v_proj'] } };
+const tokenBudget = { maxSteps: 1, maxSeconds: 120, maxMemoryMb: 65536, threads: 1 };
+
+async function freshDir(name) {
+  const dir = path.join(runDir, name);
+  await fs.promises.rm(dir, { recursive: true, force: true });
+  return dir;
+}
+
+test('hf-peft refuses a batch that would exceed the hard token cap', { skip }, async () => {
   const base = await backend.createModel({ modelId, outDir: runDir });
+  const outDir = await freshDir('token-cap');
   await assert.rejects(
     () => backend.train({
-      handle: base, examplesFile, mode: 'lora', outDir: path.join(runDir, 'token-cap'),
-      hyper: { batchSize: 1, lr: 0.001, lora: { rank: 4, alpha: 8, targets: ['q_proj', 'v_proj'] } },
-      budget: { ...budget, maxTokens: 1 },
+      handle: base, examplesFile, mode: 'lora', outDir,
+      hyper: tokenHyper, budget: { ...tokenBudget, hardMaxTokens: 1 },
     }),
     (err) => err.code === 'BACKEND_TOKEN_BUDGET',
   );
+});
+
+test('hf-peft counts only trained batches, so an exact budget suffices', { skip }, async () => {
+  const base = await backend.createModel({ modelId, outDir: runDir });
+  // Identical rows: every batch of one row has the same, known token count.
+  const row = JSON.parse(fs.readFileSync(examplesFile, 'utf8').split('\n')[0]);
+  const examples = Array.from({ length: 6 }, () => row);
+  const run = (name, extra) => backend.train({ handle: base, examples, mode: 'lora', outDir: path.join(runDir, name), hyper: tokenHyper, budget: { ...tokenBudget, ...extra } });
+  for (const name of ['tokens-one', 'tokens-two', 'tokens-hard-exact', 'tokens-soft-exact']) await freshDir(name);
+  const one = await run('tokens-one', {});
+  const perRow = one.metrics.datasetTokens / examples.length;
+  // Only the batch that trained is counted, not the one the loader prefetched.
+  assert.equal(one.metrics.tokensSeen, perRow);
+  assert.equal((await run('tokens-two', { maxSteps: 2 })).metrics.tokensSeen, 2 * perRow);
+  // A budget of exactly one step's tokens lets that step run, as a hard cap
+  // and as a soft cap.
+  const hard = await run('tokens-hard-exact', { hardMaxTokens: perRow });
+  assert.equal(hard.metrics.steps, 1);
+  const soft = await run('tokens-soft-exact', { maxTokens: perRow });
+  assert.equal(soft.metrics.steps, 1);
+  assert.equal(soft.stopReason, 'completed');
+});
+
+test('hf-peft soft token cap stops gracefully and still saves the adapter', { skip }, async () => {
+  const base = await backend.createModel({ modelId, outDir: runDir });
+  const trained = await backend.train({
+    handle: base, examplesFile, mode: 'lora', outDir: await freshDir('tokens-soft-stop'),
+    hyper: tokenHyper, budget: { ...tokenBudget, maxSteps: 50, maxTokens: 1 },
+  });
+  assert.equal(trained.stopReason, 'max_tokens');
+  assert.equal(trained.metrics.steps, 0);
+  assert.equal(trained.metrics.tokensSeen, 0);
+  assert.ok(fs.existsSync(trained.handle.adapterDir));
+});
+
+test('hf-peft trains plain-text records, supervising every position', { skip }, async () => {
+  const base = await backend.createModel({ modelId, outDir: runDir });
+  const trained = await backend.train({
+    handle: base, mode: 'lora', outDir: await freshDir('text-rows'),
+    examples: [{ text: 'alpha beta gamma delta' }, { text: 'epsilon zeta eta theta' }],
+    hyper: { ...tokenHyper, lr: 0.05 }, budget: { ...tokenBudget, maxSteps: 2 },
+  });
+  assert.equal(trained.metrics.steps, 2);
+  assert.ok(trained.metrics.parameterL2Delta > 0);
+  assert.equal(trained.metrics.supervisedTokensSeen, trained.metrics.tokensSeen);
+});
+
+test('hf-peft resume reports only the steps of this attempt', { skip }, async () => {
+  const base = await backend.createModel({ modelId, outDir: runDir });
+  const dir = await freshDir('resume-metrics');
+  const first = await backend.train({ handle: base, examplesFile, mode: 'lora', outDir: dir, hyper: tokenHyper, budget: { ...tokenBudget, maxSteps: 2, checkpointEvery: 2 } });
+  assert.equal(first.metrics.steps, 2);
+  const resumed = await backend.train({
+    handle: base, examplesFile, mode: 'lora', outDir: dir, resume: path.join(dir, 'checkpoint-2'),
+    hyper: tokenHyper, budget: { ...tokenBudget, maxSteps: 4, checkpointEvery: 2 },
+  });
+  assert.equal(resumed.metrics.startStep, 2);
+  assert.equal(resumed.metrics.totalSteps, 4);
+  assert.equal(resumed.metrics.steps, 2);
+  assert.ok(resumed.history.length > 0 && resumed.history.every((h) => h.step > 2));
+});
+
+// The rest of the contract is pure JS and runs without the Python stack.
+test('hf-peft honours hyper.steps, the job seed and both token caps in its spec', async () => {
+  const outDir = path.join(runDir, 'spec-render');
+  const render = (args) => backend.renderTrainingScript({ handle: { modelId: 'local/tiny' }, examplesFile: 'x.jsonl', outDir, ...args });
+  const steps = await render({ hyper: { steps: 120 } });
+  assert.equal(steps.spec.budget.maxSteps, 120);
+  assert.equal(steps.spec.budget.stepBudgetSource, 'hyper.steps');
+  assert.equal((await render({ hyper: { steps: 120 }, budget: { maxSteps: 7 } })).spec.budget.maxSteps, 7);
+  assert.equal((await render({})).spec.budget.maxSteps, 20);
+  const a = await render({ seed: 'seed-a' });
+  const b = await render({ seed: 'seed-b' });
+  assert.ok(Number.isInteger(a.spec.seed) && a.spec.seed !== b.spec.seed, 'the job seed must reach the worker');
+  assert.equal((await render({ seed: 'seed-a' })).spec.seed, a.spec.seed, 'the derived seed is stable');
+  assert.equal((await render({ seed: 'seed-a', hyper: { seed: 42 } })).spec.seed, 42);
+  const caps = await render({ budget: { maxTokens: 500, hardMaxTokens: 300 } });
+  assert.equal(caps.spec.budget.maxTokens, 500);
+  assert.equal(caps.spec.budget.hardMaxTokens, 300);
+});
+
+test('hf-peft sets no hidden wall-clock kill and labels a timeout as one', () => {
+  assert.equal(trainTimeoutMs({}), null);
+  assert.equal(trainTimeoutMs({ maxSeconds: 60 }), 180000);
+  // The timeout itself kills with SIGKILL; it must not read as a resource limit.
+  assert.equal(failureCode({ timedOut: true, signal: 'SIGKILL' }), 'BACKEND_TIMEOUT');
+  assert.equal(failureCode({ signal: 'SIGKILL' }), 'BACKEND_RESOURCE_LIMIT');
+  assert.equal(failureCode({ code: 1 }, 'x TMF_TRAIN_TOKEN_BUDGET_EXCEEDED y'), 'BACKEND_TOKEN_BUDGET');
+});
+
+test('hf-peft resumes only its own checkpoints and skips a torn trainer state', async () => {
+  const dir = path.join(runDir, 'binding');
+  await fs.promises.rm(dir, { recursive: true, force: true });
+  const checkpoint = async (step, state = '{"global_step":1}') => {
+    await fs.promises.mkdir(path.join(dir, `checkpoint-${step}`), { recursive: true });
+    await fs.promises.writeFile(path.join(dir, `checkpoint-${step}`, 'trainer_state.json'), state);
+  };
+  // Checkpoints left by an unrecorded (or different) run are moved aside.
+  await checkpoint(4);
+  assert.equal(await bindResumeCheckpoint(dir, 'run-a'), null);
+  assert.equal(fs.existsSync(path.join(dir, 'checkpoint-4')), false);
+  assert.ok(fs.readdirSync(dir).some((name) => name.startsWith('stale-checkpoints-')));
+  // This run's checkpoints resume, newest readable first.
+  await checkpoint(2);
+  await checkpoint(3, '{"global_st');
+  assert.equal(await bindResumeCheckpoint(dir, 'run-a'), path.join(dir, 'checkpoint-2'));
+  // Another run sharing the directory never continues run-a's weights.
+  assert.equal(await bindResumeCheckpoint(dir, 'run-b'), null);
+  assert.equal(fs.existsSync(path.join(dir, 'checkpoint-2')), false);
 });
 
 test('hf-peft refuses a model that is not on local disk', { skip }, async () => {
@@ -178,4 +297,19 @@ test('hf-peft train() rejects a call with neither examples nor examplesFile', as
     () => backend.train({ handle: { modelId: 'local/tiny', mode: 'lora' }, outDir: path.join(runDir, 'no-examples'), budget: { maxSteps: 1 } }),
     (err) => /requires examplesFile or examples/.test(err.message) || err.code === 'BACKEND_UNAVAILABLE',
   );
+});
+
+test('the hf-peft run binding ignores stop conditions so a tightened resume keeps its checkpoints', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmf-binding-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const examplesFile = path.join(dir, 'train.jsonl');
+  fs.writeFileSync(examplesFile, '{"prompt":"a","completion":"b"}\n');
+  const spec = (budget, extra = {}) => ({ op: 'train', modelId: 'm', mode: 'lora', examplesFile, outDir: dir, resumeFrom: null,
+    lr: 0.001, seed: 1, budget: { maxSteps: 10, maxTokens: 1000, hardMaxTokens: 5000, maxSeconds: 60, checkpointEvery: 2, ...budget }, ...extra });
+  const base = await runBinding(spec({}));
+  assert.equal(await runBinding(spec({ maxTokens: 10, hardMaxTokens: 20, maxSeconds: 5, checkpointEvery: 1 })), base);
+  assert.notEqual(await runBinding(spec({ maxSteps: 11 })), base, 'maxSteps drives the LR schedule');
+  assert.notEqual(await runBinding(spec({}, { lr: 0.002 })), base);
+  fs.writeFileSync(examplesFile, '{"prompt":"a","completion":"c"}\n');
+  assert.notEqual(await runBinding(spec({})), base, 'different data is a different run');
 });

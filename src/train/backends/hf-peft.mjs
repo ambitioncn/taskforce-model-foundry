@@ -25,7 +25,8 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomic, ensureDir, readJson } from '../../core/fsx.mjs';
-import { sha256File } from '../../core/hash.mjs';
+import { sha256File, sha256Json } from '../../core/hash.mjs';
+import { resolveStepBudget } from './builtin-js.mjs';
 
 // `datasets` and `accelerate` are imported by the training path, so a probe
 // that omitted them would report "available" for an environment that cannot
@@ -59,7 +60,9 @@ function runPython(args, { timeoutMs = 600000, cwd, signal } = {}) {
     let stderr = '';
     let cancelled = false;
     let timedOut = false;
-    const timer = setTimeout(() => {
+    // A null timeout means no wall-clock kill: a caller that set no time
+    // budget must not be killed by a hidden default.
+    const timer = timeoutMs == null ? null : setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
       stderr += `\ntimed out after ${timeoutMs}ms`;
@@ -127,6 +130,115 @@ function parseResult(result, op) {
   return JSON.parse(line.slice(RESULT_PREFIX.length).trim());
 }
 
+// hf-peft trains this many steps when neither trainBudget.maxSteps nor
+// hyper.steps is set; a CPU-sized default, unlike the builtin backend's.
+const DEFAULT_HF_MAX_STEPS = 20;
+
+// torch seeds are integers, while the job seed is a string label: derive a
+// stable 31-bit integer from it so that changing the job seed changes the run.
+export function numericSeed(value) {
+  if (Number.isInteger(value) && value >= 0) return value;
+  if (value === null || value === undefined) return 1;
+  return crypto.createHash('sha256').update(String(value)).digest().readUInt32BE(0) & 0x7fffffff;
+}
+
+function trainSpec({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode, resumeFrom = null, seed = null }) {
+  const limits = limitsFrom(budget, { ...hyper, maxSeqLen: handle?.modelConfig?.maxSeqLen ?? hyper.maxSeqLen });
+  const steps = resolveStepBudget({ budget, hyper });
+  return {
+    op: 'train',
+    modelId: handle?.modelId ?? 'MODEL_ID',
+    adapterDir: handle?.adapterDir ?? null,
+    mode: mode ?? handle?.mode ?? 'lora',
+    hf: handle?.modelConfig?.hf ?? {},
+    examplesFile,
+    outDir,
+    resumeFrom,
+    batchSize: hyper.batchSize ?? 2,
+    lr: hyper.lr ?? 1e-3,
+    // An explicit hyper.seed wins; otherwise the job seed is honoured.
+    seed: hyper.seed ?? numericSeed(seed),
+    lora: hyper.lora ?? { rank: 8, alpha: 16, targets: ['q_proj', 'v_proj'] },
+    budget: {
+      maxSteps: steps.source === 'default' ? DEFAULT_HF_MAX_STEPS : steps.maxSteps,
+      stepBudgetSource: steps.source === 'default' ? 'hf-peft-default' : steps.source,
+      // Soft cap: stop gracefully before a batch that would cross it.
+      maxTokens: budget.maxTokens ?? null,
+      // Hard cap (e.g. the job's remaining token budget): fail rather than cross it.
+      hardMaxTokens: budget.hardMaxTokens ?? null,
+      maxSeconds: budget.maxSeconds ?? null,
+      checkpointEvery: budget.checkpointEvery ?? 0,
+    },
+    ...limits,
+  };
+}
+
+// Classifies a failed worker exit. The timeout kills the worker with SIGKILL
+// too, so it is checked before the signal; otherwise every timeout would read
+// as a resource limit.
+export function failureCode(result, stderr = '', memoryBound = false) {
+  if (/TMF_TRAIN_TOKEN_BUDGET_EXCEEDED/.test(stderr)) return 'BACKEND_TOKEN_BUDGET';
+  if (result.timedOut) return 'BACKEND_TIMEOUT';
+  if (memoryBound) return 'BACKEND_MEMORY_LIMIT';
+  if (result.signal === 'SIGKILL') return 'BACKEND_RESOURCE_LIMIT';
+  return 'BACKEND_FAILED';
+}
+
+// Wall-clock kill for a training worker: none unless a time budget was set,
+// plus a grace period for the cooperative in-worker stop and adapter save.
+export function trainTimeoutMs(budget = {}) {
+  return budget.maxSeconds == null ? null : (budget.maxSeconds + 120) * 1000;
+}
+
+const BINDING_FILE = 'run-binding.json';
+
+// Identity of a training run: everything that shapes the weights, plus the
+// content of the examples. A checkpoint is only resumed by the run it belongs
+// to, so a different run sharing an outDir cannot continue foreign weights.
+export async function runBinding(spec) {
+  const { outDir, resumeFrom, examplesFile, op, budget = {}, ...shape } = spec;
+  // Stop conditions (token caps, wall clock, checkpoint cadence) do not change
+  // the training trajectory, and a resume may legitimately tighten them; only
+  // what shapes the weights (incl. maxSteps, which drives the LR schedule) binds.
+  const { maxTokens, hardMaxTokens, maxSeconds, checkpointEvery, ...trajectory } = budget;
+  return sha256Json({ format: 'tmf-hf-run-binding-v1', ...shape, budget: trajectory, examplesSha256: await sha256File(examplesFile) });
+}
+
+function trainerStateReadable(dir) {
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(dir, 'trainer_state.json'), 'utf8'));
+    return Boolean(state) && typeof state === 'object';
+  } catch {
+    return false;
+  }
+}
+
+// Returns the newest complete checkpoint of this run, or null. Checkpoints of
+// any other (or unrecorded) run are moved aside, never deleted, so they can
+// neither be resumed nor mixed into this run's checkpoint sequence.
+export async function bindResumeCheckpoint(outDir, binding) {
+  await ensureDir(outDir);
+  const bindingFile = path.join(outDir, BINDING_FILE);
+  let recorded = null;
+  try { recorded = JSON.parse(fs.readFileSync(bindingFile, 'utf8')).binding ?? null; } catch { recorded = null; }
+  const checkpoints = fs.readdirSync(outDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && /^checkpoint-\d+$/.test(entry.name))
+    .map((entry) => ({ step: Number(entry.name.slice('checkpoint-'.length)), name: entry.name, path: path.join(outDir, entry.name) }))
+    .sort((a, b) => b.step - a.step);
+  if (recorded !== binding) {
+    if (checkpoints.length > 0) {
+      const stale = path.join(outDir, `stale-checkpoints-${Date.now()}`);
+      await ensureDir(stale);
+      for (const checkpoint of checkpoints) fs.renameSync(checkpoint.path, path.join(stale, checkpoint.name));
+    }
+    await writeFileAtomic(bindingFile, `${JSON.stringify({ binding })}\n`);
+    return null;
+  }
+  // A kill while the trainer writes its state can leave trainer_state.json
+  // truncated; such a checkpoint is skipped in favour of the previous one.
+  return checkpoints.find((checkpoint) => trainerStateReadable(checkpoint.path))?.path ?? null;
+}
+
 async function writeSpec(spec, { outDir, op }) {
   await ensureDir(outDir);
   const file = path.join(outDir, `hf-peft-${op}-spec.json`);
@@ -169,10 +281,7 @@ async function runOp(op, spec, { outDir, timeoutMs, signal }) {
       `hf-peft ${op} failed (exit ${result.code}${result.signal ? `, signal ${result.signal}` : ''})`
       + `${memoryBound ? ' due to the configured memory limit' : ''}: ${stderr.slice(-500)}`,
     );
-    err.code = /TMF_TRAIN_TOKEN_BUDGET_EXCEEDED/.test(stderr) ? 'BACKEND_TOKEN_BUDGET'
-      : memoryBound ? 'BACKEND_MEMORY_LIMIT'
-      : result.signal === 'SIGKILL' ? 'BACKEND_RESOURCE_LIMIT'
-        : result.timedOut ? 'BACKEND_TIMEOUT' : 'BACKEND_FAILED';
+    err.code = failureCode(result, stderr, memoryBound);
     err.specFile = specFile;
     err.stderrTail = stderr.slice(-500);
     throw err;
@@ -415,30 +524,9 @@ const backend = {
   // The spec and command are written to disk even when the backend is
   // unavailable, so the training recipe this backend would run is reviewable
   // without running it.
-  async renderTrainingScript({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode, resumeFrom = null }) {
+  async renderTrainingScript({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode, resumeFrom = null, seed = null }) {
     await ensureDir(outDir);
-    const limits = limitsFrom(budget, { ...hyper, maxSeqLen: handle?.modelConfig?.maxSeqLen ?? hyper.maxSeqLen });
-    const spec = {
-      op: 'train',
-      modelId: handle?.modelId ?? 'MODEL_ID',
-      adapterDir: handle?.adapterDir ?? null,
-      mode: mode ?? handle?.mode ?? 'lora',
-      hf: handle?.modelConfig?.hf ?? {},
-      examplesFile,
-      outDir,
-      resumeFrom,
-      batchSize: hyper.batchSize ?? 2,
-      lr: hyper.lr ?? 1e-3,
-      seed: hyper.seed ?? 1,
-      lora: hyper.lora ?? { rank: 8, alpha: 16, targets: ['q_proj', 'v_proj'] },
-      budget: {
-        maxSteps: budget.maxSteps ?? 20,
-        maxTokens: budget.maxTokens ?? null,
-        maxSeconds: budget.maxSeconds ?? null,
-        checkpointEvery: budget.checkpointEvery ?? 0,
-      },
-      ...limits,
-    };
+    const spec = trainSpec({ handle, examplesFile, hyper, budget, outDir, mode, resumeFrom, seed });
     const specFile = path.join(outDir, 'hf-peft-train-spec.json');
     await writeFileAtomic(specFile, `${JSON.stringify(spec, null, 2)}\n`);
     const file = path.join(outDir, 'hf-peft-train.sh');
@@ -453,6 +541,7 @@ const backend = {
     mode,
     hyper = {},
     budget = {},
+    seed = null,
     resume = null,
     signal = null,
     outDir = path.join(process.cwd(), '.tmf-run', 'hf-peft'),
@@ -469,18 +558,14 @@ const backend = {
       await writeFileAtomic(trainFile, `${examples.map((e) => JSON.stringify(e)).join('\n')}\n`);
     }
     // A cancelled CLI job re-enters the train job-step without an explicit
-    // backend resume argument. Recover only a complete Trainer checkpoint;
-    // anything after that checkpoint is deliberately replayed.
-    if (!resume && fs.existsSync(outDir)) {
-      const checkpoints = fs.readdirSync(outDir, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory() && /^checkpoint-\d+$/.test(entry.name))
-        .map((entry) => ({ step: Number(entry.name.slice('checkpoint-'.length)), path: path.join(outDir, entry.name) }))
-        .filter((entry) => fs.existsSync(path.join(entry.path, 'trainer_state.json')))
-        .sort((a, b) => b.step - a.step);
-      resume = checkpoints[0]?.path ?? null;
+    // backend resume argument. Recover only a complete Trainer checkpoint that
+    // belongs to this exact run; anything after it is deliberately replayed.
+    if (!resume && probe.available && trainFile) {
+      const binding = await runBinding(trainSpec({ handle, examplesFile: trainFile, hyper, budget, outDir, mode, seed }));
+      resume = await bindResumeCheckpoint(outDir, binding);
     }
     const rendered = await backend.renderTrainingScript({
-      handle, examplesFile: trainFile, hyper, budget, outDir, mode, resumeFrom: resume,
+      handle, examplesFile: trainFile, hyper, budget, outDir, mode, resumeFrom: resume, seed,
     });
     if (!probe.available) {
       const err = unavailable('train', probe);
@@ -490,7 +575,9 @@ const backend = {
     }
     if (!trainFile) throw new Error('hf-peft train() requires examplesFile or examples (prompt/completion records)');
     const { spec } = rendered;
-    const timeoutMs = ((budget.maxSeconds ?? 1800) + 120) * 1000;
+    // No wall-clock kill unless a time budget was set; the grace period lets
+    // the cooperative in-worker stop and the adapter save finish first.
+    const timeoutMs = trainTimeoutMs(budget);
     const { payload, specFile } = await runOp('train', spec, { outDir, timeoutMs, signal });
     return {
       metrics: payload.metrics,

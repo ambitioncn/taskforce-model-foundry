@@ -26,7 +26,17 @@ export function encodeRecord(record, tokenizer, { maxSeqLen = 96 } = {}) {
     // teaches the prefix, while dropping the prompt would teach nothing.
     ids = ids.slice(0, maxSeqLen);
   }
-  return { id: record.id, ids, promptLen: Math.min(promptLen, ids.length - 1), chars: (record.text ?? '').length };
+  // promptLen may equal ids.length when the prompt fills the window; such an
+  // example has no completion target and is skipped by encodeRecords rather
+  // than clamped, which would train the last prompt token as a target.
+  return { id: record.id, ids, promptLen: Math.min(promptLen, ids.length), chars: (record.text ?? '').length };
+}
+
+// Positions the loss is taken on: next-token targets after the prompt.
+// Mirrors TransformerModel.loss() so budgets can be checked before a step.
+export function supervisedTokenCount(example) {
+  const targets = Math.max(0, example.ids.length - 1);
+  return Math.max(0, targets - Math.max(0, (example.promptLen ?? 0) - 1));
 }
 
 export function encodeRecords(records, tokenizer, options = {}) {
@@ -36,6 +46,10 @@ export function encodeRecords(records, tokenizer, options = {}) {
     const encoded = encodeRecord(record, tokenizer, options);
     if (encoded.ids.length < 2) {
       skipped.push({ id: record.id, reason: 'too_short_after_encoding' });
+      continue;
+    }
+    if (encoded.promptLen > 0 && encoded.promptLen >= encoded.ids.length) {
+      skipped.push({ id: record.id, reason: 'prompt_fills_max_seq_len' });
       continue;
     }
     out.push(encoded);

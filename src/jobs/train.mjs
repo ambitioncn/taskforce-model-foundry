@@ -34,6 +34,21 @@ function splitFile(dataDir, name) {
 // Charging tokens as they are actually consumed is what makes `maxTokens` a
 // real cap: the throw lands inside the training loop and the runner records
 // state=budget_exceeded instead of discovering the overspend afterwards.
+// Refuses a batch before it trains when its tokens would cross the job's
+// token cap, so an over-budget batch never reaches the weights.
+function makeBeforeStepHook({ budget }) {
+  return async ({ tokens }) => {
+    const limit = budget.limits.maxTokens;
+    if (limit === null || limit === undefined) return;
+    const attempted = budget.usage.tokens + tokens;
+    if (attempted > limit) {
+      throw new BudgetExceededError(`budget exceeded: next batch would use tokens ${attempted} > ${limit}`, {
+        limit: 'maxTokens', limitValue: limit, attempted, usage: { ...budget.usage },
+      });
+    }
+  };
+}
+
 function makeStepHook({ signal, audit, budget, auditEveryStep }) {
   let lastCharged = 0;
   return async (entry) => {
@@ -207,15 +222,22 @@ export async function runTrainingJob({
             examplesFile: prepared.examplesFile ?? null,
             mode,
             hyper,
+            // trainBudget.maxTokens stays a graceful per-run stop on both
+            // backends. The job's remaining token budget is a separate hard
+            // cap: hf-peft enforces it in the worker, builtin-js through the
+            // beforeStep hook, and neither trains a batch that would cross it.
             budget: backend.id === 'hf-peft' ? {
               ...trainBudget,
-              maxTokens: jobBudget.limits.maxTokens == null ? null : jobBudget.limits.maxTokens - jobBudget.usage.tokens,
+              hardMaxTokens: jobBudget.limits.maxTokens == null ? null : jobBudget.limits.maxTokens - jobBudget.usage.tokens,
             } : trainBudget,
             seed,
             outDir: modelDir,
             signal,
             resume: null,
-            hooks: { onStep: makeStepHook({ signal, audit, budget: jobBudget, auditEveryStep }) },
+            hooks: {
+              beforeStep: makeBeforeStepHook({ budget: jobBudget }),
+              onStep: makeStepHook({ signal, audit, budget: jobBudget, auditEveryStep }),
+            },
           });
         } catch (err) {
           if (err?.code === 'BACKEND_TOKEN_BUDGET') {
@@ -225,8 +247,8 @@ export async function runTrainingJob({
         }
         const { metrics, history, stopReason } = trained;
         // HF runs outside Node, so its per-batch count returns at job-step end.
-        // The Python collator already stops before a batch that would exceed
-        // the cap; charging here records the verified consumption durably.
+        // The Python worker already refuses a batch that would exceed the hard
+        // cap; charging here records the verified consumption durably.
         if (backend.id === 'hf-peft') {
           if (!Number.isSafeInteger(metrics.tokensSeen) || metrics.tokensSeen < 0) {
             throw new Error('hf-peft did not report a valid consumed-token count');

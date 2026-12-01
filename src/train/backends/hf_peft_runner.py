@@ -99,6 +99,13 @@ def load_rows(path):
 
 
 def encode_row(tok, row, max_len):
+    if row.get("prompt") is None:
+        # A plain document trains on every position, as in the builtin backend.
+        ids = tok(row.get("text") or "", add_special_tokens=False)["input_ids"]
+        if tok.eos_token_id is not None and len(ids) < max_len:
+            ids.append(tok.eos_token_id)
+        ids = ids[:max_len]
+        return {"input_ids": ids, "labels": list(ids), "attention_mask": [1] * len(ids)}
     prompt_ids = tok(row["prompt"], add_special_tokens=False)["input_ids"]
     full_ids = tok(row["prompt"] + row.get("completion", ""), add_special_tokens=False)["input_ids"]
     # A supervised completion needs an end target. Without EOS the model is
@@ -228,11 +235,16 @@ def op_train(spec):
     max_steps = int(budget.get("maxSteps", 20))
     resume = spec.get("resumeFrom")
     checkpoint_step = int(os.path.basename(resume).removeprefix("checkpoint-")) if resume else 0
+    start_step = checkpoint_step
 
     class BudgetCallback(TrainerCallback):
         """Cooperative stop: checked between steps, never mid-kernel."""
 
         def on_step_end(self, args, state, control, **kwargs):
+            # Micro-batches of a completed optimizer step are now in the weights.
+            token_counts["input"] += token_counts["pendingInput"]
+            token_counts["supervised"] += token_counts["pendingSupervised"]
+            token_counts["pendingInput"] = token_counts["pendingSupervised"] = 0
             write_training_progress(out_dir, state.global_step, max_steps, checkpoint_step)
             if max_seconds and (time.time() - started) > float(max_seconds):
                 stop_state["reason"] = "time_budget"
@@ -281,28 +293,55 @@ def op_train(spec):
     dropped = sorted(k for k in args_kwargs if k not in supported)
     args = TrainingArguments(**{k: v for k, v in args_kwargs.items() if k in supported})
     base_collator = DataCollatorForSeq2Seq(tok, model=model, padding=True, label_pad_token_id=-100)
-    token_counts = {"input": 0, "supervised": 0}
+    # Tokens are counted when a micro-batch is about to be trained, not when it
+    # is collated: the data loader prefetches one batch ahead, so collation
+    # counts would include a batch that never reaches the weights. "pending"
+    # holds the micro-batches of the current optimizer step; they are committed
+    # in on_step_end once that step has been applied.
+    token_counts = {"input": 0, "supervised": 0, "pendingInput": 0, "pendingSupervised": 0}
+    soft_cap = budget.get("maxTokens")
+    hard_cap = budget.get("hardMaxTokens")
 
     def collator(features):
         batch = base_collator(features)
-        batch_tokens = int(batch["attention_mask"].sum())
-        if budget.get("maxTokens") is not None and token_counts["input"] + batch_tokens > int(budget["maxTokens"]):
-            raise RuntimeError("TMF_TRAIN_TOKEN_BUDGET_EXCEEDED: next batch would exceed maxTokens")
-        token_counts["input"] += batch_tokens
-        token_counts["supervised"] += int((batch["labels"] != -100).sum())
         if getattr(model.config, "model_type", None) == "gemma4":
             batch["mm_token_type_ids"] = torch.zeros_like(batch["input_ids"])
         return batch
-    trainer = Trainer(model=model, args=args, train_dataset=ds, data_collator=collator, callbacks=[BudgetCallback()])
+
+    class TokenBudgetStop(Exception):
+        """Raised before a micro-batch that would cross the soft token cap."""
+
+    class BudgetedTrainer(Trainer):
+        def training_step(self, model, inputs, *args, **kwargs):
+            batch_tokens = int(inputs["attention_mask"].sum())
+            would_use = token_counts["input"] + token_counts["pendingInput"] + batch_tokens
+            if hard_cap is not None and would_use > int(hard_cap):
+                raise RuntimeError("TMF_TRAIN_TOKEN_BUDGET_EXCEEDED: next batch would exceed the job token budget")
+            if soft_cap is not None and would_use > int(soft_cap):
+                raise TokenBudgetStop()
+            token_counts["pendingInput"] += batch_tokens
+            token_counts["pendingSupervised"] += int((inputs["labels"] != -100).sum())
+            return super().training_step(model, inputs, *args, **kwargs)
+
+    trainer = BudgetedTrainer(model=model, args=args, train_dataset=ds, data_collator=collator, callbacks=[BudgetCallback()])
 
     before = trainable_snapshot(model, torch)
-    result = trainer.train(resume_from_checkpoint=resume if resume else None)
+    result = None
+    try:
+        result = trainer.train(resume_from_checkpoint=resume if resume else None)
+    except TokenBudgetStop:
+        # The over-budget micro-batch was never forwarded and any partially
+        # accumulated step was never applied, so the weights are exactly those
+        # of the last completed step.
+        stop_state["reason"] = "max_tokens"
     after = trainable_snapshot(model, torch)
 
+    # log_history is restored from a resumed checkpoint; this attempt's work is
+    # only what came after the step it resumed from.
     history = [
         {"step": int(e["step"]), "loss": float(e["loss"])}
         for e in trainer.state.log_history
-        if "loss" in e and "step" in e
+        if "loss" in e and "step" in e and int(e["step"]) > start_step
     ]
     adapter_dir = os.path.join(out_dir, "adapter")
     model.save_pretrained(adapter_dir)
@@ -317,7 +356,8 @@ def op_train(spec):
         "peakCudaAllocatedMb": round(torch.cuda.max_memory_allocated() / 1048576, 3) if device.type == "cuda" else None,
         "mode": peft_info["mode"],
         "resumedFrom": resume or None,
-        "steps": int(trainer.state.global_step) - (int(trainer.state.global_step) - len(history) if resume else 0),
+        "steps": int(trainer.state.global_step) - start_step,
+        "startStep": start_step,
         "totalSteps": int(trainer.state.global_step),
         "firstLoss": history[0]["loss"] if history else None,
         "finalLoss": history[-1]["loss"] if history else None,
@@ -325,8 +365,8 @@ def op_train(spec):
         "trainLossMean": float(result.training_loss) if result and result.training_loss is not None else None,
         "trainableParams": trainable,
         "parameterL2Delta": round(l2_delta(before, after, torch), 8),
-        # The collator runs on each batch actually handed to Trainer, so this
-        # is an attempt-level input-token count rather than whole-dataset size.
+        # Input tokens of micro-batches in optimizer steps applied during this
+        # attempt (not whole-dataset size, not prefetched batches).
         "tokensSeen": token_counts["input"],
         "supervisedTokensSeen": token_counts["supervised"],
         "datasetTokens": int(sum(len(r["input_ids"]) for r in ds)),

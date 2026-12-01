@@ -140,8 +140,27 @@ export class JobBudget {
   }
 }
 
+/**
+ * A job id names one directory directly under the run root. Ids come from
+ * configs, CLI flags and agent tool calls, so anything that could address a
+ * different directory (separators, `.`/`..`, NUL) is rejected rather than
+ * joined into a path.
+ */
+export function assertJobIdConfined(root, jobId) {
+  if (typeof jobId !== 'string' || jobId.length === 0 || jobId.length > 200 ||
+      jobId === '.' || jobId === '..' || /[/\\\0]/.test(jobId)) {
+    throw new Error(`unsafe jobId ${JSON.stringify(jobId)}: a job id must name a single directory under the run root`);
+  }
+  const base = path.resolve(root);
+  const dir = path.resolve(base, jobId);
+  if (path.dirname(dir) !== base) {
+    throw new Error(`unsafe jobId ${JSON.stringify(jobId)}: resolves outside the run root`);
+  }
+  return dir;
+}
+
 function jobPaths(root, jobId) {
-  const dir = path.join(root, jobId);
+  const dir = assertJobIdConfined(root, jobId);
   return {
     dir,
     state: path.join(dir, 'state.json'),

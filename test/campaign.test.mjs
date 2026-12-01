@@ -63,6 +63,34 @@ test('campaign rejects post-hoc gate or data edits and freezes the budget', asyn
   await assert.rejects(() => runCampaign({ planFile }), /different input\/plan digest|candidates must share/);
 });
 
+test('loosening gates while a campaign runs cannot turn a failure into a pass', async (t) => {
+  const { dir, planFile } = await fixture(t);
+  const setThreshold = async (threshold) => {
+    for (const name of ['candidate-0.json', 'candidate-1.json']) {
+      const file = path.join(dir, name);
+      const config = JSON.parse(await fs.readFile(file));
+      config.eval.gates[0].threshold = threshold;
+      await fs.writeFile(file, JSON.stringify(config));
+    }
+  };
+  await setThreshold(0.0001); // unreachable: every candidate must fail
+  const running = runCampaign({ planFile }).then((value) => ({ value }), (error) => ({ error }));
+  const firstJobState = path.join(dir, '.tmf-run', 'fixture--c0', 'state.json');
+  while (!(await fs.access(firstJobState).then(() => true, () => false))) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  await setThreshold(100); // an operator or agent loosens the frozen gate mid-run
+  const outcome = await running;
+  if (outcome.error) {
+    assert.match(outcome.error.message, /changed after campaign submission/);
+  } else {
+    assert.equal(outcome.value.result.status, 'no_candidate_passed');
+  }
+  const report = JSON.parse(await fs.readFile(path.join(dir, '.tmf-run', 'fixture--c0', 'eval-report.json')));
+  assert.equal(report.lineage.gateDefinitions[0].threshold, 0.0001, 'the first trial was judged by the frozen gate');
+  assert.equal(report.verdict.status, 'failed');
+});
+
 test('standalone background campaign deduplicates and reaches a durable decision', async (t) => {
   const { planFile } = await fixture(t);
   const old = process.env.TMF_BACKGROUND_LAUNCHER;

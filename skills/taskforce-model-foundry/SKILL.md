@@ -83,6 +83,14 @@ license: MIT
    further work, report blocked/needs-attention with the precise blocker and
    resume condition. Never represent a partial technical pass as model acceptance.
 
+   A GPU deadline or spend cap stops GPU work, **not** already-authorized
+   read-only/CPU diagnosis. If such work remains, keep a bounded continuation
+   active with a concrete next artifact, progress cursor, and completion gate;
+   verify its first scheduled check actually runs. A notification-only watcher
+   does not substitute for that work continuation. When no authorized route
+   remains, say explicitly that compute is stopped and what would permit
+   resumption.
+
 10. For any long background train, set up status and notification coverage **at
     launch**, not after someone asks why it is quiet. Record the request ID,
     worker/unit, start time, `checkpointEvery`, expected checkpoint paths,
@@ -99,3 +107,12 @@ license: MIT
     running; a saved schedule alone does not prove alerts work. Re-arm the
     same continuation while authorized work remains. Foundry itself is
     harness-neutral and does not send chat notifications.
+
+    State the operational consequence in that terminal message: **the GPU
+    job has stopped**, whether another job will start automatically, and the
+    status of the overall acceptance contract. A phase-complete message such
+    as “evaluation finished” is not a substitute for an explicit stop notice.
+    When a continuation may expire or fail independently of the worker, use
+    an owner-routed terminal-state watcher that deduplicates durable receipts,
+    checks successful delivery, and stays silent on unchanged state. Seed it
+    with existing terminal receipts so installation does not replay old alerts.

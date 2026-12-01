@@ -131,15 +131,15 @@ class PluginMountTest(unittest.TestCase):
         ctx.tools["tmf_doctor"]["handler"]()
         self.assertEqual(json.loads(self.bridge.calls[0]["args"][2]), {})
 
-    def test_explicit_keywords_win_over_positional_dict(self):
+    def test_host_keywords_do_not_leak_into_a_positional_args_dict(self):
+        # registry.dispatch calls handler(args, **kwargs) where kwargs carry
+        # host metadata such as task_id; merging them made every call fail
+        # with unknown-params.
         ctx = self._register(CtxWithoutLog())
         handler = ctx.tools["tmf_status"]["handler"]
         self.bridge.calls.clear()
-        handler({"jobId": "from-dict", "keep": 1}, jobId="from-kwargs")
-        self.assertEqual(
-            json.loads(self.bridge.calls[0]["args"][2]),
-            {"jobId": "from-kwargs", "keep": 1},
-        )
+        handler({"jobId": "job-1"}, task_id="abc", user_task="x")
+        self.assertEqual(json.loads(self.bridge.calls[0]["args"][2]), {"jobId": "job-1"})
 
     def test_non_envelope_result_is_returned_as_json(self):
         ctx = self._register(CtxWithoutLog())

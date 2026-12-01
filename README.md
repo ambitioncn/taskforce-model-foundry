@@ -139,6 +139,12 @@ over-budget batch; after a hard-killed attempt, tokens spent since the last
 durable training-step receipt cannot be reconstructed and must not be reported
 as a verified cumulative total.
 
+Job budgets survive resumes: wall-clock time is cumulative across attempts,
+and a resume may tighten but never raise or remove a limit recorded by an
+earlier attempt. A background request whose worker dies before reporting
+`running` becomes `interrupted` after a 60-second grace period, so it can be
+retried explicitly instead of staying `queued`.
+
 Cancel and resume are stated at the precision the evidence supports.
 `Ctrl-C` or `SIGTERM` during `tmf train` aborts the job's `AbortSignal`: the
 job stops between steps, persists `cancelled` with the steps it did finish,

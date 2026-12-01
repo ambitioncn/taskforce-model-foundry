@@ -1,7 +1,7 @@
 // Filesystem helpers. Writes go through a temp file + rename so a crashed or
 // cancelled job never leaves a half-written checkpoint or report behind.
 
-import { mkdir, writeFile, rename, readFile, rm, access } from 'node:fs/promises';
+import { mkdir, rename, readFile, rm, access, open } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 
@@ -10,11 +10,35 @@ export async function ensureDir(dir) {
   return dir;
 }
 
+// Durable across power loss, not just process crashes: the temp file is
+// fsynced before the rename, and the directory after it, so the new name never
+// points at unwritten data.
+async function fsyncDir(dir) {
+  let handle;
+  try {
+    handle = await open(dir, 'r');
+    await handle.sync();
+  } catch {
+    // Some platforms (e.g. Windows) cannot fsync a directory; the file itself
+    // was already synced, which is the best available guarantee there.
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 export async function writeFileAtomic(file, content) {
-  await ensureDir(path.dirname(file));
+  const dir = path.dirname(file);
+  await ensureDir(dir);
   const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
-  await writeFile(tmp, content);
+  const handle = await open(tmp, 'w');
+  try {
+    await handle.writeFile(content);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
   await rename(tmp, file);
+  await fsyncDir(dir);
   return file;
 }
 
@@ -40,15 +64,43 @@ export async function writeJsonl(file, rows) {
 }
 
 export async function appendJsonl(file, row) {
-  const { appendFile } = await import('node:fs/promises');
   await ensureDir(path.dirname(file));
-  await appendFile(file, `${JSON.stringify(row)}\n`);
+  const handle = await open(file, 'a+');
+  try {
+    // A crash mid-append leaves a torn last line without its newline. Start
+    // on a fresh line so the next record is never glued onto that fragment.
+    const { size } = await handle.stat();
+    let prefix = '';
+    if (size > 0) {
+      const last = Buffer.alloc(1);
+      await handle.read(last, 0, 1, size - 1);
+      if (last[0] !== 0x0a) prefix = '\n';
+    }
+    await handle.appendFile(`${prefix}${JSON.stringify(row)}\n`);
+  } finally {
+    await handle.close();
+  }
   return file;
 }
 
-export async function readJsonl(file) {
+/**
+ * Read a JSONL file. Data files are strict by default. With `tolerateTorn`, a
+ * line that does not parse (a torn append) is skipped and reported through
+ * `onTorn(lineNumber)` instead of discarding every other line.
+ */
+export async function readJsonl(file, { tolerateTorn = false, onTorn = null } = {}) {
   const content = await readFile(file, 'utf8');
-  return content.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+  const rows = [];
+  content.split('\n').forEach((line, index) => {
+    if (!line.trim()) return;
+    try {
+      rows.push(JSON.parse(line));
+    } catch (err) {
+      if (!tolerateTorn) throw err;
+      onTorn?.(index + 1);
+    }
+  });
+  return rows;
 }
 
 export async function exists(target) {

@@ -67,11 +67,16 @@ export async function startCampaign({ planFile, resumeCancelled = false } = {}) 
       return { campaignId: loaded.plan.id, requestId: inputDigest.slice(0, 24), state: state.state,
         launch: previous, reused: true };
     }
+    // A worker stopped by the system (not by cancelCampaign) left the run in
+    // `cancelled` but recorded `interrupted`; a plain start continues it.
+    const previousResult = previous?.workerResultFile ? await readJsonIfExists(previous.workerResultFile) : null;
+    if (state?.state === 'cancelled' && previousResult?.state === 'interrupted') resumeCancelled = true;
     if (state?.state === 'cancelled' && !resumeCancelled) {
       return { campaignId: loaded.plan.id, requestId: inputDigest.slice(0, 24), state: 'cancelled',
         launch: previous, reused: true };
     }
-    if (previous && (Date.now() - Date.parse(previous.startedAt) < 10000 || await active(previous))) {
+    // A worker that already wrote its result is finished, whatever its age.
+    if (previous && !previousResult && (Date.now() - Date.parse(previous.startedAt) < 10000 || await active(previous))) {
       return { campaignId: loaded.plan.id, requestId: inputDigest.slice(0, 24), state: state?.state ?? 'starting',
         launch: previous, reused: true };
     }
@@ -104,7 +109,8 @@ export async function backgroundCampaignStatus({ planFile } = {}) {
     Date.now() - Date.parse(launch.startedAt) >= 10000;
   return { campaignId: loaded.plan.id,
     state: workerResult?.state === 'failed' ? 'failed'
-      : ['running', 'starting'].includes(state) && missingWorker ? 'interrupted' : state,
+      : workerResult?.state === 'interrupted' && state === 'cancelled' ? 'interrupted'
+        : ['running', 'starting'].includes(state) && missingWorker ? 'interrupted' : state,
     run: result.state, decision: result.state?.state === 'succeeded'
       ? (await readJsonIfExists(path.join(loc.dir, 'result.json')))?.result ?? null : null,
     launch, workerResult, workerActive };
@@ -114,6 +120,8 @@ export async function cancelCampaign({ planFile } = {}) {
   const status = await backgroundCampaignStatus({ planFile });
   if (!status.workerActive || !['running', 'starting'].includes(status.state)) return status;
   const { launch } = status;
+  await writeJson(path.join(path.dirname(launch.workerResultFile), 'cancel-requested.json'),
+    { requestedAt: new Date().toISOString() });
   if (launch.launcher === 'systemd') {
     await execFileAsync('systemctl', ['--user', 'kill', '--signal=TERM', launch.unit], { timeout: 5000 });
   } else if (launch.pid) process.kill(launch.pid, 'SIGTERM');

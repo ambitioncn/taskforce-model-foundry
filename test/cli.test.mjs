@@ -246,3 +246,33 @@ test('doctor config severity matches what the README promises CI', async () => {
     'README must keep documenting that a discovered bad config is not fatal',
   );
 });
+
+test('usage errors raised inside commands exit 2 without a stack trace', async () => {
+  const dir = await tmpdir('usage');
+  const { exampleConfig } = await import('../src/config.mjs');
+  await fs.writeFile(path.join(dir, 'tmf.config.json'), JSON.stringify(exampleConfig()));
+  for (const args of [['status'], ['config'], ['campaign', 'run'], ['train-status', 'a'],
+    ['export', '--report', 'missing.json'], ['synth', '--count', 'abc'], ['synth', '--count', '-5'], ['synth', '--count', '0']]) {
+    const result = await tmf([...args, '-C', dir]);
+    assert.equal(result.code, 2, `${args.join(' ')}: ${result.stderr}`);
+    assert.doesNotMatch(result.stderr, /\n\s+at /, `${args.join(' ')} printed a stack trace`);
+  }
+});
+
+test('a blocked export reports its status and failed gates in --json', async () => {
+  const dir = await tmpdir('blocked-export');
+  const { exampleConfig } = await import('../src/config.mjs');
+  const { sha256Json } = await import('../src/core/hash.mjs');
+  const { EVAL_REPORT_FORMAT } = await import('../src/eval/evaluator.mjs');
+  await fs.writeFile(path.join(dir, 'tmf.config.json'), JSON.stringify(exampleConfig()));
+  const report = { format: EVAL_REPORT_FORMAT, lineage: { jobId: 'j' }, verdict: { status: 'failed', deliveryEligible: false },
+    gates: { passed: false, failed: [{ id: 'exact_match' }], results: [] } };
+  report.reportDigest = sha256Json({ ...report, reportDigest: undefined });
+  await fs.writeFile(path.join(dir, 'report.json'), JSON.stringify(report));
+  const result = await tmf(['export', '--report', 'report.json', '--job', 'j', '--json', '-C', dir]);
+  assert.equal(result.code, 1);
+  const body = JSON.parse(result.stdout);
+  assert.equal(body.code, 'EXPORT_BLOCKED');
+  assert.equal(body.status, 'failed');
+  assert.deepEqual(body.failedGates, ['exact_match']);
+});

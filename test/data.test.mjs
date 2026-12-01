@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { mkdtemp, writeFile, mkdir } from 'node:fs/promises';
 import { cleanText, canonicalKey, qualityReport } from '../src/data/clean.mjs';
-import { scanPii, redactPii, applyPiiPolicy } from '../src/data/pii.mjs';
+import { scanPii, redactPii, applyPiiPolicy, applyRecordPiiPolicy } from '../src/data/pii.mjs';
 import { NearDuplicateIndex, jaccard, exactKey, minhashSignature, signatureSimilarity } from '../src/data/dedupe.mjs';
 import { ingestAll, parseDelimited } from '../src/data/ingest.mjs';
 import { normalizeDatasetDescriptor, summarizeProvenance, assertTrainableClassification } from '../src/data/provenance.mjs';
@@ -415,4 +415,52 @@ test('a holdout too small to score exact match is rejected at data time', () => 
   // yields the same assignment, it just accepts the smaller sample.
   const accepted = splitRecords([...pairsFor(48), ...docs], { minScorableHoldout: 0 });
   assert.equal(accepted.holdout.filter((r) => r.stratum === 'pair').length, 7);
+});
+
+test('record PII policy scans prompt and completion separately and drops boundary-spanning secrets', () => {
+  // The join loses the word boundary after the phone number, so only a
+  // per-field scan finds it; training reads the fields, so they must be clean.
+  const split = applyRecordPiiPolicy({ prompt: 'call me at 13812345678', completion: '9 times', text: 'call me at 138123456789 times' });
+  assert.equal(split.action, 'redact');
+  assert.equal(split.prompt, 'call me at [REDACTED:PHONE]');
+  assert.doesNotMatch(split.text, /13812345678/);
+  assert.equal(applyRecordPiiPolicy({ prompt: 'call me at 13812345678', completion: '9 times', text: 'x' }, { policy: 'drop' }).action, 'drop');
+  // A key split across the two fields cannot be redacted field by field.
+  const spanning = { prompt: 'key sk-ABCDEFGH', completion: 'IJKLMNOPQRST ok', text: 'key sk-ABCDEFGHIJKLMNOPQRST ok' };
+  const dropped = applyRecordPiiPolicy(spanning);
+  assert.equal(dropped.action, 'drop');
+  assert.equal(dropped.reason, 'boundary');
+  assert.throws(() => applyRecordPiiPolicy(spanning, { policy: 'fail' }), /spans the prompt\/completion boundary/);
+  // Clean records are untouched.
+  const clean = applyRecordPiiPolicy({ prompt: 'route ticket', completion: ' billing', text: 'route ticket billing' });
+  assert.equal(clean.action, 'keep');
+});
+
+test('PII rules cover hyphenated provider keys, bearer tokens, JWTs, GitLab tokens and NANP phones', () => {
+  const cases = {
+    'key sk-proj-AbCdEfGhIjKlMnOpQrSt_uv-9 end': 'key [REDACTED:CREDENTIAL] end',
+    'Authorization: Bearer abcdefghijklmnopqrstuvwx': 'Authorization: Bearer [REDACTED:CREDENTIAL]',
+    'jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U': 'jwt [REDACTED:CREDENTIAL]',
+    'token glpat-abcdefghijklmnopqrstu': 'token [REDACTED:CREDENTIAL]',
+    'call 415-555-0123 or (415) 555-0123': 'call [REDACTED:PHONE] or [REDACTED:PHONE]',
+  };
+  for (const [input, expected] of Object.entries(cases)) assert.equal(redactPii(input).text, expected, input);
+  // No separators, dates, versions and amounts are not phone numbers.
+  const benign = 'order 4155550123 date 2026-12-01 v1.2.3 total 199.99';
+  assert.equal(redactPii(benign).text, benign);
+});
+
+test('the data pipeline drops a record whose secret spans prompt and completion', async () => {
+  const dir = await tmp();
+  const file = path.join(dir, 'pairs.jsonl');
+  const rows = [
+    { prompt: 'key sk-ABCDEFGH', completion: 'IJKLMNOPQRST then route to billing' },
+    ...Array.from({ length: 30 }, (_, i) => ({ prompt: `ticket ${i} about invoice number ${i * 7}`, completion: ` billing team ${i}` })),
+  ];
+  await writeFile(file, rows.map((row) => JSON.stringify(row)).join('\n'));
+  const { report } = await runDataPipeline({
+    datasets: [{ name: 'pairs', path: file, format: 'jsonl', license: 'synthetic' }], baseDir: dir,
+    config: { split: { minScorableHoldout: 1 } },
+  });
+  assert.equal(report.stageCounts.piiDropped, 1);
 });

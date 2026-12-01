@@ -196,7 +196,14 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
     }
     const spent = previous.reduce((sum, item) => sum + (item.stepsCharged ?? 0), 0);
     if (spent + candidate.steps > plan.budget.maxTotalTrainSteps) return { state: 'skipped_step_budget' };
-    if (Date.now() >= Date.parse(plan.budget.deadlineAt)) return { state: 'skipped_deadline' };
+    if (Date.now() >= Date.parse(plan.budget.deadlineAt)) {
+      // The deadline stops *starting* a candidate. One whose training already
+      // finished in an interrupted attempt is still evaluated and recorded;
+      // one whose training is partial is skipped but its spend is charged.
+      const started = await readJobState(runRoot, candidate.jobId);
+      if (!started) return { state: 'skipped_deadline' };
+      if (started.state !== 'succeeded') return { state: 'skipped_deadline', stepsCharged: candidate.steps };
+    }
     const configFile = await materializeProposal(loaded, candidate);
     // Train, evaluate and decide strictly on the snapshot taken at submission:
     // the verified config object is passed on (never re-read from disk), and

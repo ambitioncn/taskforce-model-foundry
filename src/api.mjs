@@ -14,7 +14,7 @@ import { writeSyntheticCorpus } from './data/synth.mjs';
 import { runEvaluationJob, assertReportIntegrity } from './jobs/evaluate.mjs';
 import { DEFAULT_GATES } from './eval/gates.mjs';
 import { encodeRecords } from './train/dataset.mjs';
-import { exportModel as packageExport, ExportBlockedError } from './export/package.mjs';
+import { exportModel as packageExport, ExportBlockedError, assertDeliverable } from './export/package.mjs';
 import { exists, readJson, readJsonl } from './core/fsx.mjs';
 import { VERSION } from './version.mjs';
 import { sha256Json, sha256File } from './core/hash.mjs';
@@ -375,6 +375,9 @@ export async function exportModel({
     // An externally supplied report pins the bundle to numbers a human already
     // reviewed, so it has to prove it has not been edited since.
     assertReportIntegrity(report, { jobId });
+    // A failed or baseline-only report is blocked before anything else is
+    // looked up, so the operator sees EXPORT_BLOCKED and the failed gates.
+    assertDeliverable(report);
     resolvedArtifacts = await resolveArtifacts({ artifacts, config: resolved, jobId });
   }
   assertReportMatchesProject(report, { config: resolved, artifacts: resolvedArtifacts });

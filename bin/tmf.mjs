@@ -69,7 +69,8 @@ function parseArgs(argv) {
     const arg = argv[i];
     const next = () => {
       const value = argv[i + 1];
-      if (value === undefined || value.startsWith('-')) throw new UsageError(`${arg} requires a value`);
+      // A negative number is a value (and is then validated), not an option.
+      if (value === undefined || (value.startsWith('-') && !/^-\d/.test(value))) throw new UsageError(`${arg} requires a value`);
       i += 1;
       return value;
     };
@@ -82,7 +83,13 @@ function parseArgs(argv) {
       case '--report': opts.report = next(); break;
       case '--quality-report': opts.qualityReport = next(); break;
       case '--bundle-version': opts.bundleVersion = next(); break;
-      case '--count': opts.count = Number(next()); break;
+      case '--count': {
+        const raw = next();
+        const count = Number(raw);
+        if (!Number.isInteger(count) || count < 1) throw new UsageError(`--count must be a positive integer, got ${raw}`);
+        opts.count = count;
+        break;
+      }
       case '--resume-cancelled': opts.resumeCancelled = true; break;
       case '--no-resume': opts.resume = false; break;
       case '--background': opts.background = true; break;
@@ -314,9 +321,11 @@ async function cmdExport(opts, baseDir) {
     // A blocked export is an expected outcome, not a crash: report the reason
     // and the failed gates instead of a stack trace.
     if (err?.code !== 'EXPORT_BLOCKED') throw err;
-    out(opts, { ok: false, code: err.code, reason: err.message, verdict: err.report?.verdict ?? null }, [
+    // ExportBlockedError carries the evaluation status and failed gate ids.
+    const failed = Array.isArray(err.failed) ? err.failed : [];
+    out(opts, { ok: false, code: err.code, reason: err.message, status: err.status ?? null, failedGates: failed }, [
       err.message,
-      ...(err.report?.gates?.results ?? []).filter((g) => !g.ok).map((g) => `  [FAIL] ${g.id}: ${gateLine(g)}`),
+      ...failed.map((id) => `  [FAIL] ${id}`),
     ]);
     return 1;
   }
@@ -441,6 +450,13 @@ async function main(argv) {
 }
 
 main(process.argv.slice(2)).then((code) => process.exit(code), (err) => {
+  // A usage error raised inside a command (missing argument, missing file) is
+  // still a usage error: exit 2 with the message, not 1 with a stack trace.
+  if (err instanceof UsageError) {
+    console.error(err.message);
+    console.error(USAGE);
+    process.exit(2);
+  }
   if (err instanceof ConfigError) {
     console.error(err.message);
     console.error(formatConfigErrors(err.errors));

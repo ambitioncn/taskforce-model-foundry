@@ -11,7 +11,7 @@ import { sha256Json } from '../core/hash.mjs';
 import { writeJsonl, writeJson, ensureDir } from '../core/fsx.mjs';
 import { ingestAll } from './ingest.mjs';
 import { cleanText, qualityReport, canonicalKey, DEFAULT_CLEAN_CONFIG, DEFAULT_QUALITY_CONFIG } from './clean.mjs';
-import { applyPiiPolicy } from './pii.mjs';
+import { applyRecordPiiPolicy } from './pii.mjs';
 import { NearDuplicateIndex, DEFAULT_DEDUPE_CONFIG, exactKey } from './dedupe.mjs';
 import { summarizeProvenance, assertTrainableClassification, DEFAULT_TRAINABLE_CLASSIFICATIONS } from './provenance.mjs';
 import { splitRecords, checkLeakage, DEFAULT_SPLIT_CONFIG, SPLIT_NAMES } from './split.mjs';
@@ -68,11 +68,16 @@ export async function runDataPipeline({ datasets, outDir, baseDir = process.cwd(
     for (const op of new Set([...(cleanedPrompt?.applied ?? []), ...(cleanedCompletion?.applied ?? []), ...cleanedText.applied])) bump(cleanOps, op);
     stageCounts.cleaned += 1;
 
-    // Sensitive-info policy runs on the full record text so a secret split
-    // across prompt and completion is still caught.
+    // Sensitive-info policy runs per field (training reads prompt and
+    // completion separately) and on their join, so a secret split across the
+    // boundary is caught too and the record is dropped rather than half-kept.
     let pii;
     try {
-      pii = applyPiiPolicy(cleanedText.text, cfg.pii);
+      pii = applyRecordPiiPolicy({
+        prompt: cleanedPrompt?.text ?? null,
+        completion: cleanedCompletion?.text ?? null,
+        text: cleanedText.text,
+      }, cfg.pii);
     } catch (err) {
       // policy: 'fail' aborts the job; surface which record without the content.
       err.recordId = record.id;
@@ -85,19 +90,14 @@ export async function runDataPipeline({ datasets, outDir, baseDir = process.cwd(
     }
     if (pii.action === 'drop') {
       stageCounts.piiDropped += 1;
-      bump(dropReasons, `pii_${pii.worst}`);
+      bump(dropReasons, pii.reason === 'boundary' ? 'pii_boundary' : `pii_${pii.worst}`);
       continue;
     }
 
-    let prompt = cleanedPrompt?.text ?? null;
-    let completion = cleanedCompletion?.text ?? null;
-    let text = cleanedText.text;
-    if (pii.action === 'redact' && pii.findings.length > 0) {
-      stageCounts.piiRedacted += 1;
-      text = pii.text;
-      if (prompt !== null) prompt = applyPiiPolicy(prompt, cfg.pii).text;
-      if (completion !== null) completion = applyPiiPolicy(completion, cfg.pii).text;
-    }
+    const prompt = pii.prompt;
+    const completion = pii.completion;
+    const text = pii.text;
+    if (pii.action === 'redact') stageCounts.piiRedacted += 1;
 
     const quality = qualityReport(text, cfg.quality);
     if (!quality.ok) {

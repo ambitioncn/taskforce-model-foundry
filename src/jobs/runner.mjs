@@ -96,11 +96,19 @@ export class JobBudget {
     this.limits = { maxSteps, maxWallClockMs, maxTokens, maxCostUsd };
     this.usage = { steps: 0, wallClockMs: 0, tokens: 0, costUsd: 0 };
     this.startedAt = null;
+    this.priorWallClockMs = 0;
   }
 
-  start(now) {
+  // Wall-clock time is cumulative across attempts: time spent before an
+  // interruption still counts, so cancel+resume cannot reset the clock.
+  start(now, priorWallClockMs = this.usage.wallClockMs ?? 0) {
     this.startedAt = now;
+    this.priorWallClockMs = priorWallClockMs;
     return this;
+  }
+
+  elapsed(now) {
+    return this.startedAt === null ? this.usage.wallClockMs : this.priorWallClockMs + (now - this.startedAt);
   }
 
   // Charged before a step runs so an over-budget job stops instead of spending.
@@ -109,7 +117,7 @@ export class JobBudget {
       steps: this.usage.steps + steps,
       tokens: this.usage.tokens + tokens,
       costUsd: this.usage.costUsd + costUsd,
-      wallClockMs: this.startedAt === null ? 0 : now - this.startedAt,
+      wallClockMs: this.elapsed(now),
     };
     const checks = [
       ['maxSteps', next.steps, 'steps'],
@@ -135,7 +143,7 @@ export class JobBudget {
   snapshot(now = Date.now()) {
     return {
       limits: { ...this.limits },
-      usage: { ...this.usage, wallClockMs: this.startedAt === null ? this.usage.wallClockMs : now - this.startedAt },
+      usage: { ...this.usage, wallClockMs: this.elapsed(now) },
     };
   }
 }
@@ -174,8 +182,18 @@ export async function readJobState(root, jobId) {
 }
 
 export async function readAuditLog(root, jobId) {
-  const rows = await readJsonl(jobPaths(root, jobId).audit).catch(() => []);
-  return rows;
+  const file = jobPaths(root, jobId).audit;
+  const torn = [];
+  try {
+    const rows = await readJsonl(file, { tolerateTorn: true, onTorn: (line) => torn.push(line) });
+    // A torn line (crash mid-append) is surfaced, never silently dropped
+    // together with the rest of the log.
+    for (const line of torn) rows.push({ event: 'audit.torn_line', line });
+    return rows;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return [];
+    throw err;
+  }
 }
 
 // A job is a declarative list of named steps. Each step's recorded output is the
@@ -221,10 +239,20 @@ export async function runJob({
     }
   }
 
-  const jobBudget = new JobBudget({ ...(prior?.budget?.limits ?? {}), ...budget });
+  // Limits recorded by an earlier attempt can be tightened on resume but never
+  // raised or removed: a budget that was exceeded stays exceeded.
+  const priorLimits = prior?.budget?.limits ?? {};
+  for (const [key, limit] of Object.entries(priorLimits)) {
+    if (limit === null || limit === undefined || !Object.hasOwn(budget, key)) continue;
+    const next = budget[key] ?? null;
+    if (next === null || next > limit) {
+      throw new Error(`job ${jobId} was started with ${key}=${limit}; a resume cannot raise or remove it (got ${next}). Use a new jobId.`);
+    }
+  }
+  const jobBudget = new JobBudget({ ...priorLimits, ...budget });
   jobBudget.usage = { ...jobBudget.usage, ...(prior?.budget?.usage ?? {}) };
   const startedAt = prior?.startedAt ?? new Date(now()).toISOString();
-  jobBudget.start(now());
+  jobBudget.start(now(), jobBudget.usage.wallClockMs ?? 0);
 
   let state = {
     version: 1,

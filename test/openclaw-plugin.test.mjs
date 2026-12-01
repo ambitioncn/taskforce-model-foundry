@@ -72,3 +72,17 @@ test('unknown params are refused through the tool surface, not the schema alone'
   assert.equal(bad.ok, false);
   assert.equal(bad.error.code, 'unknown-params');
 });
+
+test('the manifest config schema declares every key buildTools reads, so a read-only mount is configurable', async () => {
+  const declared = Object.keys(manifest.configSchema.properties).sort();
+  const source = readFileSync(new URL('../integrations/openclaw-plugin/tools.mjs', import.meta.url), 'utf8');
+  const read = [...new Set([...source.matchAll(/config\.([A-Za-z]+)/g)].map((m) => m[1]))].sort();
+  assert.deepEqual(declared, read);
+  assert.equal(manifest.configSchema.properties.allowCompute.type, 'boolean');
+  // Mounted read-only, a compute tool is refused before anything runs.
+  const tools = buildTools((def) => def, { config: { allowCompute: false, baseDir: process.cwd() } });
+  const train = tools.find((def) => def.name === `${TOOL_PREFIX}train`);
+  const response = await train.execute({ jobId: 'never-runs' });
+  assert.equal(response.ok, false);
+  assert.equal(response.error.code, 'compute-not-authorized');
+});

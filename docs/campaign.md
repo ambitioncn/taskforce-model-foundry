@@ -136,6 +136,19 @@ pass. Invalid or missing evidence is an operational failure, not permission
 to retry training. Existing campaigns without a quality runner retain their
 technical-only behavior. No automatic export or deployment occurs.
 
+With a quality runner, `policy.rankMetric` and `policy.direction` refer to the
+**quality report's** metrics (for example `"rankMetric": "quality.passRate",
+"direction": "max"`): among candidates that pass every gate, the one with the
+best domain-quality score is selected. A trial without quality evidence has no
+score. The campaign result reports `technicalOnly: false`.
+
+`context.reportFile` is a staging path. Foundry verifies the evidence written
+there and only then moves it to `<runRoot>/<jobId>/quality-report.json`. A
+worker killed mid-write therefore leaves no partial final report: the resumed
+trial discards the staging file and runs the scorer again. Evidence that fails
+verification is kept at the staging path for diagnosis and never becomes the
+final report.
+
 ## Run without a harness
 
 ```bash

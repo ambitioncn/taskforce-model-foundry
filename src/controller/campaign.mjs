@@ -2,6 +2,7 @@
 // campaign before execution. A proposal mode may generate hyperparameter
 // candidates, but never invents data/gates or exports/publishes a model.
 import path from 'node:path';
+import { rename, rm } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { readJson, writeJson, ensureDir, exists } from '../core/fsx.mjs';
 import { sha256File, sha256Json } from '../core/hash.mjs';
@@ -199,17 +200,29 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
       const context = await qualityContext({ config: candidate.config ?? null, configFile, baseDir: loaded.baseDir,
         jobId: candidate.jobId, evalReport: report });
       const qualityReportFile = path.join(runRoot, candidate.jobId, 'quality-report.json');
+      const verifyQuality = (evidence) => verifyExternalQuality({ contract: context.contract, evidence,
+        artifacts, evalReport: report, baseDir: loaded.baseDir, requirePass: false });
       if (!(await exists(qualityReportFile))) {
+        // The runner writes to a staging file. Only verified evidence is moved
+        // into place, so a worker killed mid-write leaves no partial final
+        // report and the resumed trial simply runs the scorer again.
+        const stagingFile = path.join(runRoot, candidate.jobId, 'quality-report.partial.json');
+        await rm(stagingFile, { force: true });
         const module = await import(`${pathToFileURL(qualityRunner.moduleFile).href}?sha256=${qualityRunner.moduleSha256}`);
         if (typeof module.runQuality !== 'function') throw new Error('quality runner must export runQuality(context)');
-        await module.runQuality({ ...context, configFile, reportFile: qualityReportFile,
+        await module.runQuality({ ...context, configFile, reportFile: stagingFile,
           runRoot, baseDir: loaded.baseDir, jobId: candidate.jobId, signal });
+        await verifyQuality(stagingFile);
+        await rename(stagingFile, qualityReportFile);
       }
-      quality = await verifyExternalQuality({ contract: context.contract, evidence: qualityReportFile,
-        artifacts, evalReport: report, baseDir: loaded.baseDir, requirePass: false });
+      quality = await verifyQuality(qualityReportFile);
     }
     const measured = quality?.report ?? report;
-    const score = readMetric(report.metrics, plan.policy.rankMetric);
+    // With a quality runner the campaign optimizes domain quality: rank by the
+    // quality report's metrics. A trial without quality evidence has no score.
+    const score = qualityRunner
+      ? (quality ? readMetric(quality.report.metrics, plan.policy.rankMetric) : null)
+      : readMetric(report.metrics, plan.policy.rankMetric);
     const passed = technicalPassed && (!qualityRunner || quality.gates.passed);
     if (passed && (typeof score !== 'number' || !Number.isFinite(score))) {
       throw new Error(`${candidate.id}: rank metric ${plan.policy.rankMetric} missing or nonfinite`);
@@ -266,7 +279,7 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
     const selected = ordered[0] ?? null;
     return { status: selected ? (qualityRunner ? 'quality_passed' : selected.externalQualityRequired ? 'awaiting_external_quality' : 'technical_passed') : 'no_candidate_passed',
       selected, trials, stepsCharged: trials.reduce((sum, item) => sum + (item.stepsCharged ?? 0), 0),
-      technicalOnly: true, exported: false };
+      technicalOnly: !qualityRunner, exported: false };
   }});
   return runJob({ jobId: plan.id, kind: 'campaign', root: path.join(runRoot, 'campaigns'), steps,
     input, signal, resume: true, resumeCancelled });

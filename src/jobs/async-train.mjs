@@ -77,6 +77,9 @@ export async function startBackgroundTraining({
     const prior = await backgroundTrainingStatus({ baseDir, configFile: file, jobId, requestId });
     const canResumeCancelled = prior.state === 'cancelled' && resumeCancelled;
     if (!canResumeCancelled && (!retry || !['failed', 'interrupted'].includes(prior.state))) return prior;
+    // A system stop leaves the durable job `cancelled`; retrying that
+    // interruption continues it like an explicit --resume-cancelled.
+    if (prior.state === 'interrupted') request.resumeCancelled = true;
     attempt = (prior.attempt ?? 1) + 1;
   }
   const attemptDir = path.join(loc.dir, `attempt-${attempt}`);

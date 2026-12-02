@@ -12,7 +12,7 @@ import { verifyExternalQuality } from '../eval/external-quality.mjs';
 import { readMetric } from '../eval/gates.mjs';
 import { assertReportIntegrity } from '../jobs/evaluate.mjs';
 import { runJob, readJobState, readAuditLog } from '../jobs/runner.mjs';
-import { buildProposalPool, chooseNextProposal, chooseReflectiveProposal, reflectOnFailedTrial, gateFailureSeverity } from './proposals.mjs';
+import { buildProposalPool, chooseNextProposal, chooseReflectiveProposal, reflectOnFailedTrial, gateFailureSeverity, campaignSteps } from './proposals.mjs';
 
 export const CAMPAIGN_FORMAT = 'tmf-campaign-v1';
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -75,7 +75,7 @@ export async function loadCampaign(planFile) {
     const configFile = confinedFile(baseDir, candidate.configFile, `campaign.candidates[${index}].configFile`);
     const { config } = await loadConfig({ file: configFile, baseDir });
     if (!Array.isArray(config.eval?.gates) || config.eval.gates.length === 0) throw new Error(`${candidate.id}: eval.gates must be predeclared, not defaults`);
-    const steps = positiveInt(config.hyper?.steps, `${candidate.id}: hyper.steps`);
+    const steps = campaignSteps(config, candidate.id);
     const datasetDigests = [];
     for (const dataset of config.data.datasets) {
       const datasetFile = path.resolve(config.baseDir, dataset.path);
@@ -102,7 +102,7 @@ export async function loadCampaign(planFile) {
     const baseRaw = await readJson(baseConfigFile);
     const { config } = await loadConfig({ file: baseConfigFile, baseDir });
     if (!Array.isArray(config.eval?.gates) || config.eval.gates.length === 0) throw new Error('proposal base: eval.gates must be predeclared');
-    positiveInt(config.hyper?.steps, 'proposal base: hyper.steps');
+    campaignSteps(config, 'proposal base');
     const datasetDigests = [];
     for (const dataset of config.data.datasets) {
       const datasetFile = path.resolve(config.baseDir, dataset.path);

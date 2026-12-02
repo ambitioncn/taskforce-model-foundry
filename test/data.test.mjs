@@ -464,3 +464,43 @@ test('the data pipeline drops a record whose secret spans prompt and completion'
   });
   assert.equal(report.stageCounts.piiDropped, 1);
 });
+
+test('key=value credentials are redacted and kept, not dropped as boundary secrets', () => {
+  const r = applyRecordPiiPolicy({ prompt: 'Set password: hunter22 in config', completion: ' Done', text: 'Set password: hunter22 in config Done' });
+  assert.equal(r.action, 'redact');
+  assert.equal(r.prompt, 'Set password=[REDACTED:CREDENTIAL] in config');
+  assert.equal(r.findings.length, 1);
+  // A redaction placeholder is never matched again.
+  assert.deepEqual(redactPii('password=[REDACTED:CREDENTIAL]').applied, []);
+});
+
+test('a secret whose head matches inside the prompt is still dropped when its tail continues in the completion', () => {
+  for (const [prompt, completion] of [
+    ['Use key sk-proj-ABCDEFGHIJKLMNOP', 'QRSTUVWXYZ0123456789 for prod'],
+    ['id AKIAABCDEFGHIJKL', 'MNOP is the key'],
+    ['mail a@b.co', 'm.evil now'],
+  ]) {
+    const r = applyRecordPiiPolicy({ prompt, completion, text: `${prompt}${completion}` });
+    assert.equal(r.action, 'drop', prompt);
+    assert.equal(r.reason, 'boundary', prompt);
+  }
+});
+
+test('each sensitive item is counted once in the pipeline report', async () => {
+  const dir = await tmp();
+  const file = path.join(dir, 'pairs.jsonl');
+  const rows = [
+    // Trailing space: the cleaned text is not the plain join, which used to
+    // make the text field count every finding a second time.
+    { prompt: 'mail me a@b.com ', completion: 'password: hunter22' },
+    ...Array.from({ length: 30 }, (_, i) => ({ prompt: `ticket ${i} about invoice number ${i * 7}`, completion: ` billing team ${i}` })),
+  ];
+  await writeFile(file, rows.map((row) => JSON.stringify(row)).join('\n'));
+  const { report } = await runDataPipeline({
+    datasets: [{ name: 'pairs', path: file, format: 'jsonl', license: 'synthetic' }], baseDir: dir,
+    config: { split: { minScorableHoldout: 1 } },
+  });
+  assert.deepEqual(report.sensitiveInfo.byKind, { email: 1, credential: 1 });
+  assert.equal(report.stageCounts.piiDropped, 0);
+  assert.equal(report.stageCounts.piiRedacted, 1);
+});

@@ -10,6 +10,7 @@ import path from 'node:path';
 import { copyFile, readFile, readdir } from 'node:fs/promises';
 import { ensureDir, writeJson, writeFileAtomic, exists } from '../core/fsx.mjs';
 import { sha256File, sha256Json, stableStringify } from '../core/hash.mjs';
+import { DEFAULT_GATES } from '../eval/gates.mjs';
 import { VERSION } from '../version.mjs';
 import { assertReportIntegrity } from '../jobs/evaluate.mjs';
 import { EMBED_EXTENSIONS, EMBED_MAX_DEPTH, weightEntriesDigest } from '../core/weights.mjs';
@@ -247,6 +248,29 @@ async function embedExternalWeights({ pointerFile, root, role }) {
   return files;
 }
 
+/**
+ * A passed report only authorizes delivery under the project's own policy and
+ * for the job it evaluated. Evaluation may be run with ad hoc gates (for
+ * exploration), but such a report can never be exported. Enforced here, in
+ * the packager every export path goes through, not only in the API wrapper.
+ */
+export function assertReportMatchesProject(report, { config, artifacts }) {
+  const projectGates = config?.eval?.gates ?? DEFAULT_GATES;
+  if (report.lineage?.gateDefinitionsDigest !== sha256Json(projectGates)) {
+    throw new ExportBlockedError(
+      'export blocked: the evaluation used gates that differ from the project\'s eval.gates policy; re-evaluate with the project gates',
+      { status: 'gates_not_project_policy' },
+    );
+  }
+  const reportJob = report.lineage?.jobId ?? null;
+  if (!reportJob || reportJob !== artifacts.jobId) {
+    throw new ExportBlockedError(
+      `export blocked: the evaluation report belongs to job ${reportJob ?? '<none>'}, not ${artifacts.jobId ?? '<unknown>'}`,
+      { status: 'job_mismatch' },
+    );
+  }
+}
+
 const CHECKPOINT_ROLES = ['base', 'adapter', 'tuned'];
 
 // Every exported checkpoint must be byte-identical to the one the passed
@@ -262,8 +286,11 @@ function assertEvaluatedCheckpoint(evalReport, role, sha256) {
 }
 
 function assertEvaluatedWeights(evalReport, role, embedded) {
-  if (embedded.length === 0) return;
   const evaluated = evalReport.inputs?.[`${role}Checkpoint`]?.weightsDigest ?? null;
+  // Nothing embedded is only fine for a self-contained checkpoint. If the
+  // evaluation bound a weight directory, a missing or emptied one must block,
+  // or the bundle would pass its checksums without the weights.
+  if (embedded.length === 0 && !evaluated) return;
   const prefix = `weights/${role}-weights/`;
   const actual = weightEntriesDigest(embedded.map((f) => [f.path.slice(prefix.length), f.sha256]));
   if (evaluated !== actual) {
@@ -309,6 +336,7 @@ export async function exportModel({
   if (!outDir) throw new Error('exportModel requires outDir');
   if (!artifacts?.baseCheckpoint) throw new Error('exportModel requires training artifacts with a baseCheckpoint');
   assertDeliverable(evalReport);
+  assertReportMatchesProject(evalReport, { config, artifacts });
   for (const role of CHECKPOINT_ROLES) {
     const evaluated = Boolean(evalReport.inputs?.[`${role}Checkpoint`]);
     if (evaluated !== Boolean(artifacts[`${role}Checkpoint`])) {

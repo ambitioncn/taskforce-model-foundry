@@ -80,7 +80,8 @@ The job runs as four durable steps — `data -> base -> train -> finalize` — a
 each one is checkpointed. Useful properties:
 
 - **Resumable.** Re-run the same `--job` id and finished steps are reused
-  instead of recomputed. `--no-resume` ignores previous state; a job an
+  instead of recomputed. `--no-resume` refuses a job id that already has
+  state instead of overwriting its history (use a new `--job` id); a job an
   operator cancelled needs the explicit `--resume-cancelled`.
 - **Auditable.** Every step and training step appends to an audit log.
 - **Honest about results.** The final manifest reports the parameter L2 delta,

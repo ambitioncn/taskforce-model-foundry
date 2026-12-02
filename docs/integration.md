@@ -217,7 +217,9 @@ normally, and all seven compute actions are refused with
 partial job appears. Mount read-only wherever the host cannot itself vouch that
 training was authorized.
 
-**Workspace confinement.** Every path param is resolved against the mounted
+**Workspace confinement.** Mount an explicit project workspace (`baseDir`, or
+`TMF_WORKSPACE` for the Hermes plugin); a mount whose workspace resolves to `/`
+or the home directory refuses every action. Every path param is resolved against the mounted
 `baseDir` (following symlinks through the nearest existing ancestor) and
 refused with `path-outside-workspace` when it lands outside it. A `jobId` must
 name a single directory under the run root: separators, `.` and `..` are
@@ -244,6 +246,7 @@ A host can branch on `error.code` without parsing messages.
 | `invalid-params` | Arguments did not decode to a plain object. |
 | `unknown-params` | A param outside the action's accepted list was supplied. |
 | `missing-params` | A required param was absent or null. |
+| `workspace-not-configured` | The mount's `baseDir` resolves to the filesystem root or the home directory (typically an unset workspace under a service manager). Every action is refused until an explicit project workspace is mounted. |
 | `path-outside-workspace` | A path param (`configFile`, `planFile`, `outDir`, `reportFile`, `evalReport`, `qualityReport`) resolves outside the mounted `baseDir`, directly or through a symlink. Nothing is read or written. |
 | `compute-not-authorized` | Compute action on an `allowCompute: false` mount. |
 | `config-error` | Config file missing, unparsable or internally inconsistent. |

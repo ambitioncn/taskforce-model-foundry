@@ -39,8 +39,9 @@ project, backend, mode, model, dataset definitions and bytes, and technical
 and external-quality contracts. Hyperparameters and seed may differ. Before
 execution the controller fingerprints the manifest, configs and datasets; any
 post-hoc edit makes replay fail instead of silently changing the experiment.
-`maxTotalTrainSteps` charges each attempted candidate's declared `hyper.steps`
-conservatively. The UTC deadline prevents starting another candidate after it;
+`maxTotalTrainSteps` charges each attempted candidate the optimizer steps it
+will actually train (`trainBudget.maxSteps` when set, otherwise `hyper.steps`);
+an unbounded or implicit default step count is refused. The UTC deadline prevents starting another candidate after it;
 active training/evaluation is not forcibly killed by that deadline, so each
 candidate must also set its own resource/time budgets. A candidate whose
 training already finished before an interruption is still evaluated and

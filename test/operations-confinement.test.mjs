@@ -62,3 +62,27 @@ test('the gates param is declared as an array of gate objects', () => {
   assert.equal(schema.type, 'array');
   assert.deepEqual(schema.items.required, ['id', 'metric', 'comparator', 'threshold']);
 });
+
+test('a client whose workspace is the filesystem root or home refuses every action', async () => {
+  const os = await import('node:os');
+  for (const baseDir of ['/', os.homedir()]) {
+    const client = createOperationClient({ baseDir, allowCompute: false });
+    const response = await client.invoke('doctor', { configFile: 'etc/passwd' });
+    assert.equal(response.ok, false, baseDir);
+    assert.equal(response.error.code, 'workspace-not-configured');
+    assert.doesNotMatch(JSON.stringify(response), /root:x:0:0/);
+  }
+});
+
+test('the Hermes bridge started from / without TMF_WORKSPACE cannot read outside a project', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const bridge = fileURLToPath(new URL('../integrations/hermes-plugin/taskforce_model_foundry/bridge.mjs', import.meta.url));
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+  const env = { ...process.env, TMF_FOUNDRY_ROOT: repoRoot, TMF_ALLOW_COMPUTE: '0' };
+  delete env.TMF_WORKSPACE;
+  const run = spawnSync(process.execPath, [bridge, 'call', 'tmf_doctor', '{"configFile":"/etc/passwd"}'], { cwd: '/', encoding: 'utf8', env });
+  const out = run.stdout.trim().split('\n').pop();
+  assert.doesNotMatch(out, /root:x:0:0/);
+  assert.match(out, /workspace-not-configured/);
+});

@@ -22,7 +22,11 @@ export * as externalQuality from './eval/external-quality.mjs';
 export * as backends from './train/backends/index.mjs';
 export * as exporter from './export/package.mjs';
 export * as controller from './controller/index.mjs';
-export { exportModel, assertDeliverable, ExportBlockedError, EXPORT_FORMAT } from './export/package.mjs';
+// The root exportModel is the gated, config-aware API export (same as
+// exportBundle). The low-level packager stays available as exporter.exportModel
+// and enforces the same delivery and project-policy checks.
+export { exportModel } from './api.mjs';
+export { assertDeliverable, ExportBlockedError, EXPORT_FORMAT } from './export/package.mjs';
 
 export { VERSION } from './version.mjs';
 export * as openclaw from './integrations/openclaw.mjs';

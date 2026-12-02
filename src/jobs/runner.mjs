@@ -222,7 +222,16 @@ export async function runJob({
   const inputDigest = sha256Json(input);
   const planDigest = sha256Json(steps.map((step) => ({ name: step.name, cost: step.cost ?? null })));
 
-  const prior = resume ? await readJsonIfExists(paths.state, null) : null;
+  const existing = await readJsonIfExists(paths.state, null);
+  // A job id is immutable history. Not resuming must never mean overwriting:
+  // that would erase a terminal state (e.g. budget_exceeded) together with
+  // the digest and budget-limit checks that protect it.
+  if (existing && !resume) {
+    const err = new Error(`job ${jobId} already exists (state ${existing.state}); resume=false only starts a job id that is unused. Use a new jobId.`);
+    err.code = 'JOB_EXISTS';
+    throw err;
+  }
+  const prior = existing;
   if (prior) {
     if (prior.inputDigest !== inputDigest || prior.planDigest !== planDigest) {
       throw new Error(

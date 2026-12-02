@@ -217,3 +217,24 @@ test('a system stop of the campaign worker is resumable by start; an operator ca
   assert.equal(again.reused, true);
   assert.equal(again.state, 'cancelled', 'an operator cancel needs an explicit resumeCancelled');
 });
+
+test('the campaign charges the steps a candidate actually trains, not just hyper.steps', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const file = path.join(dir, 'candidate-0.json');
+  const config = JSON.parse(await fs.readFile(file));
+  config.hyper.steps = 1;
+  config.trainBudget = { maxSteps: 40 }; // backends train this many
+  await fs.writeFile(file, JSON.stringify(config));
+  const plan = JSON.parse(await fs.readFile(planFile));
+  plan.budget.maxTotalTrainSteps = 1;
+  await fs.writeFile(planFile, JSON.stringify(plan));
+  await assert.rejects(() => loadCampaign(planFile), /cannot fund the first candidate/);
+  plan.budget.maxTotalTrainSteps = 40;
+  await fs.writeFile(planFile, JSON.stringify(plan));
+  const loaded = await loadCampaign(planFile);
+  assert.equal(loaded.snapshots[0].steps, 40);
+  // An unbounded step count cannot be charged and is refused.
+  config.trainBudget = { maxSteps: null };
+  await fs.writeFile(file, JSON.stringify(config));
+  await assert.rejects(() => loadCampaign(planFile), /must be a positive integer in a campaign/);
+});

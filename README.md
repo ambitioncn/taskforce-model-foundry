@@ -150,7 +150,10 @@ Job budgets survive resumes: wall-clock time is cumulative across attempts,
 and a resume may tighten but never raise or remove a limit recorded by an
 earlier attempt. A background request whose worker dies before reporting
 `running` becomes `interrupted` after a 60-second grace period, so it can be
-retried explicitly instead of staying `queued`.
+retried explicitly instead of staying `queued`. A background training worker
+stopped by the system (SIGTERM without `train-cancel`, e.g. a unit stop or
+logout) is recorded as `interrupted`, and `--retry` continues it from its
+completed step receipts; only `train-cancel` records an operator cancel.
 
 Cancel and resume are stated at the precision the evidence supports.
 `Ctrl-C` or `SIGTERM` during `tmf train` aborts the job's `AbortSignal`: the

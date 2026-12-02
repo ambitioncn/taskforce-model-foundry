@@ -57,7 +57,9 @@ export const PII_RULES = [
     kind: 'credential',
     severity: 'critical',
     placeholder: '$1=[REDACTED:CREDENTIAL]',
-    pattern: /\b(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[=:]\s*["']?[^\s"',;]{6,}["']?/gi,
+    // The value may not start with a redaction placeholder, so a redacted
+    // "password=[REDACTED:CREDENTIAL]" is never matched (and counted) again.
+    pattern: /\b(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[=:]\s*["']?(?!\[REDACTED:)[^\s"',;]{6,}["']?/gi,
     replace: (match, name) => `${name}=[REDACTED:CREDENTIAL]`,
   },
   {
@@ -174,19 +176,42 @@ export function applyRecordPiiPolicy({ prompt = null, completion = null, text = 
   for (const [name, value] of [['prompt', prompt], ['completion', completion], ['text', textIsJoin ? null : text]]) {
     if (value !== null) parts[name] = applyPiiPolicy(value, options);
   }
-  let boundary = [];
-  if (paired) {
-    const redactedJoin = `${redactPii(prompt).text}${redactPii(completion).text}`;
-    boundary = scanPii(redactedJoin).map((finding) => ({ ...finding, boundary: true }));
-  }
-  const findings = [...Object.values(parts).flatMap((part) => part.findings), ...boundary];
-  if (findings.length === 0) {
+  // A finding in the raw join that straddles the boundary is a secret split
+  // across the two fields. Redacting each field on its own would leave part of
+  // it behind (for example the tail of a key whose head already matched), so
+  // such a record is dropped, or fails the job under policy "fail".
+  const fieldFindings = paired
+    ? [...(parts.prompt?.findings ?? []), ...(parts.completion?.findings ?? []).map((f) => ({ ...f, start: f.start + prompt.length }))]
+    : (parts.text?.findings ?? parts.prompt?.findings ?? parts.completion?.findings ?? []);
+  // A straddling match is only a leak when some of its characters are not
+  // already redacted by a field's own findings: e.g. the key tail left in the
+  // completion. Two separately redactable items glued together by the join
+  // ("a@b.com" + "password: …") are not.
+  const covered = (from, to) => {
+    for (let i = from; i < to; i += 1) {
+      if (!fieldFindings.some((f) => f.start <= i && i < f.start + f.length)) return false;
+    }
+    return true;
+  };
+  const boundary = paired
+    ? scanPii(`${prompt}${completion}`)
+      .filter((f) => f.start < prompt.length && f.start + f.length > prompt.length)
+      .filter((f) => !covered(f.start, f.start + f.length))
+      .map((f) => ({ ...f, boundary: true }))
+    : [];
+  // Each secret is counted once: field matches that are part of a
+  // boundary-spanning secret are the same secret, and a separately supplied
+  // `text` only duplicates the fields.
+  const overlaps = (a, b) => a.start < b.start + b.length && b.start < a.start + a.length;
+  const findings = [...fieldFindings.filter((f) => !boundary.some((b) => overlaps(f, b))), ...boundary];
+  const all = [...findings, ...(paired ? (parts.text?.findings ?? []) : [])];
+  if (all.length === 0) {
     return { action: 'keep', findings, prompt, completion, text: String(text ?? '') };
   }
-  const worst = highestSeverity(findings);
+  const worst = highestSeverity(all);
   if (boundary.length > 0) {
-    if (policy === 'fail' && SEVERITY_ORDER[worst] >= SEVERITY_ORDER[blockSeverity]) {
-      throw new Error(`pii policy "fail": ${worst} sensitive data spans the prompt/completion boundary`);
+    if (policy === 'fail' && SEVERITY_ORDER[highestSeverity(boundary)] >= SEVERITY_ORDER[blockSeverity]) {
+      throw new Error(`pii policy "fail": ${highestSeverity(boundary)} sensitive data spans the prompt/completion boundary`);
     }
     return { action: 'drop', reason: 'boundary', findings, worst, prompt, completion, text };
   }

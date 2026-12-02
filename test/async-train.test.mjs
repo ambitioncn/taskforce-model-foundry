@@ -72,3 +72,43 @@ test('background training deduplicates, persists and exposes a stable receipt', 
   assert.equal(resumeVariant.requestId, first.requestId, 'resume-cancelled is an attempt option, not a second job owner');
   assert.equal(resumeVariant.attempt, 1);
 });
+
+test('a system SIGTERM marks background training interrupted and an explicit retry continues it', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tmf-async-sigterm-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await synthesize({ baseDir: dir, taskCount: 80, pretrainCount: 80, includeNoise: false });
+  const configFile = path.join(dir, 'tmf.config.json');
+  await fs.writeFile(configFile, JSON.stringify({
+    format: 'tmf-config-v1', project: 'async-sigterm', runRoot: '.tmf-run',
+    backend: 'builtin-js', mode: 'lora', seed: 'async-sigterm',
+    model: { maxVocab: 256, maxSeqLen: 96 },
+    data: { datasets: [{ name: 'task', path: 'data/tickets.jsonl', format: 'jsonl', license: 'synthetic' }], config: {} },
+    hyper: { steps: 600, lr: 0.005, batchSize: 4 },
+    budget: { maxTokens: 2000000, maxWallClockMs: 600000 },
+  }));
+  const old = process.env.TMF_BACKGROUND_LAUNCHER;
+  process.env.TMF_BACKGROUND_LAUNCHER = 'direct';
+  t.after(() => { if (old === undefined) delete process.env.TMF_BACKGROUND_LAUNCHER; else process.env.TMF_BACKGROUND_LAUNCHER = old; });
+  const waitFor = async (requestId, predicate) => {
+    const deadline = Date.now() + 90000;
+    let s;
+    while (Date.now() < deadline) {
+      s = await backgroundTrainingStatus({ baseDir: dir, configFile, jobId: 'j', requestId });
+      if (predicate(s)) return s;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error(`timed out: ${JSON.stringify(s)}`);
+  };
+  const first = await startBackgroundTraining({ baseDir: dir, configFile, jobId: 'j' });
+  const running = await waitFor(first.requestId, (s) => s.state === 'running' && s.pid);
+  process.kill(running.pid, 'SIGTERM'); // unit stop / logout, no cancel.json
+  const stopped = await waitFor(first.requestId, (s) => !['queued', 'running'].includes(s.state));
+  assert.equal(stopped.state, 'interrupted');
+  const retried = await startBackgroundTraining({ baseDir: dir, configFile, jobId: 'j', retry: true });
+  assert.equal(retried.attempt, 2, 'an interrupted request is retried, not refused');
+  const resumed = await waitFor(first.requestId, (s) => s.attempt === 2 && s.state === 'running' && s.pid);
+  const { cancelBackgroundTraining } = await import('../src/jobs/async-train.mjs');
+  await cancelBackgroundTraining({ baseDir: dir, configFile, jobId: 'j', requestId: first.requestId });
+  const cancelled = await waitFor(first.requestId, (s) => s.attempt === 2 && !['queued', 'running', 'cancel_requested'].includes(s.state));
+  assert.equal(cancelled.state, 'cancelled', `an operator cancel is still a cancel (pid ${resumed.pid})`);
+});

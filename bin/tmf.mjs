@@ -53,7 +53,7 @@ Options:
       --out <dir>        Output directory (synth/init, default: data)
       --count <n>        Record count (synth/init, default: 160)
       --resume-cancelled Resume a job that an operator cancelled
-      --no-resume        Ignore existing job state instead of resuming
+      --no-resume        Refuse a job id that already has state (never overwrite it)
       --background       Run train/evaluate in an independent worker; return requestId
       --retry            Explicitly retry a failed/interrupted background request
       --plan <file>      Campaign manifest (required for campaign commands)

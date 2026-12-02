@@ -14,7 +14,7 @@ import { writeSyntheticCorpus } from './data/synth.mjs';
 import { runEvaluationJob, assertReportIntegrity } from './jobs/evaluate.mjs';
 import { DEFAULT_GATES } from './eval/gates.mjs';
 import { encodeRecords } from './train/dataset.mjs';
-import { exportModel as packageExport, ExportBlockedError, assertDeliverable } from './export/package.mjs';
+import { exportModel as packageExport, assertDeliverable, assertReportMatchesProject } from './export/package.mjs';
 import { exists, readJson, readJsonl } from './core/fsx.mjs';
 import { VERSION } from './version.mjs';
 import { sha256Json, sha256File } from './core/hash.mjs';
@@ -319,28 +319,6 @@ export async function qualityContext({ config = null, configFile = null, baseDir
   }
   const checkpoint = artifacts.adapterCheckpoint ?? artifacts.tunedCheckpoint;
   return { contract, jobId: artifacts.jobId, evalReport: technical, checkpointSha256: await sha256File(checkpoint) };
-}
-
-/**
- * A passed report only authorizes delivery under the project's own policy and
- * for the job it evaluated. Evaluation may be run with ad hoc gates (for
- * exploration), but such a report can never be exported.
- */
-function assertReportMatchesProject(report, { config, artifacts }) {
-  const projectGates = config.eval?.gates ?? DEFAULT_GATES;
-  if (report.lineage?.gateDefinitionsDigest !== sha256Json(projectGates)) {
-    throw new ExportBlockedError(
-      'export blocked: the evaluation used gates that differ from the project\'s eval.gates policy; re-evaluate with the project gates',
-      { status: 'gates_not_project_policy' },
-    );
-  }
-  const reportJob = report.lineage?.jobId ?? null;
-  if (!reportJob || reportJob !== artifacts.jobId) {
-    throw new ExportBlockedError(
-      `export blocked: the evaluation report belongs to job ${reportJob ?? '<none>'}, not ${artifacts.jobId ?? '<unknown>'}`,
-      { status: 'job_mismatch' },
-    );
-  }
 }
 
 /**

@@ -9,6 +9,7 @@
 import path from 'node:path';
 import { readJson, exists } from './core/fsx.mjs';
 import { COMPARATORS } from './eval/gates.mjs';
+import { ALLOWED_CLASSIFICATIONS } from './data/provenance.mjs';
 
 export const CONFIG_FORMAT = 'tmf-config-v1';
 export const DEFAULT_CONFIG_FILES = ['tmf.config.json', '.tmfrc.json'];
@@ -73,6 +74,10 @@ function requireObject(errors, at, value, fallback) {
   return value;
 }
 
+const DATASET_STRING_KEYS = ['format', 'license', 'licenseUrl', 'source', 'owner', 'classification',
+  'collectedAt', 'consentRef', 'promptField', 'completionField', 'textField'];
+const DATASET_KEYS = new Set(['name', 'path', ...DATASET_STRING_KEYS, 'tags']);
+
 function validateDatasets(errors, raw) {
   if (!Array.isArray(raw)) {
     errors.add('data.datasets', 'must be an array of { name, path } entries');
@@ -91,10 +96,23 @@ function validateDatasets(errors, raw) {
     if (file === null) errors.add(`${at}.path`, 'is required');
     if (name && seen.has(name)) errors.add(`${at}.name`, `duplicate dataset name "${name}"`);
     if (name) seen.add(name);
+    // Every descriptor field provenance and ingest understand is validated and
+    // kept: dropping one silently (classification above all) would let
+    // restricted data be trained as "internal" and lose custom field names.
+    for (const key of Object.keys(entry)) {
+      if (!DATASET_KEYS.has(key)) errors.add(`${at}.${key}`, `unknown dataset key (allowed: ${[...DATASET_KEYS].join(', ')})`);
+    }
     const out = { name, path: file };
-    if (entry.format !== undefined) out.format = requireString(errors, `${at}.format`, entry.format, 'jsonl');
-    if (entry.license !== undefined) out.license = requireString(errors, `${at}.license`, entry.license, null);
-    if (entry.source !== undefined) out.source = requireString(errors, `${at}.source`, entry.source, null);
+    for (const key of DATASET_STRING_KEYS) {
+      if (entry[key] !== undefined) out[key] = requireString(errors, `${at}.${key}`, entry[key], null);
+    }
+    if (out.classification && !ALLOWED_CLASSIFICATIONS.includes(out.classification)) {
+      errors.add(`${at}.classification`, `must be one of ${ALLOWED_CLASSIFICATIONS.join(', ')}`);
+    }
+    if (entry.tags !== undefined) {
+      if (!Array.isArray(entry.tags) || entry.tags.some((tag) => typeof tag !== 'string')) errors.add(`${at}.tags`, 'must be an array of strings');
+      else out.tags = [...entry.tags];
+    }
     return out;
   }).filter(Boolean);
 }

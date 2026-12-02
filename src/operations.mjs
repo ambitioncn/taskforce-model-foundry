@@ -4,6 +4,7 @@
 import * as api from './api.mjs';
 import path from 'node:path';
 import { realpath } from 'node:fs/promises';
+import os from 'node:os';
 import { startBackgroundEvaluation, backgroundEvaluationStatus } from './jobs/async-evaluate.mjs';
 import { startBackgroundTraining, backgroundTrainingStatus, cancelBackgroundTraining } from './jobs/async-train.mjs';
 import { startCampaign, backgroundCampaignStatus, cancelCampaign } from './controller/background.mjs';
@@ -188,6 +189,17 @@ async function confinePath(baseDir, name, value) {
   return resolved;
 }
 
+// Confinement is only meaningful under a real workspace. A host that mounts
+// the tools without one falls back to its working directory, which for a
+// service is "/" (or the user's home): every path would then count as inside.
+async function workspaceProblem(baseDir) {
+  const root = await realpathOfNearestExisting(path.resolve(baseDir));
+  const home = await realpathOfNearestExisting(os.homedir());
+  if (root === path.parse(root).root) return `workspace resolves to the filesystem root (${root})`;
+  if (root === home) return `workspace resolves to the home directory (${root})`;
+  return null;
+}
+
 function fail(action, code, message) {
   return { ok: false, contractVersion: CONTRACT_VERSION, action, error: { code, message } };
 }
@@ -223,6 +235,11 @@ export function createOperationClient({ baseDir = process.cwd(), configFile = nu
     }
     if (spec.compute && !allowCompute) {
       return fail(action, 'compute-not-authorized', `action "${action}" consumes compute and this client was mounted read-only`);
+    }
+    const problem = await workspaceProblem(baseDir);
+    if (problem) {
+      return fail(action, 'workspace-not-configured',
+        `${problem}; mount the tools with an explicit project workspace (baseDir, TMF_WORKSPACE)`);
     }
     try {
       const confined = { ...params };

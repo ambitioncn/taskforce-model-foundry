@@ -2,6 +2,20 @@
 // new hyperparameter configurations but cannot change data, model or gates.
 import { validateConfig } from '../config.mjs';
 import { sha256Json } from '../core/hash.mjs';
+import { resolveStepBudget } from '../train/backends/builtin-js.mjs';
+
+/**
+ * The optimizer steps a candidate will actually train: backends take
+ * trainBudget.maxSteps before hyper.steps, so the campaign must charge the
+ * same number. An unbounded (null) or implicit default step count cannot be
+ * charged honestly and is refused.
+ */
+export function campaignSteps(config, where) {
+  const { maxSteps, source } = resolveStepBudget({ budget: config.trainBudget ?? {}, hyper: config.hyper ?? {} });
+  if (source === 'default') throw new Error(`${where}: declare hyper.steps (or trainBudget.maxSteps) so the campaign can charge it`);
+  if (!Number.isInteger(maxSteps) || maxSteps <= 0) throw new Error(`${where}: ${source} must be a positive integer in a campaign, got ${maxSteps}`);
+  return maxSteps;
+}
 
 const ALLOWED_PATHS = new Set([
   'hyper.lr', 'hyper.batchSize', 'hyper.weightDecay', 'hyper.clipNorm',
@@ -66,7 +80,7 @@ export function buildProposalPool({ proposal, baseRaw, baseDir }) {
     const validated = validateConfig(raw, { baseDir });
     if (!validated.ok) throw new Error(`generated candidate invalid: ${validated.errors.map((item) => `${item.at}: ${item.message}`).join('; ')}`);
     pool.push({ id: `p-${indices.join('-')}`, indices, parameters, raw,
-      config: validated.config, configSha256: sha256Json(raw), steps: validated.config.hyper.steps });
+      config: validated.config, configSha256: sha256Json(raw), steps: campaignSteps(validated.config, `proposal ${indices.join('-')}`) });
   }
   visit([]);
   return { pool, dimensions, baselineIndices: dimensions.map((item) => item.baselineIndex) };

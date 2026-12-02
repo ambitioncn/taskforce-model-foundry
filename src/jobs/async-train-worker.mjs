@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { readJson, writeJson, exists } from '../core/fsx.mjs';
 import { sha256File } from '../core/hash.mjs';
@@ -23,8 +24,15 @@ process.env.TMF_PYTHON = request.pythonBin;
 if (request.hfMaxMemoryMb !== null) process.env.TMF_HF_MAX_MEMORY_MB = request.hfMaxMemoryMb;
 process.chdir(path.dirname(statusFile));
 const controller = new AbortController();
+// cancelBackgroundTraining writes cancel.json before it signals. A SIGTERM
+// without it comes from the system (unit stop, logout, shutdown): that is an
+// interruption to retry, not an operator cancel.
+let stopKind = null;
 for (const signal of ['SIGTERM', 'SIGINT']) {
-  process.on(signal, () => controller.abort(new Error(`operator cancelled with ${signal}`)));
+  process.on(signal, () => {
+    stopKind = signal === 'SIGINT' || fs.existsSync(cancelFile) ? 'cancelled' : 'interrupted';
+    controller.abort(new Error(stopKind === 'cancelled' ? `operator cancelled with ${signal}` : `worker stopped by ${signal}`));
+  });
 }
 const common = { ...old, startedAt: new Date().toISOString() };
 await writeJson(statusFile, { ...common, state: 'running', pid: process.pid });
@@ -41,9 +49,11 @@ try {
   if (result.job.state !== 'succeeded') process.exitCode = 1;
 } catch (err) {
   const durable = await trainingStatus({ baseDir: path.dirname(request.configFile), configFile: request.configFile, jobId: request.jobId });
-  const cancelled = controller.signal.aborted || durable.state?.state === 'cancelled';
+  const state = controller.signal.aborted ? (stopKind ?? 'cancelled')
+    : durable.state?.state === 'cancelled' ? 'cancelled' : 'failed';
+  const cancelled = state !== 'failed';
   await writeJson(statusFile, {
-    ...common, state: cancelled ? 'cancelled' : 'failed', pid: process.pid,
+    ...common, state, pid: process.pid,
     finishedAt: new Date().toISOString(), jobState: durable.state?.state ?? null,
     error: { code: err?.code ?? 'action-failed', message: err?.message ?? String(err) },
   });

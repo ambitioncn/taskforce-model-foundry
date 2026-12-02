@@ -7,6 +7,8 @@ import { createHash } from 'node:crypto';
 
 import { exportModel, assertDeliverable, ExportBlockedError, EXPORT_FORMAT } from '../src/export/package.mjs';
 import { pointerWeightDir, weightTreeDigest } from '../src/core/weights.mjs';
+import { sha256Json } from '../src/core/hash.mjs';
+import { DEFAULT_GATES } from '../src/eval/gates.mjs';
 
 const sha256Of = async (file) => createHash('sha256').update(await readFile(file)).digest('hex');
 
@@ -66,7 +68,9 @@ function passedReport(overrides = {}) {
       results: [{ id: 'holdout_loss_improvement', metric: 'improvement.holdoutLossRelative', comparator: 'gte', threshold: 0.3, actual: 0.625, ok: true }],
     },
     verdict: { status: 'passed', improvementClaimAllowed: true, deliveryEligible: true, summary: 'improvement confirmed' },
-    lineage: { tokenizerFingerprint: 'abc123' },
+    // What runEvaluationJob records: the evaluated job and the gate set used
+    // (the defaults here, since these fixtures pass no eval.gates).
+    lineage: { tokenizerFingerprint: 'abc123', jobId: 'train-demo', gateDefinitionsDigest: sha256Json(DEFAULT_GATES) },
     reportDigest: 'deadbeef',
     ...overrides,
   };
@@ -264,4 +268,36 @@ test('exportModel bundles only the verified report file, never one a report fiel
   await writeFile(decoy, JSON.stringify({ verdict: { status: 'failed' }, note: 'not the reviewed report' }));
   await assert.rejects(() => exportModel({ outDir: path.join(dir, 'decoy'), artifacts, evalReport: { ...report, reportFile: decoy } }),
     /not the verified evaluation report/);
+});
+
+test('the low-level packager enforces project gate policy and job binding too', async () => {
+  const { dir, artifacts } = await fixture();
+  const adHoc = await evaluatedReport(artifacts, { lineage: { jobId: 'train-demo', gateDefinitionsDigest: sha256Json([{ id: 'lax' }]) } });
+  await assert.rejects(() => exportModel({ outDir: path.join(dir, 'adhoc'), artifacts, evalReport: adHoc }),
+    (err) => err instanceof ExportBlockedError && /differ from the project's eval.gates policy/.test(err.message));
+  const otherJob = await evaluatedReport(artifacts, { lineage: { jobId: 'train-other', gateDefinitionsDigest: sha256Json(DEFAULT_GATES) } });
+  await assert.rejects(() => exportModel({ outDir: path.join(dir, 'other'), artifacts, evalReport: otherJob }), /belongs to job train-other/);
+});
+
+test('the package root exportModel is the gated API export', async () => {
+  const root = await import('../src/index.mjs');
+  const api = await import('../src/api.mjs');
+  assert.equal(root.exportModel, api.exportModel);
+  assert.equal(root.exportBundle, api.exportModel);
+});
+
+test('exportModel refuses a pointer checkpoint whose evaluated weight directory is gone or empty', async () => {
+  const { rm } = await import('node:fs/promises');
+  for (const remove of ['empty', 'delete']) {
+    const { dir, artifacts } = await fixture();
+    const adapterDir = path.join(dir, 'adapter-weights');
+    await mkdir(adapterDir, { recursive: true });
+    await writeFile(path.join(adapterDir, 'adapter_model.safetensors'), 'evaluated-bytes');
+    await writeFile(artifacts.adapterCheckpoint, JSON.stringify({ format: 'tmf-checkpoint-v1', backend: 'hf-peft', kind: 'adapter', adapterDir }));
+    const report = await evaluatedReport(artifacts);
+    if (remove === 'empty') await rm(path.join(adapterDir, 'adapter_model.safetensors'));
+    else await rm(adapterDir, { recursive: true });
+    await assert.rejects(() => exportModel({ outDir: path.join(dir, `out-${remove}`), artifacts, evalReport: report }),
+      /adapter weight directory changed after evaluation/, remove);
+  }
 });

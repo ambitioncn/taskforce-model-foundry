@@ -251,3 +251,19 @@ test('a torn audit line is reported without hiding the rest of the log, and late
   assert.ok(rows.some((row) => row.event === 'after.crash'));
   assert.equal(rows.filter((row) => row.event === 'audit.torn_line').length, 1);
 });
+
+test('resume=false refuses an existing job id instead of overwriting its history', async () => {
+  const root = await freshRoot('no-resume');
+  const steps = [{ name: 'a', run: async () => 1 }, { name: 'b', run: async () => 2 }];
+  await assert.rejects(() => runJob({ jobId: 'j', kind: 'test', root, steps, budget: { maxSteps: 1 } }), BudgetExceededError);
+  assert.equal((await readJobState(root, 'j')).state, 'budget_exceeded');
+  await assert.rejects(
+    () => runJob({ jobId: 'j', kind: 'test', root, steps, input: { changed: true }, budget: {}, resume: false }),
+    (err) => err.code === 'JOB_EXISTS',
+  );
+  const state = await readJobState(root, 'j');
+  assert.equal(state.state, 'budget_exceeded', 'history is untouched');
+  assert.equal(state.attempt, 1);
+  // A fresh id still runs with resume=false.
+  assert.equal((await runJob({ jobId: 'fresh', kind: 'test', root, steps, resume: false })).state, 'succeeded');
+});

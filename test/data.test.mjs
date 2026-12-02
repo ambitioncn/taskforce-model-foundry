@@ -718,3 +718,23 @@ test('extending accepted values stays linear', () => {
     assert.ok(Date.now() - started < 4000, `${name} took ${Date.now() - started}ms`);
   }
 });
+
+test('ordinary numbers and configuration settings are not redacted', () => {
+  for (const text of [
+    'seq 3 5 7 9 11 13 15 17 19 21 23', 'strides 512 768 1024 2048 4096 8192 16384', 'sizes 160 1024 2048',
+    'ticket 190-2023-0001', 'scores 172 1999 2001', 'password_policy: strict', 'require_password: always',
+    'has_password: enabled', 'password_reset: enabled_by_default', 'secret_rotation: monthly', 'top_secret: classified_info',
+  ]) {
+    assert.equal(redactPii(text).text, text, text);
+  }
+  let flagged = 0;
+  for (let i = 0; i < 1000; i += 1) {
+    const ids = Array.from({ length: 20 }, () => Math.floor(Math.random() * 50000)).join(' ');
+    if (redactPii(`input_ids: ${ids}`).applied.length) flagged += 1;
+  }
+  assert.ok(flagged <= 10, `token-id lists flagged as cards: ${flagged}/1000`);
+  // Real cards in their usual layouts are still redacted.
+  for (const card of ['4111 1111 1111 1111', '4111-1111-1111-1111', '3782 822463 10005', '4111111111111111']) {
+    assert.equal(redactPii(card).text, '[REDACTED:CARD]', card);
+  }
+});

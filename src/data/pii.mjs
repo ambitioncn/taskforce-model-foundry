@@ -7,6 +7,12 @@
 
 const LUHN_CANDIDATE = /\b(?:\d[ -]?){12,24}\d\b/g;
 
+function cardLayout(groups) {
+  if (groups.length === 1) return true; // one unbroken run
+  const shape = groups.join('-');
+  return /^4-4-4-4(?:-[1-3])?$/.test(shape) || shape === '4-6-5' || shape === '4-6-4';
+}
+
 function luhnValid(digits) {
   let sum = 0;
   let double = false;
@@ -51,14 +57,32 @@ const CREDENTIAL_TOKEN_PREFIXES = new Set(['access', 'refresh', 'auth', 'id', 'a
 // Keys that name, locate or describe a secret rather than hold it.
 const DESCRIPTOR_SUFFIXES = new Set(['name', 'names', 'id', 'ref', 'path', 'file', 'hint', 'length', 'type', 'url', 'arn']);
 
+// Segments that may follow the credential word and still name its value
+// (aws_secret_access_key, password_hash, secret_value).
+const VALUE_SUFFIXES = new Set(['key', 'value', 'hash', 'plain', 'text', 'string', 'str', 'b64', 'base64', 'access', 'raw', 'data']);
+// A plain configuration word ("strict", "enabled_by_default", "monthly") is a
+// setting, not a secret.
+const PLAIN_SETTING = /^[a-z]+(?:[_-][a-z]+)*$/;
+
 function isCredentialKey(key = '', separator = '', value = '') {
   const parts = keySegments(key);
   if (parts.length === 0) return false;
   const last = parts[parts.length - 1];
   if (parts.length > 1 && DESCRIPTOR_SUFFIXES.has(last)) return false; // secretName, password_file
   const joined = parts.join('_');
-  if (parts.some((p) => /password|passwd|passphrase/.test(p) || p === 'secret' || p === 'secrets'
-    || p === 'apikey' || p === 'privatekey') || /api_key|private_key|secret_key/.test(joined)) return true;
+  // The keys the original rule covered keep their behaviour exactly.
+  if (/^(password|passwd|secret|api_?key|access_token|private_key)$/.test(joined)) return true;
+  const isWord = (p) => /password|passwd|passphrase/.test(p) || p === 'secret' || p === 'secrets' || p === 'apikey' || p === 'privatekey';
+  let at = -1;
+  parts.forEach((p, i) => { if (isWord(p)) at = i; });
+  if (at < 0 && /api_key|private_key|secret_key/.test(joined)) at = parts.length - 1;
+  if (at >= 0) {
+    // Newly covered forms (prefixed, suffixed, camelCase) must end in the
+    // credential word or a value suffix, and hold more than a plain setting
+    // word: password_policy: strict and secret_rotation: monthly are config.
+    if (!parts.slice(at + 1).every((p) => VALUE_SUFFIXES.has(p))) return false;
+    return !PLAIN_SETTING.test(value);
+  }
   // "pwd" is also the working directory (PWD=/home/alice): only a non-path value.
   if (parts.includes('pwd')) return !/^[~./]/.test(value) && !value.includes('/');
   if (/token$/.test(last)) {
@@ -163,15 +187,24 @@ export const PII_RULES = [
     // longest prefix of 13-19 digits that passes the Luhn check.
     // Only cut at a separator: a card in an unbroken digit run must be the
     // whole run (13-19 digits), as before, so long ids are not mined for cards.
+    // A prefix also needs a real card layout: one unbroken 13-19-digit run, or
+    // groups of 4 (4-4-4-4, 4-4-4-4-3) or 4-6-5 / 4-6-4. Lists of numbers
+    // ("seq 3 5 7 9 ...", token ids, strides) are not cards.
     refine: (m) => {
       let digits = '';
       let best = 0;
+      const groups = [];
+      let current = 0;
       for (let i = 0; i < m.length; i += 1) {
         const code = m.charCodeAt(i);
         if (code < 48 || code > 57) continue;
         digits += m[i];
+        current += 1;
         const groupEnds = i + 1 === m.length || m[i + 1] === ' ' || m[i + 1] === '-';
-        if (groupEnds && digits.length >= 13 && digits.length <= 19 && luhnValid(digits)) best = i + 1;
+        if (!groupEnds) continue;
+        groups.push(current);
+        current = 0;
+        if (digits.length >= 13 && digits.length <= 19 && cardLayout(groups) && luhnValid(digits)) best = i + 1;
       }
       return best;
     },
@@ -180,8 +213,9 @@ export const PII_RULES = [
     kind: 'phone',
     severity: 'high',
     placeholder: '[REDACTED:PHONE]',
-    // Includes mainland mobiles written in groups: +86 138 0013 8000.
-    pattern: /(?:\+\d{1,3}[\s-]?)?\b1[3-9]\d{9}\b|\+\d{1,3}[\s-]?\d{3}[\s-]?\d{3}[\s-]?\d{4}\b|(?:\+?86[\s-]?)?\b1[3-9]\d[\s-]\d{4}[\s-]\d{4}\b/g,
+    // Includes mainland mobiles written in groups with the country prefix
+    // (+86 138 0013 8000); without it "160 1024 2048" is just numbers.
+    pattern: /(?:\+\d{1,3}[\s-]?)?\b1[3-9]\d{9}\b|\+\d{1,3}[\s-]?\d{3}[\s-]?\d{3}[\s-]?\d{4}\b|(?<!\d)(?:\+86|0086)[\s-]?1[3-9]\d[\s-]\d{4}[\s-]\d{4}\b/g,
   },
   {
     kind: 'phone',

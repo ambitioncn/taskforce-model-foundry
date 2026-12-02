@@ -20,7 +20,7 @@ const step = mode === 'busy'
   };
 try {
   const job = await runJob({ jobId, kind: 'test', root, steps: [{ name: 'a', run: step }], lock: { ttlMs: Number(ttlMs), refreshMs: 50 } });
-  console.log(JSON.stringify({ ok: true, state: job.state }));
+  console.log(JSON.stringify({ ok: true, state: job.state, replayed: job.replayed === true }));
 } catch (err) {
   console.log(JSON.stringify({ ok: false, code: err.code ?? null, message: err.message }));
 }

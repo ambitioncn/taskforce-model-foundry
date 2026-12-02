@@ -393,7 +393,11 @@ test('processes racing to take over one stale lock never run the step together',
     await fs.mkdir(`${root}/${job}/run.lock`, { recursive: true });
     await fs.writeFile(`${root}/${job}/run.lock/owner.json`, JSON.stringify({ token: 'dead', pid: deadPid, host: os.hostname() }));
     const results = await Promise.all(Array.from({ length: 8 }, () => runContender([root, job, 'race', 150, 30000])));
-    assert.equal(results.filter((r) => r.ok).length, 1, `trial ${trial}: exactly one winner (${JSON.stringify(results)})`);
+    // A contender that starts after the winner finished replays the finished
+    // job (ok, replayed) without running it; exactly one contender runs it.
+    assert.equal(results.filter((r) => r.ok && !r.replayed).length, 1, `trial ${trial}: exactly one runner (${JSON.stringify(results)})`);
+    const started = (await readAuditLog(root, job)).filter((row) => row.event === 'step.started').length;
+    assert.equal(started, 1, `trial ${trial}: the step ran exactly once`);
     for (const r of results.filter((r) => !r.ok)) assert.equal(r.code, 'JOB_LOCKED', `trial ${trial}: ${r.message}`);
     // Nothing is left behind: no lease, no takeover mutex, no moved-aside copies.
     const leftovers = (await fs.readdir(`${root}/${job}`)).filter((name) => name.startsWith('run.lock'));

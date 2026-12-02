@@ -276,3 +276,23 @@ test('a blocked export reports its status and failed gates in --json', async () 
   assert.equal(body.status, 'failed');
   assert.deepEqual(body.failedGates, ['exact_match']);
 });
+
+test('tmf export resolves --report, --out and --quality-report against --cwd alike', async () => {
+  const dir = await tmpdir('export-paths');
+  const { synthesize, train, evaluate } = await import('../src/api.mjs');
+  const { exampleConfig } = await import('../src/config.mjs');
+  const sub = path.join(dir, 'sub');
+  await fs.mkdir(sub);
+  const corpus = await synthesize({ baseDir: sub, taskCount: 60 });
+  const config = { ...exampleConfig(), hyper: { steps: 2, lr: 0.005, batchSize: 4 },
+    eval: { gates: [{ id: 'loss-sane', metric: 'tuned.holdout.loss', comparator: 'lte', threshold: 1000 }] } };
+  config.data.datasets = Object.entries(corpus.files).map(([name, p]) => ({ name, path: path.relative(sub, p), format: 'jsonl', license: 'synthetic' }));
+  const configFile = path.join(sub, 'tmf.config.json');
+  await fs.writeFile(configFile, JSON.stringify(config));
+  await train({ configFile, baseDir: sub, jobId: 'j' });
+  await evaluate({ configFile, baseDir: sub, jobId: 'j', reportFile: path.join(dir, 'r.json') });
+  const result = await tmf(['export', '-C', dir, '-c', 'sub/tmf.config.json', '--job', 'j', '--report', 'r.json', '--out', 'dist', '--json']);
+  assert.equal(result.code, 0, result.stderr);
+  await fs.access(path.join(dir, 'dist', 'manifest.json'));
+  await assert.rejects(fs.access(path.join(sub, 'dist')), 'not resolved against the config directory');
+});

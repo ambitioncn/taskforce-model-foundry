@@ -10,6 +10,8 @@ import { startBackgroundTraining, backgroundTrainingStatus, cancelBackgroundTrai
 import { startCampaign, backgroundCampaignStatus, cancelCampaign } from './controller/background.mjs';
 
 export const CONTRACT_VERSION = 1;
+const MAX_SYNTH_COUNT = 100000;
+const SYNTH_PROFILES = ['support-tickets'];
 const ACTIONS = {
   doctor: {
     summary: 'Environment and configuration self-check; reports every check.',
@@ -28,7 +30,19 @@ const ACTIONS = {
     summary: 'Write a synthetic training corpus (no private data involved).',
     params: ['outDir', 'seed', 'count', 'profile'],
     compute: true,
-    handler: (ctx, p) => api.synthesize({ baseDir: ctx.baseDir, ...p }),
+    handler: (ctx, p) => {
+      // Map the advertised params onto the generator's real options instead
+      // of spreading them (where `count` and `profile` were silently ignored).
+      const count = p.count ?? 240;
+      if (!Number.isInteger(count) || count < 1 || count > MAX_SYNTH_COUNT) {
+        throw Object.assign(new Error(`count must be an integer between 1 and ${MAX_SYNTH_COUNT}`), { code: 'invalid-params' });
+      }
+      if (p.profile !== undefined && !SYNTH_PROFILES.includes(p.profile)) {
+        throw Object.assign(new Error(`unknown profile "${p.profile}"; available: ${SYNTH_PROFILES.join(', ')}`), { code: 'invalid-params' });
+      }
+      return api.synthesize({ baseDir: ctx.baseDir, outDir: p.outDir ?? 'data', taskCount: count,
+        ...(p.seed !== undefined ? { seed: String(p.seed) } : {}) });
+    },
   },
   train: {
     summary: 'Run a post-training job that updates real weights or an adapter.',
@@ -108,8 +122,8 @@ export const PARAM_SCHEMA = Object.freeze({
   auditTail: { type: 'integer', description: 'How many audit-log lines to return.' },
   outDir: { type: 'string', description: 'Output directory.' },
   seed: { type: 'integer', description: 'Deterministic seed.' },
-  count: { type: 'integer', description: 'Number of synthetic records to write.' },
-  profile: { type: 'string', description: 'Synthetic corpus profile name.' },
+  count: { type: 'integer', minimum: 1, maximum: 100000, description: 'Number of synthetic task records to write (default 240).' },
+  profile: { type: 'string', enum: ['support-tickets'], description: 'Synthetic corpus profile; only the support-ticket routing corpus exists.' },
   resume: { type: 'boolean', description: 'Resume an interrupted training job.' },
   resumeCancelled: { type: 'boolean', description: 'Resume a cancelled training job.' },
   auditEveryStep: { type: 'integer', description: 'Audit-log cadence in training steps.' },

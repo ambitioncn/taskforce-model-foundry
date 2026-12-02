@@ -301,3 +301,30 @@ test('exportModel refuses a pointer checkpoint whose evaluated weight directory 
       /adapter weight directory changed after evaluation/, remove);
   }
 });
+
+test('export is atomic: a blocked export leaves nothing behind and a re-export replaces the bundle cleanly', async () => {
+  const { dir, artifacts } = await fixture();
+  const out = path.join(dir, 'bundle');
+  const report = await evaluatedReport(artifacts);
+  await exportModel({ outDir: out, artifacts, evalReport: report });
+  await writeFile(path.join(out, 'stale-extra.txt'), 'left by an older export');
+  await exportModel({ outDir: out, artifacts, evalReport: report });
+  await assert.rejects(readFile(path.join(out, 'stale-extra.txt')), /ENOENT/);
+  // A block discovered while copying (checkpoint changed) must not touch the
+  // existing bundle or leave a staging directory.
+  const before = await readFile(path.join(out, 'manifest.json'), 'utf8');
+  await writeFile(artifacts.adapterCheckpoint, JSON.stringify({ lora: [7] }));
+  await assert.rejects(() => exportModel({ outDir: out, artifacts, evalReport: report }), /differs from the one evaluated/);
+  assert.equal(await readFile(path.join(out, 'manifest.json'), 'utf8'), before);
+  assert.deepEqual((await readdir(dir)).filter((name) => name.includes('.partial-')), []);
+});
+
+test('export refuses a non-empty output directory that is not a previous bundle', async () => {
+  const { dir, artifacts } = await fixture();
+  const out = path.join(dir, 'project-root');
+  await mkdir(out);
+  await writeFile(path.join(out, 'notes.txt'), 'mine');
+  const report = await evaluatedReport(artifacts);
+  await assert.rejects(() => exportModel({ outDir: out, artifacts, evalReport: report }), /not a previous export bundle/);
+  assert.equal(await readFile(path.join(out, 'notes.txt'), 'utf8'), 'mine');
+});

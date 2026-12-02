@@ -36,7 +36,9 @@ export const PII_RULES = [
     kind: 'email',
     severity: 'high',
     placeholder: '[REDACTED:EMAIL]',
-    pattern: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+    // Bounded parts (RFC 5321 lengths) keep the scan linear: unbounded `+`
+    // runs made an adversarial "a.a.a…" string take seconds per record.
+    pattern: /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b/g,
   },
   {
     kind: 'credential',
@@ -87,9 +89,10 @@ export const PII_RULES = [
     severity: 'high',
     placeholder: '[REDACTED:PHONE]',
     // North American numbers without a country code: (415) 555-0123,
-    // 415-555-0123, 415.555.0123. A separator is required between groups so
-    // plain 10-digit identifiers are not treated as phone numbers.
-    pattern: /(?:\([2-9]\d{2}\)\s?|\b[2-9]\d{2}[-.\s])[2-9]\d{2}[-.\s]\d{4}\b/g,
+    // 415-555-0123, 415.555.0123. The same "-" or "." must separate the groups:
+    // plain 10-digit ids and space-separated numbers ("256 512 1024") are not
+    // phone numbers.
+    pattern: /\([2-9]\d{2}\)\s?[2-9]\d{2}[-.]\d{4}\b|\b[2-9]\d{2}([-.])[2-9]\d{2}\1\d{4}\b/g,
   },
   {
     kind: 'ip',

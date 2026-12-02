@@ -161,3 +161,12 @@ for (const doc of INSTALL_FACING_DOCS) {
     }
   });
 }
+test('every relative link in README.md points at a file the npm package ships', async () => {
+  const { readFileSync } = await import('node:fs');
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const links = [...readme.matchAll(/\]\(([^)#\s]+)\)/g)].map((m) => m[1]).filter((link) => !/^[a-z]+:/i.test(link));
+  assert.ok(links.length > 0);
+  const covered = (rel) => included.some((entry) => rel === entry || rel.startsWith(entry.endsWith('/') ? entry : `${entry}/`));
+  const missing = links.filter((link) => !covered(link) && !link.startsWith('docs/reports'));
+  assert.deepEqual(missing, [], `README links outside the published files: ${missing.join(', ')}`);
+});

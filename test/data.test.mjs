@@ -788,5 +788,7 @@ test('an unquoted credential value that swallows the next key does not hide its 
   const flood = 'a_password:'.repeat(100_000);
   const started = Date.now();
   redactPii(flood);
+  // The same content again as a different string object (duplicate records).
+  redactPii(JSON.parse(JSON.stringify(flood)));
   assert.ok(Date.now() - started < 8000);
 });

@@ -306,6 +306,9 @@ export const SEVERITY_ORDER = { low: 0, medium: 1, high: 2, critical: 3 };
 // private-key block) and leave the rest in plain text while the scan, run on
 // the raw text, reported it as found. With shared spans the two cannot differ.
 function rawMatches(value) {
+  // The run-end cache is per call: comparing a different string object with
+  // the same content would otherwise cost a full comparison on every lookup.
+  unquotedRunEnd.text = null;
   const matches = [];
   PII_RULES.forEach((rule, order) => {
     rule.pattern.lastIndex = 0;
@@ -341,6 +344,7 @@ function rawMatches(value) {
       rule.pattern.lastIndex = next;
     }
   });
+  unquotedRunEnd.text = null;
   return matches;
 }
 

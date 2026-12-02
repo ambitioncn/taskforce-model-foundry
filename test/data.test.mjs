@@ -776,6 +776,9 @@ test('an unquoted credential value that swallows the next key does not hide its 
     ['db_password:abcdef,password: hunter22', 'hunter22'],
     ['confirm_password: secret: hunter22', 'hunter22'],
     ['DB_PASSWORD=abcdef,api_key= sk_live_value99', 'sk_live_value99'],
+    // A quoted value nested in an unquoted one must not skip what follows.
+    [`password=abcdef,k_secret= "aaa password='hun"ter 22'`, 'ter 22'],
+    [`password=abcdef,k_secret= 'aaa password="hun'ter 22"`, 'ter 22'],
   ]) {
     const { text } = redactPii(input);
     assert.ok(!text.includes(secret), `${input} -> ${text}`);

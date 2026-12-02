@@ -309,6 +309,7 @@ function rawMatches(value) {
   const matches = [];
   PII_RULES.forEach((rule, order) => {
     rule.pattern.lastIndex = 0;
+    let outerEnd = -1;
     let match;
     while ((match = rule.pattern.exec(value)) !== null) {
       if (match[0].length === 0) {
@@ -330,8 +331,14 @@ function rawMatches(value) {
       kept[0] = match[0].slice(0, length);
       const end = rule.extend ? rule.extend(value, match.index + length, kept) : match.index + length;
       matches.push({ rule, order, start: match.index, end, match: kept });
+      // Resuming inside an outer value must not skip past that value's end:
+      // a nested match that ends beyond it is clamped back, so everything
+      // the plain end-of-match scan would see is still scanned.
       const resume = rule.resume ? rule.resume(kept) : null;
-      rule.pattern.lastIndex = resume > 0 ? match.index + resume : end;
+      let next = resume > 0 ? match.index + resume : end;
+      if (outerEnd > match.index && next > outerEnd) next = outerEnd;
+      if (resume > 0) outerEnd = Math.max(outerEnd, end);
+      rule.pattern.lastIndex = next;
     }
   });
   return matches;

@@ -11,8 +11,17 @@ function cardLayout(groups) {
   if (groups.length === 1) return true; // one unbroken run
   const shape = groups.join('-');
   // Groups of four with a final group of 1-4 (4-4-4-2, 4-4-4-4, 4-4-4-4-3),
-  // or the 4-6-4 / 4-6-5 layouts.
+  // 4-6-4 / 4-6-5, or any other short grouping of at most four groups of
+  // 3+ digits (8-8, 4-8-4, 5-5-6) as the original rule accepted; long lists
+  // of small numbers (token ids) still do not qualify.
   return /^(?:4-)+[1-4]$/.test(shape) || shape === '4-6-5' || shape === '4-6-4';
+}
+
+// Other short groupings (8-8, 4-8-4, 5-5-6) count only as a whole, standalone
+// digit run, as the original rule accepted them; they are never cut out of a
+// longer run, which is what lists of numbers (token ids) look like.
+function standaloneCardRun(groups) {
+  return groups.length <= 4 && groups.every((size) => size >= 3);
 }
 
 function luhnValid(digits) {
@@ -79,7 +88,11 @@ function isCredentialKey(key = '', separator = '', value = '') {
   const isWord = (p) => /password|passwd|passphrase/.test(p) || p === 'secret' || p === 'secrets' || p === 'apikey' || p === 'privatekey';
   let at = -1;
   parts.forEach((p, i) => { if (isWord(p)) at = i; });
-  if (at < 0 && /api_key|private_key|secret_key/.test(joined)) at = parts.length - 1;
+  if (at < 0) {
+    // api_key / private_key / secret_key: the credential ends at that "key"
+    // segment, so api_key_env (the name of a variable) does not count.
+    parts.forEach((p, i) => { if (p === 'key' && ['api', 'private', 'secret'].includes(parts[i - 1])) at = i; });
+  }
   if (at >= 0) {
     // Newly covered forms (prefixed, suffixed, camelCase) must end in the
     // credential word or a value suffix, and hold more than a plain setting
@@ -117,7 +130,9 @@ export const PII_RULES = [
     // "token: generation" is left alone.
     // Values are bounded (<= 256 chars) so that retrying a rejected candidate
     // one character later stays linear.
-    pattern: /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{1,128})(["']?\s*[=:])\s*("(?!\[REDACTED:)[^"\n]{6,256}"?|'(?!\[REDACTED:)[^'\n]{6,256}'?|(?!\[REDACTED:)[^\s"';]{6,256})/gi,
+    // A key may also start right after "-" (as \b allowed originally), so a
+    // credential word at the end of a long hyphenated key is still found.
+    pattern: /(?<![A-Za-z0-9_])([A-Za-z0-9_-]{1,128})(["']?\s*[=:])\s*("(?!\[REDACTED:)[^"\n]{6,256}"?|'(?!\[REDACTED:)[^'\n]{6,256}'?|(?!\[REDACTED:)[^\s"';]{6,256})/gi,
     validate: (_match, groups) => isCredentialKey(groups[1], groups[2], String(groups[3] ?? '').replace(/^["']|["']$/g, '')),
     // The pattern bounds the value for speed; an accepted match is extended to
     // the real end of the value (closing quote, or the end of an unquoted run)
@@ -194,7 +209,10 @@ export const PII_RULES = [
     // A prefix also needs a real card layout: one unbroken 13-19-digit run, or
     // groups of 4 (4-4-4-4, 4-4-4-4-3) or 4-6-5 / 4-6-4. Lists of numbers
     // ("seq 3 5 7 9 ...", token ids, strides) are not cards.
-    refine: (m) => {
+    refine: (m, match) => {
+      // Standalone: no other digit group right before the run (a list tail).
+      const before = match ? match.input.slice(Math.max(0, match.index - 2), match.index) : '';
+      const inList = /\d[ ,-]$/.test(before);
       let digits = '';
       let best = 0;
       const groups = [];
@@ -208,7 +226,21 @@ export const PII_RULES = [
         if (!groupEnds) continue;
         groups.push(current);
         current = 0;
-        if (digits.length >= 13 && digits.length <= 19 && cardLayout(groups) && luhnValid(digits)) best = i + 1;
+        if (digits.length < 13) continue;
+        if (digits.length > 19) break;
+        const whole = i + 1 === m.length;
+        let layoutOk;
+        if (whole) {
+          const after = match ? match.input.slice(match.index + m.length, match.index + m.length + 2) : '';
+          const standalone = !inList && !/^[ ,-]\d/.test(after);
+          layoutOk = cardLayout(groups) || (standalone && standaloneCardRun(groups));
+        } else {
+          // Cut a card out of a longer run only when it is one unbroken 13-19
+          // digit run or the classic 4-4-4-4[-3] layout (a card followed by an
+          // expiry or CVV); any other layout must be the whole, standalone run.
+          layoutOk = groups.length === 1 || /^4-4-4-4(?:-3)?$/.test(groups.join('-'));
+        }
+        if (layoutOk && luhnValid(digits)) best = i + 1;
       }
       return best;
     },
@@ -273,7 +305,7 @@ function rawMatches(value) {
       // retried one character later, so it never hides a real match inside it
       // ("user=admin,password=…", "?user=bob&password=…").
       let length = match[0].length;
-      if (rule.refine) length = rule.refine(match[0]);
+      if (rule.refine) length = rule.refine(match[0], match);
       else if (rule.validate && !rule.validate(match[0], match)) length = 0;
       if (length <= 0) {
         rule.pattern.lastIndex = match.index + 1;

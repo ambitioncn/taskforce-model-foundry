@@ -738,3 +738,20 @@ test('ordinary numbers and configuration settings are not redacted', () => {
     assert.equal(redactPii(card).text, '[REDACTED:CARD]', card);
   }
 });
+
+test('everything the original key and card rules redacted is still redacted', () => {
+  for (const [input, leak] of [
+    ['--db-password=changeme', /changeme/],
+    ['db-password: letmeinplease', /letmeinplease/],
+    ['client-secret: changeme', /changeme/],
+    ['x-api-key: correct-horse-battery-staple', /correct-horse/],
+    ['String passWord = "zhangsan123";', /zhangsan123/],
+    ['card 3056 9309 0259 04', /3056 9309/],
+    ['card 3714 4963 5398 431', /3714 4963/],
+    ['card 3782 8224 6310 005', /3782 8224/],
+    ['card 4222 2222 2222 2', /4222 2222/],
+    [`${'x'.repeat(65)}-password=hunter22`, /hunter22/],
+  ]) {
+    assert.doesNotMatch(redactPii(input).text, leak, input.slice(0, 40));
+  }
+});

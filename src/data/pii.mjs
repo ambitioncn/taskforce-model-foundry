@@ -10,7 +10,9 @@ const LUHN_CANDIDATE = /\b(?:\d[ -]?){12,24}\d\b/g;
 function cardLayout(groups) {
   if (groups.length === 1) return true; // one unbroken run
   const shape = groups.join('-');
-  return /^4-4-4-4(?:-[1-3])?$/.test(shape) || shape === '4-6-5' || shape === '4-6-4';
+  // Groups of four with a final group of 1-4 (4-4-4-2, 4-4-4-4, 4-4-4-4-3),
+  // or the 4-6-4 / 4-6-5 layouts.
+  return /^(?:4-)+[1-4]$/.test(shape) || shape === '4-6-5' || shape === '4-6-4';
 }
 
 function luhnValid(digits) {
@@ -70,8 +72,10 @@ function isCredentialKey(key = '', separator = '', value = '') {
   const last = parts[parts.length - 1];
   if (parts.length > 1 && DESCRIPTOR_SUFFIXES.has(last)) return false; // secretName, password_file
   const joined = parts.join('_');
-  // The keys the original rule covered keep their behaviour exactly.
-  if (/^(password|passwd|secret|api_?key|access_token|private_key)$/.test(joined)) return true;
+  // Everything the original rule covered keeps its behaviour exactly: a
+  // credential word at the start of the key or right after "-", in any case
+  // (password, passWord, db-password, x-api-key, client-secret).
+  if (/(?:^|-)(?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)$/i.test(key)) return true;
   const isWord = (p) => /password|passwd|passphrase/.test(p) || p === 'secret' || p === 'secrets' || p === 'apikey' || p === 'privatekey';
   let at = -1;
   parts.forEach((p, i) => { if (isWord(p)) at = i; });
@@ -113,7 +117,7 @@ export const PII_RULES = [
     // "token: generation" is left alone.
     // Values are bounded (<= 256 chars) so that retrying a rejected candidate
     // one character later stays linear.
-    pattern: /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{1,64})(["']?\s*[=:])\s*("(?!\[REDACTED:)[^"\n]{6,256}"?|'(?!\[REDACTED:)[^'\n]{6,256}'?|(?!\[REDACTED:)[^\s"';]{6,256})/gi,
+    pattern: /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{1,128})(["']?\s*[=:])\s*("(?!\[REDACTED:)[^"\n]{6,256}"?|'(?!\[REDACTED:)[^'\n]{6,256}'?|(?!\[REDACTED:)[^\s"';]{6,256})/gi,
     validate: (_match, groups) => isCredentialKey(groups[1], groups[2], String(groups[3] ?? '').replace(/^["']|["']$/g, '')),
     // The pattern bounds the value for speed; an accepted match is extended to
     // the real end of the value (closing quote, or the end of an unquoted run)

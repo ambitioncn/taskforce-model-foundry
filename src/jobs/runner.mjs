@@ -233,7 +233,9 @@ export async function readAuditLog(root, jobId) {
 // is still ours before committing.
 export const LOCK_TTL_MS = 30000;
 const LOCK_REFRESH_MS = 5000;
-const heldLocks = new Set();
+// Leases held by this process, by token: path-independent, so the same lock
+// reached through a symlinked or relative run root is still recognised as ours.
+const heldTokens = new Set();
 
 function processAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -291,7 +293,7 @@ async function leaseIsStale(lockDir, ttlMs) {
     if (owner.pid === process.pid) {
       // Our own pid: either a lease this process holds, or one left by an
       // earlier process that had this pid (e.g. before a container restart).
-      return !heldLocks.has(lockDir);
+      return !heldTokens.has(owner.token);
     }
     if (!processAlive(owner.pid)) return true;
     // With a recorded start time (Linux), a live pid with another start time
@@ -358,7 +360,7 @@ async function acquireJobLock(dir, jobId, { ttlMs = LOCK_TTL_MS, refreshMs = LOC
       await mkdir(lockDir);
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
-      if (heldLocks.has(lockDir) || !(await leaseIsStale(lockDir, ttlMs))) throw lockedError(jobId, lockDir, ttlMs);
+      if (!(await leaseIsStale(lockDir, ttlMs))) throw lockedError(jobId, lockDir, ttlMs);
       const removed = await withTakeoverMutex(lockDir, async () => {
         // Re-check under the mutex: the lease may have been replaced meanwhile.
         if (await leaseIsStale(lockDir, ttlMs)) await rm(lockDir, { recursive: true, force: true });
@@ -374,7 +376,7 @@ async function acquireJobLock(dir, jobId, { ttlMs = LOCK_TTL_MS, refreshMs = LOC
       if (err?.code === 'ENOENT') throw lockedError(jobId, lockDir, ttlMs);
       throw err;
     }
-    heldLocks.add(lockDir);
+    heldTokens.add(token);
     let inflight = Promise.resolve();
     const stillOurs = async () => (await ownsDirectory()) && (await readOwner(lockDir))?.token === token;
     const refresh = async () => { if (await stillOurs()) await writeOwner(); };
@@ -392,7 +394,7 @@ async function acquireJobLock(dir, jobId, { ttlMs = LOCK_TTL_MS, refreshMs = LOC
       async release() {
         if (timer) clearInterval(timer);
         await inflight; // never let an in-flight refresh land after release
-        heldLocks.delete(lockDir);
+        heldTokens.delete(token);
         if (await stillOurs()) await rm(lockDir, { recursive: true, force: true });
       },
     };

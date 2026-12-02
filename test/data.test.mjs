@@ -606,7 +606,9 @@ test('credential keys in JSON and with prefixes or suffixes are redacted; prose 
     ['DB_PASSWORD=Sup3rS3cretValue', /Sup3rS3cret/],
     ['client_secret=Sup3rS3cretValue', /Sup3rS3cret/],
     ['aws_secret_access_key=wJalrXUtnFEMIK7MDENG', /wJalrXUtn/],
-    ['refresh_token: abcdefghijk', /abcdefghijk/],
+    // Token-like keys need a secret-like value (letters and digits), so that
+    // tokenizer code such as next_token: argmax is left alone.
+    ['refresh_token: a1b2c3d4e5f6g7', /a1b2c3d4e5f6g7/],
     ['token=Sup3rS3cretValue', /Sup3rS3cret/],
     ['call +86 138 0013 8000 today', /138 0013/],
   ]) {
@@ -628,5 +630,56 @@ test('the PII rules stay linear on adversarial key, header and quote floods', ()
     const started = Date.now();
     redactPii(input);
     assert.ok(Date.now() - started < 2000, `${name} took ${Date.now() - started}ms`);
+  }
+});
+
+test('a rejected candidate never hides a real secret inside or after it', () => {
+  for (const [input, leak] of [
+    ['user=admin,password=hunter2xyz', /hunter2xyz/],
+    ['https://x.com/login?user=bob&password=hunter2xyz', /hunter2xyz/],
+    ['curl https://x.io/v1?api_key=abcdef123456', /abcdef123456/],
+    ['4111 1111 1111 1111 12/27', /4111 1111 1111 1111/],
+    ['4111111111111111 123', /4111111111111111/],
+    ['Card: 12 4111 1111 1111 1111', /4111 1111 1111 1111/],
+  ]) {
+    assert.doesNotMatch(redactPii(input).text, leak, input);
+  }
+});
+
+test('camelCase and run-together keys, pwd/passphrase, connection URLs and Basic auth are redacted', () => {
+  for (const [input, leak] of [
+    ['{"dbPassword": "Sup3rS3cretValue"}', /Sup3rS3cret/],
+    ['clientSecret=Sup3rS3cretValue', /Sup3rS3cret/],
+    ['awsSecretAccessKey: wJalrXUtnFEMIK7MDENG', /wJalrXUtn/],
+    ['PGPASSWORD=Sup3rS3cretValue', /Sup3rS3cret/],
+    ['pwd=Sup3rS3cret', /Sup3rS3cret/],
+    ['passphrase: Sup3rS3cretValue', /Sup3rS3cret/],
+    ['postgres://admin:SuperS3cret@localhost:5432/db', /SuperS3cret/],
+    ['amqp://guest:guestguest@rabbitmq:5672', /guestguest/],
+    ['redis://:pw@redis', /:pw@/],
+    ['Authorization: Basic dXNlcjpwYXNzd29yZA==', /dXNlcjpw/],
+    ['refresh_token: 1a2b3c4d5e6f7g8h', /1a2b3c4d/],
+  ]) {
+    assert.doesNotMatch(redactPii(input).text, leak, input);
+  }
+});
+
+test('tokenizer code and prose about tokens are not redacted', () => {
+  for (const text of ['pad_token=tokenizer.eos_token', 'cls_token: [CLS]', 'next_token: argmax', 'special_token: <|endoftext|>',
+    'the token: generation step', 'tokenizer: bpe-vocab', 'secretary=Margaret_Smith']) {
+    assert.equal(redactPii(text).text, text, text);
+  }
+});
+
+test('retrying rejected candidates stays linear on adversarial input', () => {
+  for (const [name, input] of [
+    ['assignment flood', 'x='.repeat(400000)],
+    ['key flood', 'a=b'.repeat(300000)],
+    ['spaced digit flood', '1 '.repeat(500000)],
+    ['userinfo flood', `postgres://${'a:'.repeat(300000)}`],
+  ]) {
+    const started = Date.now();
+    redactPii(input);
+    assert.ok(Date.now() - started < 4000, `${name} took ${Date.now() - started}ms`);
   }
 });

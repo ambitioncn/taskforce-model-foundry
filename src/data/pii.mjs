@@ -5,7 +5,7 @@
 // (prefer a false positive over leaking a secret) and redaction is in-place so
 // a usable record survives when only part of it is sensitive.
 
-const LUHN_CANDIDATE = /\b(?:\d[ -]?){12,18}\d\b/g;
+const LUHN_CANDIDATE = /\b(?:\d[ -]?){12,24}\d\b/g;
 
 function luhnValid(digits) {
   let sum = 0;
@@ -31,10 +31,30 @@ function cnIdChecksum(id) {
   return checks[sum % 11] === id[17].toUpperCase();
 }
 
-const CREDENTIAL_KEY = /(?:^|[_-])(?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)(?:$|[_-])|[_-]token$/i;
-function isCredentialKey(key = '', separator = '') {
-  if (/^token$/i.test(key)) return /=/.test(separator); // bare "token" only as an assignment
-  return CREDENTIAL_KEY.test(key) || /^(password|passwd|secret|apikey)$/i.test(key);
+// Key names are normalised to lower-case segments (camelCase and "-" split),
+// so dbPassword, clientSecret, PGPASSWORD and aws_secret_access_key all count.
+function keySegments(key) {
+  return key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[_-]+/).filter(Boolean);
+}
+
+// Tokens are everywhere in ML text (pad_token=tokenizer.eos_token,
+// cls_token: [CLS]); a token-like key only counts with a secret-like value:
+// one opaque run with letters and digits.
+function secretLikeValue(value) {
+  return /^[A-Za-z0-9._~+/=-]{12,}$/.test(value) && /[A-Za-z]/.test(value) && /\d/.test(value) && !/^[a-z_]+\.[a-z_.]+$/.test(value);
+}
+
+function isCredentialKey(key = '', separator = '', value = '') {
+  const parts = keySegments(key);
+  if (parts.length === 0) return false;
+  const joined = parts.join('_');
+  if (parts.some((p) => /password|passwd|passphrase/.test(p) || p === 'pwd' || p === 'secret' || p === 'secrets'
+    || p === 'apikey' || p === 'privatekey') || /api_key|private_key|secret_key/.test(joined)) return true;
+  if (parts[parts.length - 1] === 'token' || /token$/.test(parts[parts.length - 1])) {
+    if (parts.length === 1 && !/=/.test(separator)) return false; // "token: …" is prose
+    return secretLikeValue(value);
+  }
+  return false;
 }
 
 export const PII_RULES = [
@@ -54,8 +74,10 @@ export const PII_RULES = [
     // (DB_PASSWORD, client_secret, aws_secret_access_key, refresh_token). A
     // bare "token" only counts in assignment form (token=…), so prose such as
     // "token: generation" is left alone.
-    pattern: /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{1,64})(["']?\s*[=:])\s*(?:"(?!\[REDACTED:)[^"\n]{6,}"|'(?!\[REDACTED:)[^'\n]{6,}'|(?!\[REDACTED:)[^\s"';]{6,})/gi,
-    validate: (_match, groups) => isCredentialKey(groups[1], groups[2]),
+    // Values are bounded (<= 256 chars) so that retrying a rejected candidate
+    // one character later stays linear.
+    pattern: /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{1,64})(["']?\s*[=:])\s*("(?!\[REDACTED:)[^"\n]{6,256}"|'(?!\[REDACTED:)[^'\n]{6,256}'|(?!\[REDACTED:)[^\s"';]{6,256})/gi,
+    validate: (_match, groups) => isCredentialKey(groups[1], groups[2], String(groups[3] ?? '').replace(/^["']|["']$/g, '')),
     replace: (match, key) => `${key}=[REDACTED:CREDENTIAL]`,
   },
   {
@@ -83,6 +105,20 @@ export const PII_RULES = [
     pattern: /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/g,
   },
   {
+    kind: 'credential',
+    severity: 'critical',
+    placeholder: 'Basic [REDACTED:CREDENTIAL]',
+    pattern: /\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}/g,
+  },
+  {
+    kind: 'credential',
+    severity: 'critical',
+    placeholder: '[REDACTED:CREDENTIAL]@',
+    // Credentials in connection URLs: postgres://user:pass@host, redis://:pw@host.
+    pattern: /\b([a-z][a-z0-9+.-]{1,20}:\/\/)[^\s/:@]{0,64}:[^\s/@]{1,128}@/gi,
+    replace: (match, scheme) => `${scheme}[REDACTED:CREDENTIAL]@`,
+  },
+  {
     kind: 'cn_id',
     severity: 'critical',
     placeholder: '[REDACTED:CN_ID]',
@@ -94,7 +130,19 @@ export const PII_RULES = [
     severity: 'critical',
     placeholder: '[REDACTED:CARD]',
     pattern: LUHN_CANDIDATE,
-    validate: (m) => luhnValid(m.replace(/[^\d]/g, '')),
+    // The candidate may run into a neighbouring number (expiry, CVV): keep the
+    // longest prefix of 13-19 digits that passes the Luhn check.
+    refine: (m) => {
+      let digits = '';
+      let best = 0;
+      for (let i = 0; i < m.length; i += 1) {
+        const code = m.charCodeAt(i);
+        if (code < 48 || code > 57) continue;
+        digits += m[i];
+        if (digits.length >= 13 && digits.length <= 19 && luhnValid(digits)) best = i + 1;
+      }
+      return best;
+    },
   },
   {
     kind: 'phone',
@@ -150,8 +198,21 @@ function rawMatches(value) {
         rule.pattern.lastIndex += 1;
         continue;
       }
-      if (rule.validate && !rule.validate(match[0], match)) continue;
-      matches.push({ rule, order, start: match.index, end: match.index + match[0].length, match: [...match] });
+      // A rule may shrink a candidate to its valid part (a card number
+      // followed by an expiry date) or reject it. A rejected candidate is
+      // retried one character later, so it never hides a real match inside it
+      // ("user=admin,password=…", "?user=bob&password=…").
+      let length = match[0].length;
+      if (rule.refine) length = rule.refine(match[0]);
+      else if (rule.validate && !rule.validate(match[0], match)) length = 0;
+      if (length <= 0) {
+        rule.pattern.lastIndex = match.index + 1;
+        continue;
+      }
+      const kept = [...match];
+      kept[0] = match[0].slice(0, length);
+      matches.push({ rule, order, start: match.index, end: match.index + length, match: kept });
+      rule.pattern.lastIndex = match.index + length;
     }
   });
   return matches;

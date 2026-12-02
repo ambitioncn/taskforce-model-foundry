@@ -431,3 +431,20 @@ test('a runner that lost its lease writes no terminal state on the failure path 
   const state = await readJobState(root2, 'j');
   assert.equal(state.state, 'running', 'the fenced-out runner did not record failed over the new holder');
 });
+
+test('the same job reached through a symlinked run root is still locked within one process', async () => {
+  const root = await freshRoot('symlink-lock');
+  await fs.mkdir(root, { recursive: true });
+  const alias = `${root}-alias`;
+  await fs.rm(alias, { force: true, recursive: true });
+  await fs.symlink(fs.realpath ? await fs.realpath(root) : root, alias);
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const first = runJob({ jobId: 'j', kind: 'test', root, steps: [{ name: 'a', run: () => blocked }] });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await assert.rejects(() => runJob({ jobId: 'j', kind: 'test', root: alias, steps: [{ name: 'a', run: async () => 1 }] }),
+    (err) => err.code === 'JOB_LOCKED');
+  release(1);
+  assert.equal((await first).state, 'succeeded');
+  await fs.rm(alias, { force: true });
+});

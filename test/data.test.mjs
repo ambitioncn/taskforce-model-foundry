@@ -504,3 +504,15 @@ test('each sensitive item is counted once in the pipeline report', async () => {
   assert.equal(report.stageCounts.piiDropped, 0);
   assert.equal(report.stageCounts.piiRedacted, 1);
 });
+
+test('phone and email rules avoid false positives and stay fast on adversarial input', () => {
+  for (const benign of ['batch sizes 256 512 1024', 'counts 300 400 5000', 'ratio 415-555.0123']) {
+    assert.equal(redactPii(benign).text, benign, benign);
+  }
+  assert.equal(redactPii('call 415.555.0123 now').text, 'call [REDACTED:PHONE] now');
+  assert.equal(redactPii('write to first.last+tag@mail.example.com').text, 'write to [REDACTED:EMAIL]');
+  const adversarial = 'a.'.repeat(40000);
+  const started = Date.now();
+  redactPii(adversarial);
+  assert.ok(Date.now() - started < 1000, `email scan took ${Date.now() - started}ms on 80 KB`);
+});

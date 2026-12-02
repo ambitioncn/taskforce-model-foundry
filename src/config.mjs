@@ -121,8 +121,14 @@ function validateBudget(errors, at, raw) {
   const budget = requireObject(errors, at, raw, {});
   const out = {};
   for (const [key, value] of Object.entries(budget)) {
-    if (!['maxTokens', 'maxSteps', 'maxWallClockMs', 'maxCostCny'].includes(key)) {
-      errors.add(`${at}.${key}`, 'unknown budget key (allowed: maxTokens, maxSteps, maxWallClockMs, maxCostCny)');
+    // No backend reports spend, so a cost cap could never trigger; accepting
+    // it would promise a limit that is not enforced.
+    if (key === 'maxCostCny' || key === 'maxCostUsd') {
+      errors.add(`${at}.${key}`, 'cost budgets are not enforced (no backend reports cost); bound the job with maxTokens, maxSteps or maxWallClockMs');
+      continue;
+    }
+    if (!['maxTokens', 'maxSteps', 'maxWallClockMs'].includes(key)) {
+      errors.add(`${at}.${key}`, 'unknown budget key (allowed: maxTokens, maxSteps, maxWallClockMs)');
       continue;
     }
     if (typeof value !== 'number' || !(value > 0)) {

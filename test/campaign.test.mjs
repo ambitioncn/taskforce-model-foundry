@@ -238,3 +238,18 @@ test('the campaign charges the steps a candidate actually trains, not just hyper
   await fs.writeFile(file, JSON.stringify(config));
   await assert.rejects(() => loadCampaign(planFile), /must be a positive integer in a campaign/);
 });
+
+test('tmf campaign run exits non-zero when it replays a failed campaign', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const configFile = path.join(dir, 'candidate-0.json');
+  const config = JSON.parse(await fs.readFile(configFile));
+  config.budget.maxTokens = 10; // the candidate's training exceeds its budget
+  await fs.writeFile(configFile, JSON.stringify(config));
+  const { spawnSync } = await import('node:child_process');
+  const cli = path.resolve('bin/tmf.mjs');
+  const run = () => spawnSync(process.execPath, [cli, 'campaign', 'run', '--plan', planFile, '--json'], { cwd: dir, encoding: 'utf8', timeout: 60000 });
+  const first = run();
+  assert.notEqual(first.status, 0, 'the failing run itself is non-zero');
+  const replay = run();
+  assert.equal(replay.status, 1, `replay of a ${JSON.parse(replay.stdout || '{}').state} campaign must not exit 0`);
+});

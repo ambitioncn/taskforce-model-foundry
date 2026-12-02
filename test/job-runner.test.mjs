@@ -267,3 +267,16 @@ test('resume=false refuses an existing job id instead of overwriting its history
   // A fresh id still runs with resume=false.
   assert.equal((await runJob({ jobId: 'fresh', kind: 'test', root, steps, resume: false })).state, 'succeeded');
 });
+
+test('time spent inside a step survives a hard kill of the worker', async () => {
+  const { spawn } = await import('node:child_process');
+  const root = await freshRoot('hard-kill');
+  const fixture = new URL('./fixtures/long-step-job.mjs', import.meta.url).pathname;
+  const child = spawn(process.execPath, [fixture, root, '100'], { stdio: 'ignore' });
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  child.kill('SIGKILL');
+  await new Promise((resolve) => child.on('exit', resolve));
+  const state = await readJobState(root, 'j');
+  assert.equal(state.state, 'running', 'a SIGKILLed worker leaves the job running');
+  assert.ok(state.budget.usage.wallClockMs >= 900, `recorded wall clock ${state.budget.usage.wallClockMs}ms of ~1500ms`);
+});

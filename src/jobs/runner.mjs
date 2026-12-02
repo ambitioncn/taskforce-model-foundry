@@ -210,6 +210,10 @@ export async function runJob({
   now = () => Date.now(),
   resume = true,
   resumeCancelled = false,
+  // While a step runs, its budget usage (wall clock, and tokens a step hook
+  // charges) is persisted this often, so a hard kill (SIGKILL, OOM) cannot
+  // erase the time spent inside that step.
+  heartbeatMs = 5000,
 } = {}) {
   if (!jobId) throw new Error('runJob requires jobId');
   if (!kind) throw new Error('runJob requires kind');
@@ -289,6 +293,14 @@ export async function runJob({
     });
   };
 
+  // Every state write goes through one queue: a heartbeat can never land
+  // after (and overwrite) a newer transition, nor race it on the temp file.
+  let writes = Promise.resolve();
+  const writeState = (snapshot) => {
+    writes = writes.then(() => writeJson(paths.state, snapshot));
+    return writes;
+  };
+
   const persist = async (nextState, extra = {}) => {
     if (nextState && nextState !== state.state) assertTransition(state.state, nextState);
     state = {
@@ -298,8 +310,13 @@ export async function runJob({
       budget: jobBudget.snapshot(now()),
       updatedAt: new Date(now()).toISOString(),
     };
-    await writeJson(paths.state, state);
+    await writeState(state);
     return state;
+  };
+
+  const heartbeat = () => {
+    state = { ...state, budget: jobBudget.snapshot(now()), updatedAt: new Date(now()).toISOString() };
+    writeState(state).catch(() => {});
   };
 
   const checkCancel = async () => {
@@ -344,9 +361,12 @@ export async function runJob({
     }
     await audit('step.started', { step: step.name });
     let output;
+    const beat = heartbeatMs > 0 ? setInterval(heartbeat, heartbeatMs) : null;
+    beat?.unref?.();
     try {
       output = await step.run({ input, outputs, signal, audit, budget: jobBudget });
     } catch (error) {
+      if (beat) clearInterval(beat);
       if (error instanceof JobCancelledError || signal?.aborted) {
         await audit('job.cancelled', { step: step.name, reason: error.message });
         await persist('cancelled', { error: { code: 'JOB_CANCELLED', message: error.message } });
@@ -361,6 +381,7 @@ export async function runJob({
       await persist('failed', { error: { code: error.code ?? 'STEP_FAILED', message: error.message, step: step.name } });
       throw error;
     }
+    if (beat) clearInterval(beat);
     outputs[step.name] = output ?? null;
     state.completedSteps = [
       ...state.completedSteps,

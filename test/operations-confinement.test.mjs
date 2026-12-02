@@ -86,3 +86,15 @@ test('the Hermes bridge started from / without TMF_WORKSPACE cannot read outside
   assert.doesNotMatch(out, /root:x:0:0/);
   assert.match(out, /workspace-not-configured/);
 });
+
+test('synthesize honours count and rejects unknown profiles and out-of-range counts', async (t) => {
+  const { ws } = await workspace(t);
+  const client = createOperationClient({ baseDir: ws, allowCompute: true });
+  const ok = await client.invoke('synthesize', { outDir: 'data', count: 5, profile: 'support-tickets' });
+  assert.equal(ok.ok, true, JSON.stringify(ok.error));
+  assert.equal(ok.result.counts.task, 5);
+  for (const params of [{ count: 0 }, { count: 1e9 }, { count: 2.5 }, { profile: 'nonsense' }]) {
+    const response = await client.invoke('synthesize', params);
+    assert.equal(response.error?.code, 'invalid-params', JSON.stringify(params));
+  }
+});

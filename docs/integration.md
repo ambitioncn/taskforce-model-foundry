@@ -183,8 +183,9 @@ live gateway:
 
 - **Mount read-only with `TMF_ALLOW_COMPUTE=0`.** The plugin's bridge reads
   `TMF_WORKSPACE` (the workspace every path is confined to),
-  `TMF_CONFIG_FILE` (default config) and `TMF_ALLOW_COMPUTE`; `0`, `false`,
-  `no` or `off` mount the tools read-only (§4). Unset keeps compute enabled.
+  `TMF_CONFIG_FILE` (default config) and `TMF_ALLOW_COMPUTE`. Unset, `1`,
+  `true`, `yes` or `on` keep compute enabled; any other value (including a
+  typo) mounts the tools read-only (§4).
 
 Both behaviours are pinned by `integrations/hermes-plugin/tests/test_register.py`,
 which `npm test` runs through `test/integration-hermes-plugin.test.mjs` (skipped

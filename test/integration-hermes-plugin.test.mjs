@@ -53,3 +53,23 @@ test('the Hermes bridge honours TMF_ALLOW_COMPUTE=0 as a read-only mount', async
   const allowed = call({ TMF_ALLOW_COMPUTE: '' });
   assert.equal(allowed.envelope.ok, true, JSON.stringify(allowed));
 });
+
+test('the Hermes bridge treats an unrecognised TMF_ALLOW_COMPUTE as read-only and loads from a root containing "#"', async (t) => {
+  const { mkdtemp, rm, symlink } = await import('node:fs/promises');
+  const os = await import('node:os');
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'tmf-bridge-flags-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const ws = path.join(tmp, 'ws');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(ws);
+  const oddRoot = path.join(tmp, 'foundry #1');
+  await symlink(repoRoot, oddRoot);
+  const bridge = fileURLToPath(new URL('../integrations/hermes-plugin/taskforce_model_foundry/bridge.mjs', import.meta.url));
+  const call = (flag) => JSON.parse(spawnSync(process.execPath, [bridge, 'call', 'tmf_synthesize', '{"count":5}'], {
+    encoding: 'utf8', env: { ...process.env, TMF_FOUNDRY_ROOT: oddRoot, TMF_WORKSPACE: ws, TMF_ALLOW_COMPUTE: flag },
+  }).stdout.trim().split('\n').pop());
+  for (const flag of ['treu', '2', 'enabled']) {
+    assert.match(JSON.stringify(call(flag)), /compute-not-authorized/, `TMF_ALLOW_COMPUTE=${flag}`);
+  }
+  assert.equal(call('1').envelope.ok, true);
+});

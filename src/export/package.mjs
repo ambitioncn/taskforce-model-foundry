@@ -7,7 +7,7 @@
 // people copy around, and a bundle on disk is a claim of improvement.
 
 import path from 'node:path';
-import { copyFile, readFile, readdir } from 'node:fs/promises';
+import { copyFile, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { ensureDir, writeJson, writeFileAtomic, exists } from '../core/fsx.mjs';
 import { sha256File, sha256Json, stableStringify } from '../core/hash.mjs';
 import { DEFAULT_GATES } from '../eval/gates.mjs';
@@ -344,8 +344,26 @@ export async function exportModel({
     }
   }
 
+  // The bundle is built in a staging directory beside the target and moved
+  // into place only when complete, so a blocked or failed export never leaves
+  // a half-written bundle, and re-exporting never mixes old and new files.
+  const finalRoot = path.resolve(outDir);
+  await assertReplaceableTarget(finalRoot);
+  const staging = `${finalRoot}.partial-${process.pid}-${Date.now().toString(36)}`;
+  let built;
+  try {
+    built = await buildBundle(staging);
+  } catch (err) {
+    await rm(staging, { recursive: true, force: true });
+    throw err;
+  }
+  await rm(finalRoot, { recursive: true, force: true });
+  await rename(staging, finalRoot);
+  return { ...built, outDir: finalRoot, manifestFile: path.join(finalRoot, 'manifest.json'),
+    checksumsFile: path.join(finalRoot, 'checksums.txt') };
+
+  async function buildBundle(root) {
   const createdAt = clock();
-  const root = path.resolve(outDir);
   await ensureDir(path.join(root, 'weights'));
 
   const copies = [
@@ -465,4 +483,27 @@ export async function exportModel({
     checksumsFile: path.join(root, 'checksums.txt'),
     stable: stableStringify({ digest: manifest.bundleDigest }),
   };
+  }
+}
+
+// An existing target is only replaced when it is empty or a previous export
+// bundle; any other directory is the operator's and is never deleted.
+async function assertReplaceableTarget(dir) {
+  let entries;
+  try {
+    entries = await readdir(dir);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return;
+    throw err;
+  }
+  if (entries.length === 0) return;
+  let manifest = null;
+  try {
+    manifest = JSON.parse(await readFile(path.join(dir, 'manifest.json'), 'utf8'));
+  } catch {
+    manifest = null;
+  }
+  if (manifest?.format !== EXPORT_FORMAT) {
+    throw new Error(`export target ${dir} is not empty and is not a previous export bundle; choose an empty output directory`);
+  }
 }

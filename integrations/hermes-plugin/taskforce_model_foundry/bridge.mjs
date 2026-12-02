@@ -14,7 +14,10 @@
 // exits non-zero for a tool-level failure, because the Python side has to
 // hand the model readable text either way.
 
-const FOUNDRY = process.env.TMF_FOUNDRY_ROOT || new URL('../../../', import.meta.url).pathname;
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const FOUNDRY = process.env.TMF_FOUNDRY_ROOT || fileURLToPath(new URL('../../../', import.meta.url));
 
 function out(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
@@ -24,7 +27,9 @@ async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
   let hermes;
   try {
-    hermes = await import(new URL('src/integrations/hermes.mjs', `file://${FOUNDRY.replace(/\/?$/, '/')}`).href);
+    // pathToFileURL percent-encodes "#", "%" and spaces, which a hand-built
+    // file:// string would misparse.
+    hermes = await import(pathToFileURL(path.join(FOUNDRY, 'src', 'integrations', 'hermes.mjs')).href);
   } catch (err) {
     out({ ok: false, code: 'adapter-unavailable', error: String(err && err.message || err), foundryRoot: FOUNDRY });
     return;
@@ -36,7 +41,10 @@ async function main() {
   if (cmd === 'call') {
     const [tool, argsJson] = rest;
     // TMF_ALLOW_COMPUTE=0 mounts the tools read-only (see docs/integration.md §4).
-    const allowCompute = !['0', 'false', 'no', 'off'].includes(String(process.env.TMF_ALLOW_COMPUTE ?? '').trim().toLowerCase());
+    // Unset keeps compute enabled; any value that is not clearly "on" is
+    // treated as off, so a typo never widens what the model may run.
+    const flag = String(process.env.TMF_ALLOW_COMPUTE ?? '').trim().toLowerCase();
+    const allowCompute = flag === '' || ['1', 'true', 'yes', 'on'].includes(flag);
     const adapter = hermes.createHermesAdapter({
       baseDir: process.env.TMF_WORKSPACE || process.cwd(),
       configFile: process.env.TMF_CONFIG_FILE || null,

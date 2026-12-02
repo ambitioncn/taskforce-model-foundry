@@ -26,6 +26,7 @@
     "bin/",
     "src/",
     "docs/",
+    "skills/",
     "openclaw.plugin.json",
     "integrations/openclaw-plugin/",
     "integrations/hermes-plugin/",

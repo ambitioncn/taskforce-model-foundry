@@ -79,3 +79,12 @@ test('evaluateGates names an inherited comparator as unknown instead of crashing
     /unknown gate comparator "toString"/,
   );
 });
+
+test('an unenforceable cost budget is a config error, not a silent no-op', async () => {
+  const { validateConfig, exampleConfig } = await import('../src/config.mjs');
+  const config = exampleConfig();
+  config.budget = { ...config.budget, maxCostCny: 10 };
+  const result = validateConfig(config);
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.at === 'budget.maxCostCny' && /not enforced/.test(e.message)));
+});

@@ -39,18 +39,20 @@ Commands:
   campaign status        Read campaign and worker state
   campaign cancel        Request cancellation of its background worker
   export                 Package a deliverable bundle (gated on evaluation)
-                         --report <file> reuses an existing eval report instead of re-evaluating
-                         --quality-report <file> pins predeclared external quality evidence
+                         (see --report, --quality-report, --bundle-version, --out)
   status <jobId>         Show durable job state and recent audit events
   version                Print the version
   help                   Print this help
 
 Options:
   -c, --config <file>    Config file (default: ${DEFAULT_CONFIG_FILES.join(' or ')})
-  -C, --cwd <dir>        Base directory (default: current directory)
+  -C, --cwd <dir>        Base directory; command-line paths are relative to it (default: current directory)
       --json             Machine-readable JSON output
-      --job <id>         Job id (train)
-      --out <dir>        Output directory (synth/init, default: data)
+      --job <id>         Job id (train/evaluate/export/status)
+      --out <dir>        Output directory (synth/init: default data; export: bundle dir)
+      --report <file>    export: reuse an existing eval report instead of re-evaluating
+      --quality-report <file>  export: predeclared external quality evidence
+      --bundle-version <v>     export: version label written into the bundle
       --count <n>        Record count (synth/init, default: 160)
       --resume-cancelled Resume a job that an operator cancelled
       --no-resume        Refuse a job id that already has state (never overwrite it)
@@ -313,9 +315,12 @@ async function cmdExport(opts, baseDir) {
   }
   try {
     ({ bundle, report } = await exportModel({
-      config, baseDir, jobId: opts.job ?? null, outDir: opts.out ?? null, version: opts.bundleVersion ?? null,
-      evalReport, evaluateIfMissing: !evalReport,
-      qualityReport: opts.qualityReport ?? null,
+      // Every CLI path is relative to the working directory (-C), like
+      // --report above; the API would otherwise resolve these two against the
+      // config file's directory.
+      config, baseDir, jobId: opts.job ?? null, outDir: opts.out ? path.resolve(baseDir, opts.out) : null,
+      version: opts.bundleVersion ?? null, evalReport, evaluateIfMissing: !evalReport,
+      qualityReport: opts.qualityReport ? path.resolve(baseDir, opts.qualityReport) : null,
     }));
   } catch (err) {
     // A blocked export is an expected outcome, not a crash: report the reason
@@ -403,6 +408,10 @@ async function cmdCampaign(opts, baseDir, rest) {
     const state = await runCampaign({ planFile, signal: controller.signal, resumeCancelled: opts.resumeCancelled });
     out(opts, state, [`campaign ${state.jobId}: ${state.state}`,
       ...(state.result ? [`decision: ${state.result.status}`, `trials: ${state.result.trials.length}`] : [])]);
+    // A replayed campaign comes back with its terminal state and no result:
+    // only a succeeded run with a passing candidate is success.
+    if (state.state === 'cancelled') return 130;
+    if (state.state !== 'succeeded') return 1;
     return state.result?.status === 'no_candidate_passed' ? 1 : 0;
   } catch (err) {
     if (err?.code !== 'JOB_CANCELLED') throw err;

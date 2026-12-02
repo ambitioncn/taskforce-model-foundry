@@ -36,11 +36,10 @@ export const PII_RULES = [
     kind: 'credential',
     severity: 'critical',
     placeholder: '$1=[REDACTED:CREDENTIAL]',
-    // Runs first, on raw text, so it consumes the whole value: run after the
-    // email or provider-key rules it saw "[REDACTED:…]" at the start of a value
-    // and left the rest (e.g. ":Hunter2Tail") in plain text. The lookahead only
-    // keeps already-redacted input such as "password=[REDACTED:CREDENTIAL]"
-    // from being counted again.
+    // Overlapping matches are merged into one span (see piiSpans), so the whole
+    // value is redacted even when another rule matches part of it. The
+    // lookahead keeps already-redacted input such as
+    // "password=[REDACTED:CREDENTIAL]" from being counted again.
     pattern: /\b(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[=:]\s*["']?(?!\[REDACTED:)[^\s"',;]{6,}["']?/gi,
     replace: (match, name) => `${name}=[REDACTED:CREDENTIAL]`,
   },
@@ -114,10 +113,15 @@ export const PII_RULES = [
 
 export const SEVERITY_ORDER = { low: 0, medium: 1, high: 2, critical: 3 };
 
-export function scanPii(text) {
-  const findings = [];
-  const value = String(text ?? '');
-  for (const rule of PII_RULES) {
+// Detection and redaction share one computation: every rule is matched on the
+// raw text, overlapping matches are merged into spans, and each span is
+// replaced once. Rule-by-rule replacement let one rule consume part of another
+// rule's match (e.g. "api_key: Bearer <token>" or a key=value prefix of a
+// private-key block) and leave the rest in plain text while the scan, run on
+// the raw text, reported it as found. With shared spans the two cannot differ.
+function rawMatches(value) {
+  const matches = [];
+  PII_RULES.forEach((rule, order) => {
     rule.pattern.lastIndex = 0;
     let match;
     while ((match = rule.pattern.exec(value)) !== null) {
@@ -126,26 +130,45 @@ export function scanPii(text) {
         continue;
       }
       if (rule.validate && !rule.validate(match[0])) continue;
-      findings.push({ kind: rule.kind, severity: rule.severity, start: match.index, length: match[0].length });
+      matches.push({ rule, order, start: match.index, end: match.index + match[0].length, match: [...match] });
+    }
+  });
+  return matches;
+}
+
+export function piiSpans(text) {
+  const value = String(text ?? '');
+  const sorted = rawMatches(value).sort((a, b) => a.start - b.start || b.end - a.end || a.order - b.order);
+  const spans = [];
+  for (const m of sorted) {
+    const last = spans[spans.length - 1];
+    if (last && m.start < last.end) {
+      last.end = Math.max(last.end, m.end);
+      if (SEVERITY_ORDER[m.rule.severity] > SEVERITY_ORDER[last.severity]) last.severity = m.rule.severity;
+    } else {
+      // The earliest (then longest) match leads the span and names it.
+      spans.push({ start: m.start, end: m.end, lead: m, kind: m.rule.kind, severity: m.rule.severity });
     }
   }
-  findings.sort((a, b) => a.start - b.start || b.length - a.length);
-  return findings;
+  return spans;
+}
+
+export function scanPii(text) {
+  return piiSpans(text).map((span) => ({ kind: span.kind, severity: span.severity, start: span.start, length: span.end - span.start }));
 }
 
 export function redactPii(text) {
-  let value = String(text ?? '');
-  const applied = [];
-  for (const rule of PII_RULES) {
-    rule.pattern.lastIndex = 0;
-    value = value.replace(rule.pattern, (...args) => {
-      const match = args[0];
-      if (rule.validate && !rule.validate(match)) return match;
-      applied.push({ kind: rule.kind, severity: rule.severity });
-      return rule.replace ? rule.replace(...args) : rule.placeholder;
-    });
+  const value = String(text ?? '');
+  const spans = piiSpans(value);
+  let out = '';
+  let cursor = 0;
+  for (const span of spans) {
+    const { rule, match } = span.lead;
+    out += value.slice(cursor, span.start) + (rule.replace ? rule.replace(...match) : rule.placeholder);
+    cursor = span.end;
   }
-  return { text: value, applied };
+  out += value.slice(cursor);
+  return { text: out, applied: spans.map((span) => ({ kind: span.kind, severity: span.severity })) };
 }
 
 export function highestSeverity(findings) {

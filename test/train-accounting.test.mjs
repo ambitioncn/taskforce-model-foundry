@@ -96,3 +96,22 @@ test('a worker kill caused by the job wall-clock budget is a budget stop, not a 
   assert.equal(timeoutCodeFor('BACKEND_TIMEOUT', {}), 'BACKEND_TIMEOUT');
   assert.equal(timeoutCodeFor('BACKEND_FAILED', { hardMaxSeconds: 30 }), 'BACKEND_FAILED');
 });
+
+test('the hard time deadline is fixed by the job before the backend starts, and the kill timer honours it', async () => {
+  const { trainTimeoutMs } = await import('../src/train/backends/hf-peft.mjs');
+  const base = await fixture();
+  let seenBudget = null;
+  const started = Date.now() / 1000;
+  const { backend } = scriptedHfBackend([
+    async (args) => {
+      seenBudget = args.budget;
+      return builtin.train({ ...args, hooks: {}, budget: { maxSteps: 1 } });
+    },
+  ]);
+  await runTrainingJob({ ...base, backend, jobId: 'deadline', budget: { maxWallClockMs: 600000 } }).catch(() => null);
+  assert.ok(seenBudget.hardDeadlineAt >= started && seenBudget.hardDeadlineAt <= started + 600 + 5, 'absolute deadline from the job');
+  // A probe that took 30s before the worker started shortens the kill timer.
+  const now = 1000;
+  assert.equal(trainTimeoutMs({ hardMaxSeconds: 100, hardDeadlineAt: now + 70 }, now), (70 + 120) * 1000);
+  assert.equal(trainTimeoutMs({ hardMaxSeconds: 100 }, now), (100 + 120) * 1000);
+});

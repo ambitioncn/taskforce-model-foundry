@@ -175,7 +175,9 @@ function trainSpec({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode
       hardMaxSeconds: budget.hardMaxSeconds ?? null,
       // The same cap as an absolute epoch deadline, fixed before the worker
       // starts: process start and the torch imports count against it.
-      hardDeadlineAt: budget.hardMaxSeconds == null ? null : Date.now() / 1000 + budget.hardMaxSeconds,
+      // Callers (the training job) fix it before probing the backend; a
+      // direct caller without one gets it from the moment the spec is built.
+      hardDeadlineAt: budget.hardDeadlineAt ?? (budget.hardMaxSeconds == null ? null : Date.now() / 1000 + budget.hardMaxSeconds),
       checkpointEvery: budget.checkpointEvery ?? 0,
     },
     ...limits,
@@ -203,8 +205,11 @@ export function timeoutCodeFor(code, budget = {}) {
 
 // Wall-clock kill for a training worker: none unless a time budget was set,
 // plus a grace period for the cooperative in-worker stop and adapter save.
-export function trainTimeoutMs(budget = {}) {
-  const limits = [budget.maxSeconds, budget.hardMaxSeconds].filter((value) => value != null);
+export function trainTimeoutMs(budget = {}, nowSeconds = Date.now() / 1000) {
+  // The hard limit is measured to its absolute deadline when there is one:
+  // time already spent before the worker starts is not given back.
+  const hard = budget.hardDeadlineAt != null ? Math.max(0, budget.hardDeadlineAt - nowSeconds) : budget.hardMaxSeconds;
+  const limits = [budget.maxSeconds, hard].filter((value) => value != null);
   return limits.length === 0 ? null : (Math.min(...limits) + 120) * 1000;
 }
 

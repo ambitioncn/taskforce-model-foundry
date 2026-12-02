@@ -35,6 +35,7 @@
     "package.json",
     "!docs/reports",
     "!**/__pycache__",
+    "!integrations/**/tests",
     "!**/*.pyc"
   ],
   "scripts": {

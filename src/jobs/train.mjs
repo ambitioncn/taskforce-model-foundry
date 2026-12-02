@@ -276,6 +276,9 @@ export async function runTrainingJob({
               ...trainBudget,
               hardMaxTokens: jobBudget.limits.maxTokens == null ? null : jobBudget.limits.maxTokens - jobBudget.usage.tokens,
               hardMaxSeconds,
+              // Fixed now, before the backend probes Python and imports torch,
+              // so that start-up time counts against the job's wall clock.
+              hardDeadlineAt: hardMaxSeconds == null ? null : Date.now() / 1000 + hardMaxSeconds,
             } : trainBudget,
             attemptId,
             seed,

@@ -332,3 +332,25 @@ test('--no-resume on a job id that already has state exits 2 with a clean messag
   assert.equal(json.code, 2);
   assert.equal(JSON.parse(json.stdout).code, 'JOB_EXISTS');
 });
+
+test('JOB_LOCKED and a refused export target get clean messages and stable exit codes', async () => {
+  const os = await import('node:os');
+  const dir = await tmpdir('locked');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const lockDir = path.join(dir, '.tmf-run', 'j1', 'run.lock');
+  await fs.mkdir(lockDir, { recursive: true });
+  await fs.writeFile(path.join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, host: `${os.hostname()}-other`, token: 't', heartbeatAt: new Date().toISOString() }));
+  const locked = await tmf(['train', '-C', dir, '--job', 'j1', '--json']);
+  assert.equal(locked.code, 1);
+  assert.equal(JSON.parse(locked.stdout).code, 'JOB_LOCKED');
+  assert.doesNotMatch(locked.stderr, /\n\s+at /);
+  const { exportModel } = await import('../src/export/package.mjs');
+  await fs.mkdir(path.join(dir, 'mine'));
+  await fs.writeFile(path.join(dir, 'mine', 'notes.txt'), 'x');
+  const { sha256Json } = await import('../src/core/hash.mjs');
+  const { DEFAULT_GATES } = await import('../src/eval/gates.mjs');
+  const evalReport = { verdict: { status: 'passed', deliveryEligible: true }, gates: { passed: true },
+    lineage: { jobId: 'j', gateDefinitionsDigest: sha256Json(DEFAULT_GATES) }, inputs: { baseCheckpoint: { sha256: 'x' } } };
+  await assert.rejects(() => exportModel({ outDir: path.join(dir, 'mine'), artifacts: { baseCheckpoint: 'x', jobId: 'j' }, evalReport }),
+    (err) => err.code === 'EXPORT_TARGET_NOT_EMPTY');
+});

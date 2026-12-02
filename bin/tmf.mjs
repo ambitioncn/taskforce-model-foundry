@@ -466,12 +466,15 @@ main(process.argv.slice(2)).then((code) => process.exit(code), (err) => {
     console.error(USAGE);
     process.exit(2);
   }
-  // Reusing a job id that already has state is a usage problem (pick a new
-  // --job), not a job that ran and failed.
-  if (err?.code === 'JOB_EXISTS') {
+  // Expected refusals get a clean message (JSON under --json) and a stable
+  // exit code instead of a stack trace: reusing a job id or exporting into a
+  // foreign directory is a usage problem (2); a job held by another runner is
+  // an operational one (1).
+  const KNOWN = { JOB_EXISTS: 2, EXPORT_TARGET_NOT_EMPTY: 2, JOB_LOCKED: 1 };
+  if (Object.hasOwn(KNOWN, err?.code ?? '')) {
     if (process.argv.includes('--json')) console.log(JSON.stringify({ ok: false, code: err.code, message: err.message }));
     else console.error(err.message);
-    process.exit(2);
+    process.exit(KNOWN[err.code]);
   }
   if (err instanceof ConfigError) {
     console.error(err.message);

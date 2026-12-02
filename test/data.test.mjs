@@ -547,3 +547,38 @@ test('the boundary coverage check stays fast on a huge record full of findings',
   applyRecordPiiPolicy({ prompt: `${emails} ${key.slice(0, 100000)}`, completion: `${key.slice(100000)} done`, text: 'x' });
   assert.ok(Date.now() - started < 2000, `record policy took ${Date.now() - started}ms`);
 });
+
+test('a credential whose value is a Bearer token or a private-key block is redacted in full', () => {
+  const cases = [
+    'api_key: Bearer abcdefghijklmnopqrstuvwxyz0123',
+    'access_token: Bearer opaque-token-value-0123456789',
+    'secret = Bearer abcdefghijklmnopqrstuvwxyz0123',
+    'private_key: -----BEGIN RSA PRIVATE KEY-----\nMIIEsecretbodyline\n-----END RSA PRIVATE KEY-----',
+    'private_key="-----BEGIN PRIVATE KEY-----\nMIIEsecretbodyline\n-----END PRIVATE KEY-----"',
+  ];
+  for (const input of cases) {
+    const { text } = redactPii(input);
+    assert.doesNotMatch(text, /abcdefghijklmnop|opaque-token|MIIEsecret/, input);
+    const record = applyRecordPiiPolicy({ prompt: input, completion: ' ok', text: `${input} ok` });
+    assert.equal(record.action, 'redact', input);
+    assert.doesNotMatch(record.prompt, /abcdefghijklmnop|opaque-token|MIIEsecret/, input);
+  }
+});
+
+test('scan and redaction agree: every scanned character is removed by redaction', () => {
+  const samples = [
+    'api_key: Bearer abcdefghijklmnopqrstuvwxyz0123 and a@b.com',
+    'secret=AKIAABCDEFGHIJKLMNOP/wJalrXUtnFEMI+K7MDENG then call 415-555-0123',
+    'password: alice@corp.com:Hunter2Tail; token Bearer zyxwvutsrqponmlkjihg',
+  ];
+  for (const input of samples) {
+    const redacted = redactPii(input).text;
+    for (const finding of scanPii(input)) {
+      const secret = input.slice(finding.start, finding.start + finding.length);
+      for (const piece of secret.match(/[A-Za-z0-9]{8,}/g) ?? []) {
+        if (/^(password|private|access|Bearer|secret)/i.test(piece)) continue;
+        assert.ok(!redacted.includes(piece), `"${piece}" from a scanned ${finding.kind} survived redaction of: ${input}`);
+      }
+    }
+  }
+});

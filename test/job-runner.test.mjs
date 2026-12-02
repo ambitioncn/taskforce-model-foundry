@@ -319,3 +319,46 @@ test('a job id can only be run by one process at a time; a dead owner\'s lock is
   assert.equal((await runJob({ jobId: 'k', kind: 'test', root, steps: [{ name: 'a', run: async () => 1 }] })).state, 'succeeded');
   await assert.rejects(fs.access(`${root}/k/run.lock`), 'the lock is released after the run');
 });
+
+test('lease lock: owner-less, foreign-host and own-pid leftovers expire; a live lease is respected and refreshed', async () => {
+  const os = await import('node:os');
+  const steps = [{ name: 'a', run: async () => 1 }];
+  const root = await freshRoot('lease');
+  const lock = (job) => `${root}/${job}/run.lock`;
+  const ttl = { ttlMs: 200, refreshMs: 50 };
+  const old = new Date(Date.now() - 1000);
+  // 1. Crash between mkdir and the owner write: no owner.json.
+  await fs.mkdir(lock('ownerless'), { recursive: true });
+  await assert.rejects(() => runJob({ jobId: 'ownerless', kind: 't', root, steps, lock: ttl }), (e) => e.code === 'JOB_LOCKED');
+  await fs.utimes(lock('ownerless'), old, old);
+  assert.equal((await runJob({ jobId: 'ownerless', kind: 't', root, steps, lock: ttl })).state, 'succeeded');
+  // 2. A restarted container: same pid as this process, or another hostname.
+  for (const [job, owner] of [['ownpid', { pid: process.pid, host: os.hostname() }], ['otherhost', { pid: 1, host: 'previous-pod' }]]) {
+    await fs.mkdir(lock(job), { recursive: true });
+    await fs.writeFile(`${lock(job)}/owner.json`, JSON.stringify({ ...owner, heartbeatAt: old.toISOString() }));
+    assert.equal((await runJob({ jobId: job, kind: 't', root, steps, lock: ttl })).state, 'succeeded', job);
+  }
+  // 3. A live holder keeps its lease alive past the TTL by refreshing it.
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const holder = runJob({ jobId: 'live', kind: 't', root, steps: [{ name: 'a', run: () => blocked }], lock: ttl });
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  await assert.rejects(() => runJob({ jobId: 'live', kind: 't', root, steps, lock: ttl }), (e) => e.code === 'JOB_LOCKED');
+  release(1);
+  assert.equal((await holder).state, 'succeeded');
+  // 4. Replaying a finished job needs no lock, even if a stray one exists.
+  await fs.mkdir(lock('live'), { recursive: true });
+  assert.equal((await runJob({ jobId: 'live', kind: 't', root, steps, lock: ttl })).replayed, true);
+});
+
+
+test('audit redaction keeps machine identifiers verbatim but still redacts PII in other fields', () => {
+  const id = '59989148-7549-4549-8618-308047360571'; // its digit run passes the card checksum
+  const out = redactForAudit({ attemptId: id, requestId: 'a'.repeat(24), reportDigest: 'f'.repeat(64), note: `card 4111 1111 1111 1111 for ${id}` });
+  assert.equal(out.attemptId, id);
+  assert.equal(out.requestId, 'a'.repeat(24));
+  assert.equal(out.reportDigest, 'f'.repeat(64));
+  assert.match(out.note, /\[REDACTED:CARD\]/);
+  // An "Id" key whose value is free text (not an identifier shape) is still redacted.
+  assert.doesNotMatch(redactForAudit({ ownerId: 'alice@corp.com' }).ownerId, /alice@corp\.com/);
+});

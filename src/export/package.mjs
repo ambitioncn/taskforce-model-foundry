@@ -504,6 +504,8 @@ async function assertReplaceableTarget(dir) {
     manifest = null;
   }
   if (manifest?.format !== EXPORT_FORMAT) {
-    throw new Error(`export target ${dir} is not empty and is not a previous export bundle; choose an empty output directory`);
+    const err = new Error(`export target ${dir} is not empty and is not a previous export bundle; choose an empty output directory`);
+    err.code = 'EXPORT_TARGET_NOT_EMPTY';
+    throw err;
   }
 }

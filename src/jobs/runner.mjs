@@ -8,7 +8,8 @@
 
 import path from 'node:path';
 import os from 'node:os';
-import { mkdir, rm, writeFile, readFile } from 'node:fs/promises';
+import { mkdir, rm, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { appendJsonl, ensureDir, readJsonIfExists, readJsonl, writeJson } from '../core/fsx.mjs';
 import { sha256Json } from '../core/hash.mjs';
 import { redactPii } from '../data/pii.mjs';
@@ -77,6 +78,11 @@ export function isSecretKey(key) {
   return SECRET_KEYS.has(String(key).replace(/[^a-z0-9]/gi, '').toLowerCase());
 }
 
+const IDENTIFIER_VALUE = /^[A-Za-z0-9-]{1,128}$/;
+function isIdentifierKey(key) {
+  return /(?:Id|Digest|Sha256|sha256)$/.test(String(key));
+}
+
 export function redactForAudit(value, depth = 0) {
   if (depth > 8) return '[TRUNCATED]';
   if (value === null || value === undefined) return value ?? null;
@@ -86,7 +92,12 @@ export function redactForAudit(value, depth = 0) {
   if (typeof value === 'object') {
     const out = {};
     for (const [key, item] of Object.entries(value)) {
-      out[key] = isSecretKey(key) ? REDACTED : redactForAudit(item, depth + 1);
+      out[key] = isSecretKey(key) ? REDACTED
+        // Machine identifiers (UUIDs, hex digests) are kept verbatim: the PII
+        // rules can mistake their digit runs for a card number, and a rewritten
+        // id breaks the lookups that rely on it (e.g. attempt token charging).
+        : typeof item === 'string' && isIdentifierKey(key) && IDENTIFIER_VALUE.test(item) ? item
+          : redactForAudit(item, depth + 1);
     }
     return out;
   }
@@ -204,33 +215,15 @@ export async function readAuditLog(root, jobId) {
 // One process runs a job at a time. A second runner on the same job id (a
 // foreground train beside a background worker, two campaigns) would otherwise
 // resume the same "running" state, train into the same directory and race on
-// state.json. The lock is a directory (atomic mkdir) naming its owner; a lock
-// whose owning process on this host is gone is stale and is taken over.
-async function acquireJobLock(dir, jobId) {
-  const lockDir = path.join(dir, 'run.lock');
-  const ownerFile = path.join(lockDir, 'owner.json');
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      await mkdir(lockDir);
-      await writeFile(ownerFile, JSON.stringify({ pid: process.pid, host: os.hostname(), acquiredAt: new Date().toISOString() }));
-      return async () => { await rm(lockDir, { recursive: true, force: true }); };
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err;
-      let owner = null;
-      try { owner = JSON.parse(await readFile(ownerFile, 'utf8')); } catch { owner = null; }
-      if (owner && owner.host === os.hostname() && !processAlive(owner.pid)) {
-        await rm(lockDir, { recursive: true, force: true });
-        continue;
-      }
-      const error = new Error(`job ${jobId} is already being run by ${owner ? `pid ${owner.pid} on ${owner.host}` : 'another process'}`);
-      error.code = 'JOB_LOCKED';
-      throw error;
-    }
-  }
-  const error = new Error(`job ${jobId} lock could not be acquired`);
-  error.code = 'JOB_LOCKED';
-  throw error;
-}
+// state.json. The lock is a lease: a directory (atomic mkdir) whose owner.json
+// carries a random token and a heartbeat the holder refreshes. A lease is
+// stale when its heartbeat is older than LOCK_TTL_MS (or, without a readable
+// owner, when the directory is), or immediately when its owner process on
+// this host is gone. Staleness never depends on pid or hostname alone, which
+// repeat or change across container restarts.
+export const LOCK_TTL_MS = 30000;
+const LOCK_REFRESH_MS = 5000;
+const heldLocks = new Set();
 
 function processAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -242,15 +235,100 @@ function processAlive(pid) {
   }
 }
 
+async function lockIsStale(lockDir, ttlMs) {
+  let owner = null;
+  try { owner = JSON.parse(await readFile(path.join(lockDir, 'owner.json'), 'utf8')); } catch { owner = null; }
+  const now = Date.now();
+  if (owner && owner.host === os.hostname()) {
+    // A dead owner on this host is stale at once, whatever its heartbeat.
+    if (owner.pid !== process.pid && !processAlive(owner.pid)) return true;
+    // Our own pid but not a lock this process holds: an earlier incarnation of
+    // this pid (container restart) whose lease has not expired yet.
+    if (owner.pid === process.pid && !heldLocks.has(lockDir)) return true;
+  }
+  if (!owner?.heartbeatAt) {
+    // Crash between mkdir and the owner write, or a torn owner file.
+    try { return now - (await stat(lockDir)).mtimeMs > ttlMs; } catch { return true; }
+  }
+  return now - Date.parse(owner.heartbeatAt) > ttlMs;
+}
+
+async function acquireJobLock(dir, jobId, { ttlMs = LOCK_TTL_MS, refreshMs = LOCK_REFRESH_MS } = {}) {
+  const lockDir = path.join(dir, 'run.lock');
+  const ownerFile = path.join(lockDir, 'owner.json');
+  const token = randomUUID();
+  // Written via temp file + rename inside the lock directory, never creating
+  // it: if the lease was taken over, the write fails instead of resurrecting it.
+  const writeOwner = async () => {
+    const tmp = `${ownerFile}.${token}.tmp`;
+    await writeFile(tmp, JSON.stringify({ pid: process.pid, host: os.hostname(), token, heartbeatAt: new Date().toISOString() }));
+    await rename(tmp, ownerFile);
+  };
+  const refresh = async () => {
+    let owner = null;
+    try { owner = JSON.parse(await readFile(ownerFile, 'utf8')); } catch { return; }
+    if (owner?.token === token) await writeOwner();
+  };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await mkdir(lockDir);
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      if (heldLocks.has(lockDir) || !(await lockIsStale(lockDir, ttlMs))) {
+        const error = new Error(`job ${jobId} is already being run by another process (lock ${lockDir}); `
+          + `it expires ${Math.round(ttlMs / 1000)}s after its holder stops`);
+        error.code = 'JOB_LOCKED';
+        throw error;
+      }
+      // Take over atomically: only one contender can rename the stale lock away.
+      const aside = `${lockDir}.stale-${token}`;
+      try {
+        await rename(lockDir, aside);
+        await rm(aside, { recursive: true, force: true });
+      } catch (renameErr) {
+        if (renameErr?.code !== 'ENOENT') throw renameErr;
+      }
+      continue;
+    }
+    try {
+      await writeOwner();
+    } catch (err) {
+      // Never leave an owner-less lock behind on a failed write.
+      await rm(lockDir, { recursive: true, force: true });
+      throw err;
+    }
+    heldLocks.add(lockDir);
+    const timer = refreshMs > 0 ? setInterval(() => { refresh().catch(() => {}); }, refreshMs) : null;
+    timer?.unref?.();
+    return async () => {
+      if (timer) clearInterval(timer);
+      heldLocks.delete(lockDir);
+      let owner = null;
+      try { owner = JSON.parse(await readFile(ownerFile, 'utf8')); } catch { owner = null; }
+      // Only remove the lease if it is still ours.
+      if (owner?.token === token) await rm(lockDir, { recursive: true, force: true });
+    };
+  }
+  const error = new Error(`job ${jobId} lock could not be acquired (lock ${lockDir})`);
+  error.code = 'JOB_LOCKED';
+  throw error;
+}
+
 export async function runJob(options = {}) {
-  const { jobId, kind, root, steps } = options;
+  const { jobId, kind, root, steps, resume = true, resumeCancelled = false } = options;
   if (!jobId) throw new Error('runJob requires jobId');
   if (!kind) throw new Error('runJob requires kind');
   if (!root) throw new Error('runJob requires root');
   if (!Array.isArray(steps) || steps.length === 0) throw new Error('runJob requires at least one step');
   const dir = assertJobIdConfined(root, jobId);
+  // A finished job only replays (or refuses a changed digest) and writes
+  // nothing, so it does not need the run lock.
+  const existing = await readJsonIfExists(path.join(dir, 'state.json'), null);
+  if (resume && existing && isTerminal(existing.state) && !(existing.state === 'cancelled' && resumeCancelled)) {
+    return runJobUnlocked(options);
+  }
   await ensureDir(dir);
-  const release = await acquireJobLock(dir, jobId);
+  const release = await acquireJobLock(dir, jobId, options.lock);
   try {
     return await runJobUnlocked(options);
   } finally {
@@ -445,6 +523,13 @@ async function runJobUnlocked({
       if (error instanceof BudgetExceededError) {
         await audit('job.budget_exceeded', { step: step.name, ...error.details });
         await persist('budget_exceeded', { error: { code: error.code, message: error.message, details: error.details } });
+        throw error;
+      }
+      // A step blocked by another runner's lock (e.g. a campaign trial whose
+      // job is being trained elsewhere) is not a failure of this job: it
+      // stays resumable, and the caller can simply run it again later.
+      if (error?.code === 'JOB_LOCKED') {
+        await audit('step.blocked', { step: step.name, error: error.message });
         throw error;
       }
       await audit('step.failed', { step: step.name, error: error.message });

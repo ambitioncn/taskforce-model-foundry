@@ -269,3 +269,18 @@ test('a candidate exceeding its own job budget is a trial outcome; the campaign 
   const replay = await runCampaign({ planFile });
   assert.deepEqual(replay.result, run.result);
 });
+
+test('a trial whose job is locked by another runner leaves the campaign resumable, not failed', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const os = await import('node:os');
+  // Another live runner (this test process, as a foreign holder) owns c0's job.
+  const lockDir = path.join(dir, '.tmf-run', 'fixture--c0', 'run.lock');
+  await fs.mkdir(lockDir, { recursive: true });
+  await fs.writeFile(path.join(lockDir, 'owner.json'), JSON.stringify({ pid: process.ppid, host: os.hostname(), token: 'x', heartbeatAt: new Date().toISOString() }));
+  await assert.rejects(() => runCampaign({ planFile }), (err) => err.code === 'JOB_LOCKED');
+  const { state } = await campaignStatus({ planFile });
+  assert.equal(state.state, 'running', 'the campaign is not terminal');
+  await fs.rm(lockDir, { recursive: true });
+  const resumed = await runCampaign({ planFile });
+  assert.equal(resumed.state, 'succeeded');
+});

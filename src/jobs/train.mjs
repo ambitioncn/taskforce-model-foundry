@@ -12,10 +12,11 @@
 // so "resume" is the same code path as "load a checkpoint someone else wrote".
 
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { runJob, JobCancelledError, BudgetExceededError } from './runner.mjs';
 import { runDataPipeline } from '../data/pipeline.mjs';
 import { buildTokenizer, encodeRecords } from '../train/dataset.mjs';
-import { ensureDir, readJsonl, writeJson } from '../core/fsx.mjs';
+import { ensureDir, readJsonl, writeJson, readJsonIfExists } from '../core/fsx.mjs';
 import { sha256Json } from '../core/hash.mjs';
 
 export const TRAIN_JOB_KIND = 'train';
@@ -47,6 +48,21 @@ function makeBeforeStepHook({ budget }) {
       });
     }
   };
+}
+
+// Tokens an hf-peft attempt committed before it stopped without a result
+// (cancel, kill, budget stop). They were spent, so they are recorded even when
+// they already exceed the limit; otherwise cancel+resume would hand the next
+// attempt a fresh token budget.
+async function recordUnfinishedAttemptTokens({ err, budget, audit }) {
+  if (!err?.progressFile || !err.attemptId) return 0;
+  const progress = await readJsonIfExists(err.progressFile, null).catch(() => null);
+  if (progress?.attemptId !== err.attemptId) return 0;
+  const tokens = progress.attemptTokensSeen;
+  if (!Number.isSafeInteger(tokens) || tokens <= 0) return 0;
+  budget.usage = { ...budget.usage, tokens: budget.usage.tokens + tokens };
+  await audit('train.attempt_tokens_charged', { attemptId: err.attemptId, tokens, reason: err.code ?? 'failed' });
+  return tokens;
 }
 
 function makeStepHook({ signal, audit, budget, auditEveryStep }) {
@@ -215,6 +231,13 @@ export async function runTrainingJob({
         });
 
         let trained;
+        const attemptId = crypto.randomUUID();
+        // The job's remaining wall-clock is a hard limit for an hf-peft worker
+        // (builtin-js is charged per step through onStep instead).
+        const wallClock = jobBudget.snapshot().usage.wallClockMs;
+        const hardMaxSeconds = jobBudget.limits.maxWallClockMs == null
+          ? null
+          : Math.max(0, (jobBudget.limits.maxWallClockMs - wallClock) / 1000);
         try {
           trained = await backend.train({
             handle,
@@ -229,7 +252,9 @@ export async function runTrainingJob({
             budget: backend.id === 'hf-peft' ? {
               ...trainBudget,
               hardMaxTokens: jobBudget.limits.maxTokens == null ? null : jobBudget.limits.maxTokens - jobBudget.usage.tokens,
+              hardMaxSeconds,
             } : trainBudget,
+            attemptId,
             seed,
             outDir: modelDir,
             signal,
@@ -240,8 +265,12 @@ export async function runTrainingJob({
             },
           });
         } catch (err) {
+          await recordUnfinishedAttemptTokens({ err, budget: jobBudget, audit });
           if (err?.code === 'BACKEND_TOKEN_BUDGET') {
             throw new BudgetExceededError(err.message, { limit: 'maxTokens', limitValue: jobBudget.limits.maxTokens });
+          }
+          if (err?.code === 'BACKEND_TIME_BUDGET') {
+            throw new BudgetExceededError(err.message, { limit: 'maxWallClockMs', limitValue: jobBudget.limits.maxWallClockMs });
           }
           throw err;
         }
@@ -284,7 +313,12 @@ export async function runTrainingJob({
           finalLoss: metrics.finalLoss,
           parameterL2Delta: metrics.parameterL2Delta,
         });
-        if (!(metrics.parameterL2Delta > 0)) {
+        // A resumed run that had nothing left to train (its checkpoint already
+        // reached maxSteps, or its per-run token cap) legitimately moves no
+        // weights in this attempt; every other zero displacement is a failure.
+        const nothingLeft = metrics.steps === 0 && metrics.startStep > 0
+          && ['already_complete', 'max_tokens'].includes(stopReason);
+        if (!(metrics.parameterL2Delta > 0) && !nothingLeft) {
           throw new Error('training reported zero parameter displacement; weights did not change');
         }
         return {

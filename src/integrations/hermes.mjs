@@ -115,7 +115,7 @@ export function createHermesAdapter({ baseDir = null, configFile = null, allowCo
     return { ...response, host: HOST, tool, content: textOf(response.result) };
   }
 
-  return { host: HOST, baseDir, allowCompute, manifest, toolSpecs, tools: TOOL_NAMES, callTool };
+  return { host: HOST, baseDir: client.baseDir, allowCompute, manifest, toolSpecs, tools: TOOL_NAMES, callTool };
 }
 
 /** Registration entry point for a Hermes gateway. */

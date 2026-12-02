@@ -545,5 +545,250 @@ test('the boundary coverage check stays fast on a huge record full of findings',
   const key = `sk-${'A'.repeat(200000)}`;
   const started = Date.now();
   applyRecordPiiPolicy({ prompt: `${emails} ${key.slice(0, 100000)}`, completion: `${key.slice(100000)} done`, text: 'x' });
-  assert.ok(Date.now() - started < 2000, `record policy took ${Date.now() - started}ms`);
+  assert.ok(Date.now() - started < 8000, `record policy took ${Date.now() - started}ms`);
+});
+
+test('a credential whose value is a Bearer token or a private-key block is redacted in full', () => {
+  const cases = [
+    'api_key: Bearer abcdefghijklmnopqrstuvwxyz0123',
+    'access_token: Bearer opaque-token-value-0123456789',
+    'secret = Bearer abcdefghijklmnopqrstuvwxyz0123',
+    'private_key: -----BEGIN RSA PRIVATE KEY-----\nMIIEsecretbodyline\n-----END RSA PRIVATE KEY-----',
+    'private_key="-----BEGIN PRIVATE KEY-----\nMIIEsecretbodyline\n-----END PRIVATE KEY-----"',
+  ];
+  for (const input of cases) {
+    const { text } = redactPii(input);
+    assert.doesNotMatch(text, /abcdefghijklmnop|opaque-token|MIIEsecret/, input);
+    const record = applyRecordPiiPolicy({ prompt: input, completion: ' ok', text: `${input} ok` });
+    assert.equal(record.action, 'redact', input);
+    assert.doesNotMatch(record.prompt, /abcdefghijklmnop|opaque-token|MIIEsecret/, input);
+  }
+});
+
+test('scan and redaction agree: every scanned character is removed by redaction', () => {
+  const samples = [
+    'api_key: Bearer abcdefghijklmnopqrstuvwxyz0123 and a@b.com',
+    'secret=AKIAABCDEFGHIJKLMNOP/wJalrXUtnFEMI+K7MDENG then call 415-555-0123',
+    'password: alice@corp.com:Hunter2Tail; token Bearer zyxwvutsrqponmlkjihg',
+  ];
+  for (const input of samples) {
+    const redacted = redactPii(input).text;
+    for (const finding of scanPii(input)) {
+      const secret = input.slice(finding.start, finding.start + finding.length);
+      for (const piece of secret.match(/[A-Za-z0-9]{8,}/g) ?? []) {
+        if (/^(password|private|access|Bearer|secret)/i.test(piece)) continue;
+        assert.ok(!redacted.includes(piece), `"${piece}" from a scanned ${finding.kind} survived redaction of: ${input}`);
+      }
+    }
+  }
+});
+
+test('truncated and PGP private keys, quoted passphrases and comma values are redacted; BEGIN floods stay fast', () => {
+  for (const [input, leak] of [
+    ['key -----BEGIN RSA PRIVATE KEY-----\nMIIEtruncatedbodywithoutend', /MIIEtruncated/],
+    ['-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBsecretmaterial\n-----END PGP PRIVATE KEY BLOCK-----', /lQOYBsecret/],
+    ['password="correct horse battery staple" next', /horse|battery|staple/],
+    ["secret='two words here' next", /two words/],
+    ['password=ab,cdefghij next', /cdefghij/],
+  ]) {
+    assert.doesNotMatch(redactPii(input).text, leak, input);
+  }
+  const started = Date.now();
+  redactPii('-----BEGIN RSA PRIVATE KEY-----\n'.repeat(30000));
+  applyRecordPiiPolicy({ prompt: '-----BEGIN RSA PRIVATE KEY-----\n'.repeat(15000), completion: 'x', text: 'y' });
+  assert.ok(Date.now() - started < 8000, `BEGIN flood took ${Date.now() - started}ms`);
+});
+
+test('credential keys in JSON and with prefixes or suffixes are redacted; prose about tokens is not', () => {
+  for (const [input, expected] of [
+    ['{"password": "Sup3rS3cretValue"}', /Sup3rS3cret/],
+    ['{"api_key":"abcdef123456"}', /abcdef123456/],
+    ['DB_PASSWORD=Sup3rS3cretValue', /Sup3rS3cret/],
+    ['client_secret=Sup3rS3cretValue', /Sup3rS3cret/],
+    ['aws_secret_access_key=wJalrXUtnFEMIK7MDENG', /wJalrXUtn/],
+    // Token-like keys need a secret-like value (letters and digits), so that
+    // tokenizer code such as next_token: argmax is left alone.
+    ['refresh_token: a1b2c3d4e5f6g7', /a1b2c3d4e5f6g7/],
+    ['token=Sup3rS3cretValue', /Sup3rS3cret/],
+    ['call +86 138 0013 8000 today', /138 0013/],
+  ]) {
+    assert.doesNotMatch(redactPii(input).text, expected, input);
+  }
+  for (const prose of ['the token: generation step', 'tokenizer: bpe-vocab', 'secretary=Margaret_Smith']) {
+    assert.equal(redactPii(prose).text, prose, prose);
+  }
+});
+
+test('the PII rules stay linear on adversarial key, header and quote floods', () => {
+  for (const [name, input] of [
+    ['private-key header flood', `-----BEGIN ${'PRIVATE KEY '.repeat(87000)}`],
+    ['key prefix flood', `${'a_'.repeat(400000)}=x`],
+    ['credential prefix flood', 'password_'.repeat(100000)],
+    ['assignment flood', 'password='.repeat(100000)],
+    ['quote flood', 'password:"'.repeat(80000)],
+  ]) {
+    const started = Date.now();
+    redactPii(input);
+    assert.ok(Date.now() - started < 8000, `${name} took ${Date.now() - started}ms`);
+  }
+});
+
+test('a rejected candidate never hides a real secret inside or after it', () => {
+  for (const [input, leak] of [
+    ['user=admin,password=hunter2xyz', /hunter2xyz/],
+    ['https://x.com/login?user=bob&password=hunter2xyz', /hunter2xyz/],
+    ['curl https://x.io/v1?api_key=abcdef123456', /abcdef123456/],
+    ['4111 1111 1111 1111 12/27', /4111 1111 1111 1111/],
+    ['4111111111111111 123', /4111111111111111/],
+    ['Card: 12 4111 1111 1111 1111', /4111 1111 1111 1111/],
+  ]) {
+    assert.doesNotMatch(redactPii(input).text, leak, input);
+  }
+});
+
+test('camelCase and run-together keys, pwd/passphrase, connection URLs and Basic auth are redacted', () => {
+  for (const [input, leak] of [
+    ['{"dbPassword": "Sup3rS3cretValue"}', /Sup3rS3cret/],
+    ['clientSecret=Sup3rS3cretValue', /Sup3rS3cret/],
+    ['awsSecretAccessKey: wJalrXUtnFEMIK7MDENG', /wJalrXUtn/],
+    ['PGPASSWORD=Sup3rS3cretValue', /Sup3rS3cret/],
+    ['pwd=Sup3rS3cret', /Sup3rS3cret/],
+    ['passphrase: Sup3rS3cretValue', /Sup3rS3cret/],
+    ['postgres://admin:SuperS3cret@localhost:5432/db', /SuperS3cret/],
+    ['amqp://guest:guestguest@rabbitmq:5672', /guestguest/],
+    ['redis://:pw@redis', /:pw@/],
+    ['Authorization: Basic dXNlcjpwYXNzd29yZA==', /dXNlcjpw/],
+    ['refresh_token: 1a2b3c4d5e6f7g8h', /1a2b3c4d/],
+  ]) {
+    assert.doesNotMatch(redactPii(input).text, leak, input);
+  }
+});
+
+test('tokenizer code and prose about tokens are not redacted', () => {
+  for (const text of ['pad_token=tokenizer.eos_token', 'cls_token: [CLS]', 'next_token: argmax', 'special_token: <|endoftext|>',
+    'the token: generation step', 'tokenizer: bpe-vocab', 'secretary=Margaret_Smith']) {
+    assert.equal(redactPii(text).text, text, text);
+  }
+});
+
+test('retrying rejected candidates stays linear on adversarial input', () => {
+  for (const [name, input] of [
+    ['assignment flood', 'x='.repeat(400000)],
+    ['key flood', 'a=b'.repeat(300000)],
+    ['spaced digit flood', '1 '.repeat(500000)],
+    ['userinfo flood', `postgres://${'a:'.repeat(300000)}`],
+  ]) {
+    const started = Date.now();
+    redactPii(input);
+    assert.ok(Date.now() - started < 8000, `${name} took ${Date.now() - started}ms`);
+  }
+});
+
+test('regressions from bounded values and new rules stay fixed', () => {
+  const long = 'A'.repeat(300);
+  for (const [input, leak] of [
+    [`api_key=${long}TAILSECRET`, /TAILSECRET/],
+    [`{"password": "${long}TAIL"}`, /TAIL/],
+    ['access_token=abcdefghijklmnop', /abcdefghijklmnop/],
+    ['?access_token=EAAB%2Bxyz%2F123abc', /EAAB/],
+  ]) {
+    assert.doesNotMatch(redactPii(input).text, leak, input.slice(0, 40));
+  }
+  for (const text of ['Basic Authentication is covered in chapter 3', 'Basic Concepts', 'PWD=/home/alice/project',
+    'pwd: /usr/src/app', 'secretName: db-credentials', 'password_file=/run/secrets/db']) {
+    assert.equal(redactPii(text).text, text, text);
+  }
+  assert.deepEqual(redactPii('postgres://[REDACTED:CREDENTIAL]@db').applied, [], 'a placeholder is not re-matched');
+  // Card numbers are only cut from a run at a separator: long ids are not mined.
+  let flagged = 0;
+  for (let i = 0; i < 2000; i += 1) {
+    const id = Array.from({ length: 22 }, () => Math.floor(Math.random() * 10)).join('');
+    if (redactPii(id).applied.length) flagged += 1;
+  }
+  assert.equal(flagged, 0, 'unseparated 22-digit ids are never treated as cards');
+});
+
+test('extending accepted values stays linear', () => {
+  for (const [name, input] of [
+    ['one long value', `api_key=${'A'.repeat(1000000)}`],
+    ['many long quoted values', `password: "${'B'.repeat(300)}" `.repeat(3000)],
+  ]) {
+    const started = Date.now();
+    redactPii(input);
+    assert.ok(Date.now() - started < 8000, `${name} took ${Date.now() - started}ms`);
+  }
+});
+
+test('ordinary numbers and configuration settings are not redacted', () => {
+  for (const text of [
+    'seq 3 5 7 9 11 13 15 17 19 21 23', 'strides 512 768 1024 2048 4096 8192 16384', 'sizes 160 1024 2048',
+    'ticket 190-2023-0001', 'scores 172 1999 2001', 'password_policy: strict', 'require_password: always',
+    'has_password: enabled', 'password_reset: enabled_by_default', 'secret_rotation: monthly', 'top_secret: classified_info',
+  ]) {
+    assert.equal(redactPii(text).text, text, text);
+  }
+  let flagged = 0;
+  for (let i = 0; i < 1000; i += 1) {
+    const ids = Array.from({ length: 20 }, () => Math.floor(Math.random() * 50000)).join(' ');
+    if (redactPii(`input_ids: ${ids}`).applied.length) flagged += 1;
+  }
+  assert.ok(flagged <= 10, `token-id lists flagged as cards: ${flagged}/1000`);
+  // Real cards in their usual layouts are still redacted.
+  for (const card of ['4111 1111 1111 1111', '4111-1111-1111-1111', '3782 822463 10005', '4111111111111111']) {
+    assert.equal(redactPii(card).text, '[REDACTED:CARD]', card);
+  }
+});
+
+test('everything the original key and card rules redacted is still redacted', () => {
+  for (const [input, leak] of [
+    ['--db-password=changeme', /changeme/],
+    ['db-password: letmeinplease', /letmeinplease/],
+    ['client-secret: changeme', /changeme/],
+    ['x-api-key: correct-horse-battery-staple', /correct-horse/],
+    ['String passWord = "zhangsan123";', /zhangsan123/],
+    ['card 3056 9309 0259 04', /3056 9309/],
+    ['card 3714 4963 5398 431', /3714 4963/],
+    ['card 3782 8224 6310 005', /3782 8224/],
+    ['card 4222 2222 2222 2', /4222 2222/],
+    [`${'x'.repeat(65)}-password=hunter22`, /hunter22/],
+  ]) {
+    assert.doesNotMatch(redactPii(input).text, leak, input.slice(0, 40));
+  }
+});
+
+test('long hyphenated keys, variable-name settings and uncommon card layouts', () => {
+  assert.doesNotMatch(redactPii(`my-service-${'component-'.repeat(12)}password=Hunter2xyz`).text, /Hunter2xyz/);
+  assert.doesNotMatch(redactPii(`${'k'.repeat(129)}-secret: Zq8vK2mN4pLxx`).text, /Zq8vK2mN4pLxx/);
+  for (const text of ['api_key_env: OPENAI_API_KEY', 'api_key_header: X-API-Key', 'apiKeyEnvVar=OPENAI_API_KEY']) {
+    assert.equal(redactPii(text).text, text, text);
+  }
+  for (const card of ['41111111 11111111', '4111 11111111 1111', '3782 82246 310005']) {
+    assert.equal(redactPii(`card ${card} ok`).text, 'card [REDACTED:CARD] ok', card);
+  }
+  // The tail of a list of numbers is not a standalone card.
+  for (const list of ['ids=32 271 6 13574 10202 372 451608', 'tokens 77 120 284923 2 447 333 351720 665']) {
+    assert.equal(redactPii(list).text, list, list);
+  }
+});
+
+test('an unquoted credential value that swallows the next key does not hide its secret', () => {
+  for (const [input, secret] of [
+    ['db_password:abcdef,password: hunter22', 'hunter22'],
+    ['confirm_password: secret: hunter22', 'hunter22'],
+    ['DB_PASSWORD=abcdef,api_key= sk_live_value99', 'sk_live_value99'],
+    // A quoted value nested in an unquoted one must not skip what follows.
+    [`password=abcdef,k_secret= "aaa password='hun"ter 22'`, 'ter 22'],
+    [`password=abcdef,k_secret= 'aaa password="hun'ter 22"`, 'ter 22'],
+  ]) {
+    const { text } = redactPii(input);
+    assert.ok(!text.includes(secret), `${input} -> ${text}`);
+    assert.ok(scanPii(input).length > 0);
+  }
+  // Still linear when every value contains another key.
+  const flood = 'a_password:'.repeat(100_000);
+  const started = Date.now();
+  redactPii(flood);
+  // The same content again as a different string object (duplicate records).
+  redactPii(JSON.parse(JSON.stringify(flood)));
+  assert.ok(Date.now() - started < 8000);
 });

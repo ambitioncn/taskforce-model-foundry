@@ -49,8 +49,11 @@ try {
   if (result.job.state !== 'succeeded') process.exitCode = 1;
 } catch (err) {
   const durable = await trainingStatus({ baseDir: path.dirname(request.configFile), configFile: request.configFile, jobId: request.jobId });
+  // Another runner holding this job's lock is not a failure of the request:
+  // it is retryable once that run ends, like the campaign worker's handling.
   const state = controller.signal.aborted ? (stopKind ?? 'cancelled')
-    : durable.state?.state === 'cancelled' ? 'cancelled' : 'failed';
+    : err?.code === 'JOB_LOCKED' ? 'interrupted'
+      : durable.state?.state === 'cancelled' ? 'cancelled' : 'failed';
   const cancelled = state !== 'failed';
   await writeJson(statusFile, {
     ...common, state, pid: process.pid,

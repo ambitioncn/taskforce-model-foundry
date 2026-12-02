@@ -122,3 +122,17 @@ test('synthesize honours count and rejects unknown profiles and out-of-range cou
     assert.equal(response.error?.code, 'invalid-params', JSON.stringify(params));
   }
 });
+
+test('adapters report the resolved workspace, and an empty baseDir does not bypass the home guard', async (t) => {
+  const os = await import('node:os');
+  const { createHermesAdapter } = await import('../src/integrations/hermes.mjs');
+  const { buildTools } = await import('../integrations/openclaw-plugin/tools.mjs');
+  assert.equal(createHermesAdapter().baseDir, process.cwd(), 'not null');
+  const cwd = process.cwd();
+  t.after(() => process.chdir(cwd));
+  process.chdir(os.homedir());
+  for (const config of [{}, { baseDir: '' }, { baseDir: '   ' }]) {
+    const doctor = buildTools((def) => def, { config }).find((def) => def.name === 'tmf_doctor');
+    assert.equal((await doctor.execute({})).error?.code, 'workspace-not-configured', JSON.stringify(config));
+  }
+});

@@ -27,7 +27,9 @@ try {
   await writeJson(resultFile, { state: state.state, attempt: request.attempt,
     resultDigest: sha256Json(state.result), finishedAt: new Date().toISOString() });
 } catch (err) {
-  await writeJson(resultFile, { state: controller.signal.aborted ? (stopKind ?? 'cancelled') : 'failed',
+  // A trial blocked by another runner's job lock leaves the campaign resumable.
+  const blocked = err?.code === 'JOB_LOCKED';
+  await writeJson(resultFile, { state: controller.signal.aborted ? (stopKind ?? 'cancelled') : blocked ? 'interrupted' : 'failed',
     attempt: request.attempt, error: { code: err?.code ?? 'CAMPAIGN_WORKER_FAILED', message: err?.message ?? String(err) },
     finishedAt: new Date().toISOString() });
   process.exitCode = controller.signal.aborted ? 130 : 1;

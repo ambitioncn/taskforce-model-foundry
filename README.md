@@ -153,7 +153,13 @@ attempt that stops without a result is charged the tokens it committed (from
 holds even when the Node process itself was killed: an uncharged attempt's
 progress is charged before the next attempt starts, and every charge is
 persisted before it is marked done, so a crash can only over-charge. A job id
-is run by one process at a time (`JOB_LOCKED`). The
+is run by one process at a time (`JOB_LOCKED`): the runner holds a lease
+(`<runRoot>/<jobId>/run.lock`). On the same host the lease lives exactly as long
+as its process (matched by pid and process start time, so a long synchronous
+training phase is never taken over and a reused pid is not mistaken for the
+owner); a lease from another host expires 30 seconds after its last heartbeat.
+A run that loses its lease commits nothing further. No manual cleanup is
+needed after a crash. The
 job's remaining `maxWallClockMs` is passed to the worker as a hard limit (an
 absolute deadline, so interpreter start-up counts against it): it
 stops at a step boundary, keeps a checkpoint and fails the job as
@@ -205,6 +211,13 @@ no config yet. Point it at the file with `--config <file>`, or use `tmf config
 validate`, when CI must fail on a bad config.
 
 ## Scope and authority
+
+Sensitive-data handling in the data pipeline is pattern-based: it redacts,
+drops or fails on the formats its rules know (emails, phone numbers, card and
+ID numbers, provider keys and tokens, `key=value` credentials, private-key
+blocks, IP addresses). It is a safety net, not a guarantee: formats it has no
+rule for pass through. Review and classify real data before training on it;
+`classification: restricted` keeps a dataset out of training altogether.
 
 Synthetic data and local CPU training are the default. Real private company
 data, paid training runs, production changes and publishing are each separately

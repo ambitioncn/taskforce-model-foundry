@@ -319,3 +319,152 @@ test('a job id can only be run by one process at a time; a dead owner\'s lock is
   assert.equal((await runJob({ jobId: 'k', kind: 'test', root, steps: [{ name: 'a', run: async () => 1 }] })).state, 'succeeded');
   await assert.rejects(fs.access(`${root}/k/run.lock`), 'the lock is released after the run');
 });
+
+test('lease lock: owner-less, foreign-host and own-pid leftovers expire; a live lease is respected and refreshed', async () => {
+  const os = await import('node:os');
+  const steps = [{ name: 'a', run: async () => 1 }];
+  const root = await freshRoot('lease');
+  const lock = (job) => `${root}/${job}/run.lock`;
+  const ttl = { ttlMs: 200, refreshMs: 50 };
+  const old = new Date(Date.now() - 1000);
+  // 1. Crash between mkdir and the owner write: no owner.json.
+  await fs.mkdir(lock('ownerless'), { recursive: true });
+  await assert.rejects(() => runJob({ jobId: 'ownerless', kind: 't', root, steps, lock: ttl }), (e) => e.code === 'JOB_LOCKED');
+  await fs.utimes(lock('ownerless'), old, old);
+  assert.equal((await runJob({ jobId: 'ownerless', kind: 't', root, steps, lock: ttl })).state, 'succeeded');
+  // 2. A restarted container: same pid as this process, or another hostname.
+  for (const [job, owner] of [['ownpid', { pid: process.pid, host: os.hostname() }], ['otherhost', { pid: 1, host: 'previous-pod' }]]) {
+    await fs.mkdir(lock(job), { recursive: true });
+    await fs.writeFile(`${lock(job)}/owner.json`, JSON.stringify({ ...owner, heartbeatAt: old.toISOString() }));
+    assert.equal((await runJob({ jobId: job, kind: 't', root, steps, lock: ttl })).state, 'succeeded', job);
+  }
+  // 3. A live holder keeps its lease alive past the TTL by refreshing it.
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const holder = runJob({ jobId: 'live', kind: 't', root, steps: [{ name: 'a', run: () => blocked }], lock: ttl });
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  await assert.rejects(() => runJob({ jobId: 'live', kind: 't', root, steps, lock: ttl }), (e) => e.code === 'JOB_LOCKED');
+  release(1);
+  assert.equal((await holder).state, 'succeeded');
+  // 4. Replaying a finished job needs no lock, even if a stray one exists.
+  await fs.mkdir(lock('live'), { recursive: true });
+  assert.equal((await runJob({ jobId: 'live', kind: 't', root, steps, lock: ttl })).replayed, true);
+});
+
+
+test('audit redaction keeps machine identifiers verbatim but still redacts PII in other fields', () => {
+  const id = '59989148-7549-4549-8618-308047360571'; // its digit run passes the card checksum
+  const out = redactForAudit({ attemptId: id, requestId: 'a'.repeat(24), reportDigest: 'f'.repeat(64), note: `card 4111 1111 1111 1111 for ${id}` });
+  assert.equal(out.attemptId, id);
+  assert.equal(out.requestId, 'a'.repeat(24));
+  assert.equal(out.reportDigest, 'f'.repeat(64));
+  assert.match(out.note, /\[REDACTED:CARD\]/);
+  // An "Id" key whose value is free text (not an identifier shape) is still redacted.
+  assert.doesNotMatch(redactForAudit({ ownerId: 'alice@corp.com' }).ownerId, /alice@corp\.com/);
+});
+
+const contender = new URL('./fixtures/lock-contender.mjs', import.meta.url).pathname;
+async function runContender(args) {
+  const { spawn } = await import('node:child_process');
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [contender, ...args.map(String)], { stdio: ['ignore', 'pipe', 'inherit'] });
+    let out = '';
+    child.stdout.on('data', (chunk) => { out += chunk; });
+    child.on('exit', () => resolve(JSON.parse(out.trim().split('\n').pop())));
+  });
+}
+
+test('a live holder whose event loop is blocked past the TTL keeps its lock', async () => {
+  const root = await freshRoot('busy-holder');
+  const holder = runContender([root, 'j', 'busy', 2000, 300]);
+  await new Promise((resolve) => setTimeout(resolve, 1200)); // holder's heartbeat is now > TTL old
+  const second = await runContender([root, 'j', 'race', 10, 300]);
+  assert.equal(second.code, 'JOB_LOCKED', 'a live run on this host is never taken over');
+  assert.equal((await holder).state, 'succeeded');
+});
+
+test('processes racing to take over one stale lock never run the step together', async () => {
+  const root = await freshRoot('takeover-race');
+  const os = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  for (let trial = 0; trial < 20; trial += 1) {
+    const job = `t${trial}`;
+    const deadPid = spawnSync(process.execPath, ['-e', '0']).pid;
+    await fs.mkdir(`${root}/${job}/run.lock`, { recursive: true });
+    await fs.writeFile(`${root}/${job}/run.lock/owner.json`, JSON.stringify({ token: 'dead', pid: deadPid, host: os.hostname() }));
+    const results = await Promise.all(Array.from({ length: 8 }, () => runContender([root, job, 'race', 150, 30000])));
+    // A contender that starts after the winner finished replays the finished
+    // job (ok, replayed) without running it; exactly one contender runs it.
+    assert.equal(results.filter((r) => r.ok && !r.replayed).length, 1, `trial ${trial}: exactly one runner (${JSON.stringify(results)})`);
+    const started = (await readAuditLog(root, job)).filter((row) => row.event === 'step.started').length;
+    assert.equal(started, 1, `trial ${trial}: the step ran exactly once`);
+    for (const r of results.filter((r) => !r.ok)) assert.equal(r.code, 'JOB_LOCKED', `trial ${trial}: ${r.message}`);
+    // Nothing is left behind: no lease, no takeover mutex, no moved-aside copies.
+    const leftovers = (await fs.readdir(`${root}/${job}`)).filter((name) => name.startsWith('run.lock'));
+    assert.deepEqual(leftovers, [], `trial ${trial}: leftover lock entries`);
+  }
+  await assert.rejects(fs.access(`${root}/overlaps`), 'no two contenders were ever inside the step together');
+});
+
+test('a run whose lease is taken over commits nothing further', async () => {
+  const root = await freshRoot('fenced');
+  const steps = [{ name: 'a', run: async () => {
+    // Simulate a takeover by another runner while this step runs.
+    const file = `${root}/j/run.lock/owner.json`;
+    const owner = JSON.parse(await fs.readFile(file, 'utf8'));
+    await fs.writeFile(file, JSON.stringify({ ...owner, token: 'someone-else' }));
+    return 1;
+  } }];
+  await assert.rejects(() => runJob({ jobId: 'j', kind: 'test', root, steps }), (err) => err.code === 'JOB_LOCKED');
+  const state = await readJobState(root, 'j');
+  assert.deepEqual(state.completedSteps, [], 'the step result was not committed');
+});
+
+test('a runner that lost its lease writes no terminal state on the failure path either', async () => {
+  const root = await freshRoot('fenced-failure');
+  await runJob({ jobId: 'j', kind: 'test', root, steps: [{ name: 'a', run: async () => 1 }], resume: true })
+    .catch(() => null);
+  const root2 = await freshRoot('fenced-failure-2');
+  const steps = [{ name: 'a', run: async () => {
+    const file = `${root2}/j/run.lock/owner.json`;
+    const owner = JSON.parse(await fs.readFile(file, 'utf8'));
+    await fs.writeFile(file, JSON.stringify({ ...owner, token: 'new-holder' }));
+    throw new Error('step failed after losing the lease');
+  } }];
+  await assert.rejects(() => runJob({ jobId: 'j', kind: 'test', root: root2, steps }), (err) => err.code === 'JOB_LOCKED');
+  const state = await readJobState(root2, 'j');
+  assert.equal(state.state, 'running', 'the fenced-out runner did not record failed over the new holder');
+});
+
+test('the same job reached through a symlinked run root is still locked within one process', async () => {
+  const root = await freshRoot('symlink-lock');
+  await fs.mkdir(root, { recursive: true });
+  const alias = `${root}-alias`;
+  await fs.rm(alias, { force: true, recursive: true });
+  await fs.symlink(fs.realpath ? await fs.realpath(root) : root, alias);
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const first = runJob({ jobId: 'j', kind: 'test', root, steps: [{ name: 'a', run: () => blocked }] });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await assert.rejects(() => runJob({ jobId: 'j', kind: 'test', root: alias, steps: [{ name: 'a', run: async () => 1 }] }),
+    (err) => err.code === 'JOB_LOCKED');
+  release(1);
+  assert.equal((await first).state, 'succeeded');
+  await fs.rm(alias, { force: true });
+});
+
+test('without a recorded process start time, a live owner keeps its lease', async () => {
+  const os = await import('node:os');
+  const { spawn } = await import('node:child_process');
+  const root = await freshRoot('no-start-time');
+  const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'ignore' });
+  try {
+    await fs.mkdir(`${root}/j/run.lock`, { recursive: true });
+    const stale = new Date(Date.now() - 60000).toISOString();
+    await fs.writeFile(`${root}/j/run.lock/owner.json`, JSON.stringify({ token: 't', pid: sleeper.pid, host: os.hostname(), startTime: null, heartbeatAt: stale }));
+    await assert.rejects(() => runJob({ jobId: 'j', kind: 't', root, steps: [{ name: 'a', run: async () => 1 }], lock: { ttlMs: 1000 } }),
+      (err) => err.code === 'JOB_LOCKED');
+  } finally {
+    sleeper.kill();
+  }
+});

@@ -234,7 +234,8 @@ function fail(action, code, message) {
 export function createOperationClient({ baseDir: configuredBaseDir = null, configFile = null, allowCompute = true } = {}) {
   // An unset workspace falls back to the working directory; that fallback is
   // what workspaceProblem guards, so remember whether one was configured.
-  const explicitWorkspace = configuredBaseDir !== null && configuredBaseDir !== undefined;
+  // An empty string is "not configured" too: it must not bypass the guard.
+  const explicitWorkspace = typeof configuredBaseDir === 'string' && configuredBaseDir.trim() !== '';
   const baseDir = explicitWorkspace ? configuredBaseDir : process.cwd();
   const ctx = { baseDir, configFile };
 

@@ -206,11 +206,17 @@ async function confinePath(baseDir, name, value) {
 // Confinement is only meaningful under a real workspace. A host that mounts
 // the tools without one falls back to its working directory, which for a
 // service is "/" (or the user's home): every path would then count as inside.
-async function workspaceProblem(baseDir) {
+async function workspaceProblem(baseDir, { explicit }) {
   const root = await realpathOfNearestExisting(path.resolve(baseDir));
-  const home = await realpathOfNearestExisting(os.homedir());
   if (root === path.parse(root).root) return `workspace resolves to the filesystem root (${root})`;
-  if (root === home) return `workspace resolves to the home directory (${root})`;
+  // Home is refused only as an implicit fallback. A host that names its
+  // workspace explicitly (baseDir, TMF_WORKSPACE) may legitimately use the
+  // home directory, e.g. platforms whose app directory is $HOME.
+  const homeDir = os.homedir();
+  if (!explicit && homeDir) {
+    const home = await realpathOfNearestExisting(homeDir);
+    if (root === home) return `workspace resolves to the home directory (${root}) because none was configured`;
+  }
   return null;
 }
 
@@ -225,7 +231,11 @@ function fail(action, code, message) {
  * doctor and status still answer, while anything that would burn compute or
  * write artifacts is refused with `compute-not-authorized` instead of running.
  */
-export function createOperationClient({ baseDir = process.cwd(), configFile = null, allowCompute = true } = {}) {
+export function createOperationClient({ baseDir: configuredBaseDir = null, configFile = null, allowCompute = true } = {}) {
+  // An unset workspace falls back to the working directory; that fallback is
+  // what workspaceProblem guards, so remember whether one was configured.
+  const explicitWorkspace = configuredBaseDir !== null && configuredBaseDir !== undefined;
+  const baseDir = explicitWorkspace ? configuredBaseDir : process.cwd();
   const ctx = { baseDir, configFile };
 
   async function invoke(action, params = {}) {
@@ -250,7 +260,7 @@ export function createOperationClient({ baseDir = process.cwd(), configFile = nu
     if (spec.compute && !allowCompute) {
       return fail(action, 'compute-not-authorized', `action "${action}" consumes compute and this client was mounted read-only`);
     }
-    const problem = await workspaceProblem(baseDir);
+    const problem = await workspaceProblem(baseDir, { explicit: explicitWorkspace });
     if (problem) {
       return fail(action, 'workspace-not-configured',
         `${problem}; mount the tools with an explicit project workspace (baseDir, TMF_WORKSPACE)`);

@@ -253,3 +253,19 @@ test('tmf campaign run exits non-zero when it replays a failed campaign', async 
   const replay = run();
   assert.equal(replay.status, 1, `replay of a ${JSON.parse(replay.stdout || '{}').state} campaign must not exit 0`);
 });
+
+test('a candidate exceeding its own job budget is a trial outcome; the campaign continues', async (t) => {
+  const { dir, planFile } = await fixture(t);
+  const first = path.join(dir, 'candidate-0.json');
+  const config = JSON.parse(await fs.readFile(first));
+  config.budget.maxTokens = 50; // c0 cannot finish within its own budget
+  await fs.writeFile(first, JSON.stringify(config));
+  const run = await runCampaign({ planFile });
+  assert.equal(run.state, 'succeeded', 'the campaign itself is not budget_exceeded');
+  assert.equal(run.result.trials[0].state, 'trial_budget_exceeded');
+  assert.equal(run.result.trials[0].stepsCharged, 2);
+  assert.equal(run.result.trials[1].state, 'technical_passed', 'the next candidate still runs');
+  assert.equal(run.result.selected.id, 'c1');
+  const replay = await runCampaign({ planFile });
+  assert.deepEqual(replay.result, run.result);
+});

@@ -516,3 +516,34 @@ test('phone and email rules avoid false positives and stay fast on adversarial i
   redactPii(adversarial);
   assert.ok(Date.now() - started < 1000, `email scan took ${Date.now() - started}ms on 80 KB`);
 });
+
+test('key=value credentials are redacted in full even when another rule matches part of the value', () => {
+  for (const [input, expected] of [
+    ['api_key: alice@corp.com:Hunter2Tail', 'api_key=[REDACTED:CREDENTIAL]'],
+    ['secret=AKIAABCDEFGHIJKLMNOP/wJalrXUtnFEMI+K7MDENG', 'secret=[REDACTED:CREDENTIAL]'],
+  ]) {
+    assert.equal(redactPii(input).text, expected, input);
+    const record = applyRecordPiiPolicy({ prompt: input, completion: ' ok', text: `${input} ok` });
+    assert.doesNotMatch(record.prompt, /Hunter2Tail|wJalrXUtn/, input);
+  }
+  assert.deepEqual(redactPii('password=[REDACTED:CREDENTIAL]').applied, [], 'already-redacted input is not counted again');
+});
+
+test('emails with long local parts are redacted, and the scan stays linear', () => {
+  for (const email of [`${'x'.repeat(70)}@corp.com`, `john.${'y'.repeat(70)}@corp.com`]) {
+    assert.equal(redactPii(`to ${email} now`).text, 'to [REDACTED:EMAIL] now', email);
+  }
+  const started = Date.now();
+  redactPii('a.'.repeat(40000));
+  redactPii('a@'.repeat(40000));
+  redactPii(`${'a'.repeat(80000)}@`);
+  assert.ok(Date.now() - started < 1000, `adversarial email scans took ${Date.now() - started}ms`);
+});
+
+test('the boundary coverage check stays fast on a huge record full of findings', () => {
+  const emails = Array.from({ length: 10000 }, (_, i) => `u${i}@corp.com`).join(' ');
+  const key = `sk-${'A'.repeat(200000)}`;
+  const started = Date.now();
+  applyRecordPiiPolicy({ prompt: `${emails} ${key.slice(0, 100000)}`, completion: `${key.slice(100000)} done`, text: 'x' });
+  assert.ok(Date.now() - started < 2000, `record policy took ${Date.now() - started}ms`);
+});

@@ -63,15 +63,39 @@ test('the gates param is declared as an array of gate objects', () => {
   assert.deepEqual(schema.items.required, ['id', 'metric', 'comparator', 'threshold']);
 });
 
-test('a client whose workspace is the filesystem root or home refuses every action', async () => {
+test('the filesystem root is always refused; home only as an unconfigured fallback', async (t) => {
   const os = await import('node:os');
-  for (const baseDir of ['/', os.homedir()]) {
-    const client = createOperationClient({ baseDir, allowCompute: false });
-    const response = await client.invoke('doctor', { configFile: 'etc/passwd' });
-    assert.equal(response.ok, false, baseDir);
-    assert.equal(response.error.code, 'workspace-not-configured');
-    assert.doesNotMatch(JSON.stringify(response), /root:x:0:0/);
-  }
+  const root = createOperationClient({ baseDir: '/', allowCompute: false });
+  const refused = await root.invoke('doctor', { configFile: 'etc/passwd' });
+  assert.equal(refused.error?.code, 'workspace-not-configured');
+  assert.doesNotMatch(JSON.stringify(refused), /root:x:0:0/);
+  // No workspace configured and the process runs in home: refused.
+  const cwd = process.cwd();
+  t.after(() => process.chdir(cwd));
+  process.chdir(os.homedir());
+  const implicit = await createOperationClient({ allowCompute: false }).invoke('doctor', {});
+  assert.equal(implicit.error?.code, 'workspace-not-configured');
+  process.chdir(cwd);
+  // A workspace explicitly configured as home (e.g. HOME=/app platforms) is the
+  // operator's choice and is allowed.
+  const explicit = await createOperationClient({ baseDir: os.homedir(), allowCompute: false }).invoke('doctor', {});
+  assert.notEqual(explicit.error?.code, 'workspace-not-configured');
+});
+
+test('an app directory that is also $HOME works when named as the workspace', async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const { ws } = await workspace(t);
+  const bridge = fileURLToPath(new URL('../integrations/hermes-plugin/taskforce_model_foundry/bridge.mjs', import.meta.url));
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+  const run = (env) => spawnSync(process.execPath, [bridge, 'call', 'tmf_doctor', '{}'],
+    { cwd: ws, encoding: 'utf8', env: { ...process.env, HOME: ws, TMF_FOUNDRY_ROOT: repoRoot, TMF_ALLOW_COMPUTE: '0', ...env } }).stdout;
+  assert.doesNotMatch(run({ TMF_WORKSPACE: ws }), /workspace-not-configured/, 'explicit TMF_WORKSPACE=$HOME is allowed');
+  const unset = { ...process.env };
+  delete unset.TMF_WORKSPACE;
+  const implicit = spawnSync(process.execPath, [bridge, 'call', 'tmf_doctor', '{}'],
+    { cwd: ws, encoding: 'utf8', env: { ...unset, HOME: ws, TMF_FOUNDRY_ROOT: repoRoot, TMF_ALLOW_COMPUTE: '0' } }).stdout;
+  assert.match(implicit, /workspace-not-configured/, 'an unset workspace that falls back to $HOME is refused');
 });
 
 test('the Hermes bridge started from / without TMF_WORKSPACE cannot read outside a project', async () => {

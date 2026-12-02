@@ -13,7 +13,14 @@ const TEXT_EXTENSIONS = new Set(['.txt', '.md']);
 const JSONL_EXTENSIONS = new Set(['.jsonl', '.ndjson']);
 const CSV_EXTENSIONS = new Set(['.csv', '.tsv']);
 
+export const DATASET_FORMATS = ['auto', 'jsonl', 'json', 'csv', 'text'];
+
 function detectFormat(file, declared) {
+  // An unknown declared format must not fall through to the plain-text branch,
+  // which would ingest a whole JSONL file as one record without any error.
+  if (declared && !DATASET_FORMATS.includes(declared)) {
+    throw new Error(`unknown dataset format "${declared}"; allowed: ${DATASET_FORMATS.join(', ')}`);
+  }
   if (declared && declared !== 'auto') return declared;
   const ext = path.extname(file).toLowerCase();
   if (JSONL_EXTENSIONS.has(ext)) return 'jsonl';

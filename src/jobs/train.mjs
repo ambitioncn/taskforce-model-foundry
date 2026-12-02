@@ -13,7 +13,7 @@
 
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { runJob, JobCancelledError, BudgetExceededError } from './runner.mjs';
+import { runJob, readAuditLog, JobCancelledError, BudgetExceededError } from './runner.mjs';
 import { runDataPipeline } from '../data/pipeline.mjs';
 import { buildTokenizer, encodeRecords } from '../train/dataset.mjs';
 import { ensureDir, readJsonl, writeJson, readJsonIfExists } from '../core/fsx.mjs';
@@ -54,15 +54,34 @@ function makeBeforeStepHook({ budget }) {
 // (cancel, kill, budget stop). They were spent, so they are recorded even when
 // they already exceed the limit; otherwise cancel+resume would hand the next
 // attempt a fresh token budget.
-async function recordUnfinishedAttemptTokens({ err, budget, audit }) {
+async function recordUnfinishedAttemptTokens({ err, budget, audit, persistBudget }) {
   if (!err?.progressFile || !err.attemptId) return 0;
   const progress = await readJsonIfExists(err.progressFile, null).catch(() => null);
   if (progress?.attemptId !== err.attemptId) return 0;
-  const tokens = progress.attemptTokensSeen;
+  return chargeAttemptTokens({ attemptId: err.attemptId, tokens: progress.attemptTokensSeen, reason: err.code ?? 'failed', budget, audit, persistBudget });
+}
+
+// Every attempt's tokens are charged exactly once and durably: the usage is
+// persisted before the audit event that marks the attempt charged, so a crash
+// in between can only over-charge (on the next reconcile), never lose tokens.
+async function chargeAttemptTokens({ attemptId, tokens, reason, budget, audit, persistBudget }) {
   if (!Number.isSafeInteger(tokens) || tokens <= 0) return 0;
   budget.usage = { ...budget.usage, tokens: budget.usage.tokens + tokens };
-  await audit('train.attempt_tokens_charged', { attemptId: err.attemptId, tokens, reason: err.code ?? 'failed' });
+  await persistBudget?.();
+  await audit('train.attempt_tokens_charged', { attemptId, tokens, reason });
   return tokens;
+}
+
+// An attempt whose Node process was killed (SIGKILL, OOM, reboot) never reached
+// the charge above. Its worker's progress file is still on disk: charge it
+// before the next attempt starts, unless the audit log shows it was charged.
+async function reconcileOrphanedAttempt({ progressFile, root, jobId, budget, audit, persistBudget }) {
+  const progress = await readJsonIfExists(progressFile, null).catch(() => null);
+  if (!progress?.attemptId) return 0;
+  const charged = (await readAuditLog(root, jobId))
+    .some((row) => row.event === 'train.attempt_tokens_charged' && row.attemptId === progress.attemptId);
+  if (charged) return 0;
+  return chargeAttemptTokens({ attemptId: progress.attemptId, tokens: progress.attemptTokensSeen, reason: 'orphaned_attempt', budget, audit, persistBudget });
 }
 
 function makeStepHook({ signal, audit, budget, auditEveryStep }) {
@@ -205,7 +224,7 @@ export async function runTrainingJob({
     },
     {
       name: 'train',
-      run: async ({ outputs, audit, budget: jobBudget }) => {
+      run: async ({ outputs, audit, budget: jobBudget, persistBudget }) => {
         const trainRecords = await readJsonl(splitFile(outputs.data.dataDir, 'train'));
         // Reloading the base from disk (rather than reusing the handle built in
         // the previous step) is what makes a resumed attempt equivalent to a
@@ -231,6 +250,10 @@ export async function runTrainingJob({
         });
 
         let trained;
+        if (backend.id === 'hf-peft') {
+          await reconcileOrphanedAttempt({ progressFile: path.join(modelDir, 'train-progress.json'), root, jobId,
+            budget: jobBudget, audit, persistBudget });
+        }
         const attemptId = crypto.randomUUID();
         // The job's remaining wall-clock is a hard limit for an hf-peft worker
         // (builtin-js is charged per step through onStep instead).
@@ -265,7 +288,7 @@ export async function runTrainingJob({
             },
           });
         } catch (err) {
-          await recordUnfinishedAttemptTokens({ err, budget: jobBudget, audit });
+          await recordUnfinishedAttemptTokens({ err, budget: jobBudget, audit, persistBudget });
           if (err?.code === 'BACKEND_TOKEN_BUDGET') {
             throw new BudgetExceededError(err.message, { limit: 'maxTokens', limitValue: jobBudget.limits.maxTokens });
           }
@@ -282,7 +305,11 @@ export async function runTrainingJob({
           if (!Number.isSafeInteger(metrics.tokensSeen) || metrics.tokensSeen < 0) {
             throw new Error('hf-peft did not report a valid consumed-token count');
           }
-          jobBudget.charge({ tokens: metrics.tokensSeen });
+          // Record what was really trained before checking the limit: a
+          // wall-clock overrun found here must not drop the attempt's tokens.
+          await chargeAttemptTokens({ attemptId, tokens: metrics.tokensSeen, reason: 'completed',
+            budget: jobBudget, audit, persistBudget });
+          jobBudget.charge({});
         }
         // A backend may return a moved handle (hf-peft points it at the adapter
         // directory the worker just wrote); saving the pre-train handle would

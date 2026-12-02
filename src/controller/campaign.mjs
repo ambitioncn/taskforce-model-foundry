@@ -210,8 +210,25 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
     // the datasets are re-hashed at every phase boundary.
     const frozenConfig = await loadFrozenConfig(candidate, configFile, loaded.baseDir);
     await assertDatasetsFrozen(candidate, frozenConfig);
-    const trainResult = await train({ config: frozenConfig, configFile, baseDir: loaded.baseDir,
-      jobId: candidate.jobId, signal, resume: true, resumeCancelled });
+    // A candidate that exceeds its *own* job budget is that trial's outcome,
+    // not the campaign's: it is recorded (spend charged) and the campaign goes
+    // on to the next candidate instead of ending as budget_exceeded.
+    const trialBudgetExceeded = (reason) => ({ id: candidate.id, jobId: candidate.jobId, configFile,
+      state: 'trial_budget_exceeded', reason,
+      externalQualityRequired: candidate.externalQualityRequired,
+      proposal: candidate.parameters ? { strategy: plan.proposal.strategy, parameters: candidate.parameters,
+        parentId: candidate.parentId } : null,
+      reflection: null, score: null, gateSeverity: null, stepsCharged: candidate.steps });
+    let trainResult;
+    try {
+      trainResult = await train({ config: frozenConfig, configFile, baseDir: loaded.baseDir,
+        jobId: candidate.jobId, signal, resume: true, resumeCancelled });
+    } catch (err) {
+      if (err?.code === 'JOB_BUDGET_EXCEEDED') return trialBudgetExceeded(err.message);
+      throw err;
+    }
+    // On replay a budget-exceeded job is returned (not thrown) with its state.
+    if (trainResult.job.state === 'budget_exceeded') return trialBudgetExceeded(trainResult.job.error?.message ?? 'job budget exceeded');
     if (trainResult.job.state !== 'succeeded') throw new Error(`${candidate.id}: training did not succeed`);
     const reportFile = path.join(runRoot, candidate.jobId, 'eval-report.json');
     let report = await exists(reportFile) ? await readJson(reportFile) : null;

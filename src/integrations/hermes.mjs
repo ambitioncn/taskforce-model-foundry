@@ -86,7 +86,7 @@ function fail(tool, code, message) {
  * still answer, while anything that would burn compute or write artifacts is
  * refused with `compute-not-authorized` instead of running.
  */
-export function createHermesAdapter({ baseDir = process.cwd(), configFile = null, allowCompute = true } = {}) {
+export function createHermesAdapter({ baseDir = null, configFile = null, allowCompute = true } = {}) {
   const client = createOperationClient({ baseDir, configFile, allowCompute });
 
   async function callTool(tool, args = {}) {

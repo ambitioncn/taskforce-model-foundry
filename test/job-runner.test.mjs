@@ -280,3 +280,42 @@ test('time spent inside a step survives a hard kill of the worker', async () => 
   assert.equal(state.state, 'running', 'a SIGKILLed worker leaves the job running');
   assert.ok(state.budget.usage.wallClockMs >= 900, `recorded wall clock ${state.budget.usage.wallClockMs}ms of ~1500ms`);
 });
+
+test('one failed state write does not poison every later state write', async () => {
+  const root = await freshRoot('write-queue');
+  const jobDir = `${root}/j`;
+  // A step that makes the job dir briefly unwritable while heartbeats fire.
+  const steps = [{ name: 'flaky', run: async () => {
+    await fs.rename(jobDir, `${jobDir}.away`);
+    await fs.writeFile(jobDir, 'not a directory'); // heartbeat writes now fail
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await fs.rm(jobDir);
+    await fs.rename(`${jobDir}.away`, jobDir);
+    return 'done';
+  } }];
+  const result = await runJob({ jobId: 'j', kind: 'test', root, steps, heartbeatMs: 20 });
+  assert.equal(result.state, 'succeeded');
+  const state = await readJobState(root, 'j');
+  assert.equal(state.state, 'succeeded');
+  assert.deepEqual(state.completedSteps.map((s) => s.name), ['flaky']);
+});
+
+test('a job id can only be run by one process at a time; a dead owner\'s lock is taken over', async () => {
+  const root = await freshRoot('job-lock');
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const first = runJob({ jobId: 'j', kind: 'test', root, steps: [{ name: 'a', run: () => blocked }] });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await assert.rejects(() => runJob({ jobId: 'j', kind: 'test', root, steps: [{ name: 'a', run: async () => 1 }] }),
+    (err) => err.code === 'JOB_LOCKED');
+  release('done');
+  assert.equal((await first).state, 'succeeded');
+  // A lock left behind by a process that no longer exists is stale.
+  const { spawnSync } = await import('node:child_process');
+  const deadPid = spawnSync(process.execPath, ['-e', '0']).pid;
+  const os = await import('node:os');
+  await fs.mkdir(`${root}/k/run.lock`, { recursive: true });
+  await fs.writeFile(`${root}/k/run.lock/owner.json`, JSON.stringify({ pid: deadPid, host: os.hostname() }));
+  assert.equal((await runJob({ jobId: 'k', kind: 'test', root, steps: [{ name: 'a', run: async () => 1 }] })).state, 'succeeded');
+  await assert.rejects(fs.access(`${root}/k/run.lock`), 'the lock is released after the run');
+});

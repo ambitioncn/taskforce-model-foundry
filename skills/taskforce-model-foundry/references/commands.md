@@ -70,7 +70,9 @@ equivalent to:
 tmf train -C /path/to/project --job example-job --resume-cancelled --json
 ```
 
-Do not use `--no-resume` as routine recovery: it ignores existing job state.
+Do not use `--no-resume` as routine recovery: it refuses a job id that already
+has state (exit 2, `JOB_EXISTS`) instead of overwriting it. To start over, use a
+new `--job` id. A job id is run by one process at a time (`JOB_LOCKED`).
 Exit codes: 0 success; 1 failed job/check; 2 usage error; 130 operator cancellation.
 
 For HF/PEFT, `TMF_PYTHON` selects the Python interpreter. Verify imports of

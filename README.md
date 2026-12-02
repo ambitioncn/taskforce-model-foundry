@@ -149,8 +149,13 @@ token are skipped and counted), and only kills its worker on wall clock when
 token accounting: each checkpoint stores the tokens its weights were trained
 on, so `trainBudget.maxTokens` bounds the whole run (`runTokensSeen`), and an
 attempt that stops without a result is charged the tokens it committed (from
-`train-progress.json`), so a resume never gets a fresh job token budget. The
-job's remaining `maxWallClockMs` is passed to the worker as a hard limit: it
+`train-progress.json`), so a resume never gets a fresh job token budget. This
+holds even when the Node process itself was killed: an uncharged attempt's
+progress is charged before the next attempt starts, and every charge is
+persisted before it is marked done, so a crash can only over-charge. A job id
+is run by one process at a time (`JOB_LOCKED`). The
+job's remaining `maxWallClockMs` is passed to the worker as a hard limit (an
+absolute deadline, so interpreter start-up counts against it): it
 stops at a step boundary, keeps a checkpoint and fails the job as
 `budget_exceeded`. Re-entering a run whose checkpoint already reached
 `maxSteps` publishes that checkpoint (`stopReason: already_complete`) instead

@@ -296,3 +296,39 @@ test('tmf export resolves --report, --out and --quality-report against --cwd ali
   await fs.access(path.join(dir, 'dist', 'manifest.json'));
   await assert.rejects(fs.access(path.join(sub, 'dist')), 'not resolved against the config directory');
 });
+
+test('tmf evaluate --report and tmf export --report name the same file', async () => {
+  const dir = await tmpdir('evaluate-report-path');
+  const { synthesize, train } = await import('../src/api.mjs');
+  const { exampleConfig } = await import('../src/config.mjs');
+  const sub = path.join(dir, 'cfg');
+  await fs.mkdir(sub);
+  const corpus = await synthesize({ baseDir: sub, taskCount: 60 });
+  const config = { ...exampleConfig(), hyper: { steps: 2, lr: 0.005, batchSize: 4 },
+    eval: { gates: [{ id: 'loss-sane', metric: 'tuned.holdout.loss', comparator: 'lte', threshold: 1000 }] } };
+  config.data.datasets = Object.entries(corpus.files).map(([name, p]) => ({ name, path: path.relative(sub, p), format: 'jsonl', license: 'synthetic' }));
+  await fs.writeFile(path.join(sub, 'tmf.config.json'), JSON.stringify(config));
+  await train({ configFile: path.join(sub, 'tmf.config.json'), baseDir: sub, jobId: 'j1' });
+  const evaluated = await tmf(['evaluate', '-C', dir, '-c', 'cfg/tmf.config.json', '--job', 'j1', '--report', 'r.json', '--json']);
+  assert.equal(evaluated.code, 0, evaluated.stderr);
+  await fs.access(path.join(dir, 'r.json'));
+  const exported = await tmf(['export', '-C', dir, '-c', 'cfg/tmf.config.json', '--job', 'j1', '--report', 'r.json', '--out', 'dist', '--json']);
+  assert.equal(exported.code, 0, exported.stderr);
+});
+
+test('--no-resume on a job id that already has state exits 2 with a clean message', async () => {
+  const dir = await tmpdir('job-exists');
+  const init = await tmf(['init', '-C', dir, '--count', '60']);
+  assert.equal(init.code, 0, init.stderr);
+  const config = JSON.parse(await fs.readFile(path.join(dir, 'tmf.config.json')));
+  config.hyper.steps = 1;
+  await fs.writeFile(path.join(dir, 'tmf.config.json'), JSON.stringify(config));
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'j1'])).code, 0);
+  const text = await tmf(['train', '-C', dir, '--job', 'j1', '--no-resume']);
+  assert.equal(text.code, 2);
+  assert.match(text.stderr, /already exists/);
+  assert.doesNotMatch(text.stderr, /\n\s+at /, 'no stack trace');
+  const json = await tmf(['train', '-C', dir, '--job', 'j1', '--no-resume', '--json']);
+  assert.equal(json.code, 2);
+  assert.equal(JSON.parse(json.stdout).code, 'JOB_EXISTS');
+});

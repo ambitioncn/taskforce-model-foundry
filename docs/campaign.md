@@ -41,7 +41,10 @@ execution the controller fingerprints the manifest, configs and datasets; any
 post-hoc edit makes replay fail instead of silently changing the experiment.
 `maxTotalTrainSteps` charges each attempted candidate the optimizer steps it
 will actually train (`trainBudget.maxSteps` when set, otherwise `hyper.steps`);
-an unbounded or implicit default step count is refused. The UTC deadline prevents starting another candidate after it;
+an unbounded or implicit default step count is refused. A candidate that
+exceeds its own job budget (`budget.maxTokens`, `maxWallClockMs`) is recorded as
+`trial_budget_exceeded` with its steps charged, and the campaign continues with
+the next candidate; only the campaign's own limits end the campaign. The UTC deadline prevents starting another candidate after it;
 active training/evaluation is not forcibly killed by that deadline, so each
 candidate must also set its own resource/time budgets. A candidate whose
 training already finished before an interruption is still evaluated and

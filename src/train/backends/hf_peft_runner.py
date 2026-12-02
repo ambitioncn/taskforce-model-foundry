@@ -358,6 +358,9 @@ def op_train(spec):
     # Tokens already in the resumed checkpoint's weights (0 for a fresh run).
     prior_tokens = (read_checkpoint_tokens(resume) if resume else None) or {"input": 0, "supervised": 0}
     hard_max_seconds = budget.get("hardMaxSeconds")
+    # Absolute deadline set by Node before this process started, so the
+    # interpreter start and imports count against the job's wall clock.
+    hard_deadline = budget.get("hardDeadlineAt")
 
     class BudgetCallback(TrainerCallback):
         """Cooperative stop: checked between steps, never mid-kernel."""
@@ -375,7 +378,9 @@ def op_train(spec):
             token_counts["pendingInput"] = token_counts["pendingSupervised"] = 0
             write_training_progress(out_dir, state.global_step, max_steps, checkpoint_step, attempt_id, token_counts)
             elapsed = time.time() - started
-            if hard_max_seconds is not None and elapsed > float(hard_max_seconds):
+            past_deadline = (time.time() > float(hard_deadline)) if hard_deadline is not None else (
+                hard_max_seconds is not None and elapsed > float(hard_max_seconds))
+            if past_deadline:
                 # The job's wall-clock budget is spent: stop at this step
                 # boundary, keep the progress as a checkpoint, then fail.
                 stop_state["reason"] = "hard_time_budget"

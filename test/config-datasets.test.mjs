@@ -55,3 +55,17 @@ test('a restricted dataset is refused for training; custom field names are honou
   const { job } = await train({ configFile: internal.configFile, baseDir: internal.dir, jobId: 'j' });
   assert.equal(job.state, 'succeeded');
 });
+
+test('an unknown dataset format is rejected instead of ingesting a JSONL file as one text record', async (t) => {
+  for (const format of ['ndjson', 'JSONL', 'jsonlines']) {
+    const config = exampleConfig();
+    config.data.datasets[0].format = format;
+    const result = validateConfig(config);
+    assert.ok(result.errors.some((e) => e.at === 'data.datasets[0].format'), format);
+  }
+  const { ingestAll } = await import('../src/data/ingest.mjs');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tmf-format-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, 'd.jsonl'), '{"prompt":"a","completion":"b"}\n{"prompt":"c","completion":"d"}\n');
+  await assert.rejects(() => ingestAll([{ name: 'd', path: 'd.jsonl', format: 'ndjson', license: 'x' }], { baseDir: dir }), /unknown dataset format "ndjson"/);
+});

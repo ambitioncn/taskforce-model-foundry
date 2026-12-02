@@ -46,7 +46,7 @@ async function main() {
     const flag = String(process.env.TMF_ALLOW_COMPUTE ?? '').trim().toLowerCase();
     const allowCompute = flag === '' || ['1', 'true', 'yes', 'on'].includes(flag);
     const adapter = hermes.createHermesAdapter({
-      baseDir: process.env.TMF_WORKSPACE || process.cwd(),
+      baseDir: process.env.TMF_WORKSPACE || null, // unset: cwd fallback, guarded by the client
       configFile: process.env.TMF_CONFIG_FILE || null,
       allowCompute,
     });

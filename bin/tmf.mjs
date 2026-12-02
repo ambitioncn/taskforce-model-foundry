@@ -273,14 +273,14 @@ async function cmdEvaluate(opts, baseDir) {
   if (opts.background) {
     if (!opts.job) throw new UsageError('background evaluation requires --job <stable-id>');
     const receipt = await startBackgroundEvaluation({
-      baseDir, configFile: file, jobId: opts.job, reportFile: opts.report ?? null, retry: opts.retry,
+      baseDir, configFile: file, jobId: opts.job, reportFile: opts.report ? path.resolve(baseDir, opts.report) : null, retry: opts.retry,
     });
     out(opts, receipt, [`evaluation request ${receipt.requestId}: ${receipt.state}`, `status: tmf evaluate-status ${opts.job} ${receipt.requestId} --config ${file}`]);
     return receipt.state === 'failed' ? 1 : 0;
   }
   if (opts.retry) throw new UsageError('--retry requires --background');
   const { artifacts, report } = await evaluate({
-    config, baseDir, jobId: opts.job ?? null, reportFile: opts.report ?? null,
+    config, baseDir, jobId: opts.job ?? null, reportFile: opts.report ? path.resolve(baseDir, opts.report) : null,
   });
   const ok = report.verdict.status === 'passed';
   out(opts, { configFile: file, artifacts, report }, [
@@ -464,6 +464,13 @@ main(process.argv.slice(2)).then((code) => process.exit(code), (err) => {
   if (err instanceof UsageError) {
     console.error(err.message);
     console.error(USAGE);
+    process.exit(2);
+  }
+  // Reusing a job id that already has state is a usage problem (pick a new
+  // --job), not a job that ran and failed.
+  if (err?.code === 'JOB_EXISTS') {
+    if (process.argv.includes('--json')) console.log(JSON.stringify({ ok: false, code: err.code, message: err.message }));
+    else console.error(err.message);
     process.exit(2);
   }
   if (err instanceof ConfigError) {

@@ -65,8 +65,8 @@ tmf config validate
 ```
 
 Validation is exhaustive: you get one line per problem with the exact field
-path (`train.mode`, `data.datasets[1].file`, …) rather than one error at a
-time. The accepted `train.mode` values are constrained to what the selected
+path (`mode`, `data.datasets[1].path`, …) rather than one error at a
+time. The accepted `mode` values are constrained to what the selected
 backend actually supports (`lora`, `pretrain`, `full-finetune`), so an
 impossible run fails here instead of halfway through training.
 
@@ -331,9 +331,9 @@ keeps its own copy of the report, so deletion is not a recall.
 | `tmf doctor` exits 1 with `node-version` | Node is older than 20; upgrade. |
 | `tmf doctor` exits 1 with `trainer-backend` | No backend is usable here; `tmf backends` shows why. |
 | `tmf init` exits 1 | A config already exists; edit it or pick another directory. |
-| `tmf config validate` lists dataset problems | A `data.datasets[].file` path is missing — `tmf synth` regenerates the corpus. |
+| `tmf config validate` lists dataset problems | A `data.datasets[].path` file is missing — `tmf synth` regenerates the corpus — or a dataset key, `format` or `classification` is not one of the allowed values. |
 | `tmf status <id>` exits 1 | No job with that id in this project directory. |
-| Exit code 2 from any command | Usage error (unknown command or flag); `tmf help` lists the surface. |
+| Exit code 2 from any command | Usage error (unknown command or flag, or `--no-resume` on a job id that already has state); `tmf help` lists the surface. |
 
 ## What is *not* in scope here
 

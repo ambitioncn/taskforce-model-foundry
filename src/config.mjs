@@ -10,6 +10,7 @@ import path from 'node:path';
 import { readJson, exists } from './core/fsx.mjs';
 import { COMPARATORS } from './eval/gates.mjs';
 import { ALLOWED_CLASSIFICATIONS } from './data/provenance.mjs';
+import { DATASET_FORMATS } from './data/ingest.mjs';
 
 export const CONFIG_FORMAT = 'tmf-config-v1';
 export const DEFAULT_CONFIG_FILES = ['tmf.config.json', '.tmfrc.json'];
@@ -105,6 +106,9 @@ function validateDatasets(errors, raw) {
     const out = { name, path: file };
     for (const key of DATASET_STRING_KEYS) {
       if (entry[key] !== undefined) out[key] = requireString(errors, `${at}.${key}`, entry[key], null);
+    }
+    if (out.format && !DATASET_FORMATS.includes(out.format)) {
+      errors.add(`${at}.format`, `must be one of ${DATASET_FORMATS.join(', ')}`);
     }
     if (out.classification && !ALLOWED_CLASSIFICATIONS.includes(out.classification)) {
       errors.add(`${at}.classification`, `must be one of ${ALLOWED_CLASSIFICATIONS.join(', ')}`);

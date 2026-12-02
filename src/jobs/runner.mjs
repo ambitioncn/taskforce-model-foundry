@@ -7,6 +7,8 @@
 // hard budget caps, and replay that does not redo completed side effects.
 
 import path from 'node:path';
+import os from 'node:os';
+import { mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { appendJsonl, ensureDir, readJsonIfExists, readJsonl, writeJson } from '../core/fsx.mjs';
 import { sha256Json } from '../core/hash.mjs';
 import { redactPii } from '../data/pii.mjs';
@@ -199,7 +201,64 @@ export async function readAuditLog(root, jobId) {
 // A job is a declarative list of named steps. Each step's recorded output is the
 // resume unit: on replay a step whose record already exists is skipped and its
 // stored output is reused, so completed side effects are never repeated.
-export async function runJob({
+// One process runs a job at a time. A second runner on the same job id (a
+// foreground train beside a background worker, two campaigns) would otherwise
+// resume the same "running" state, train into the same directory and race on
+// state.json. The lock is a directory (atomic mkdir) naming its owner; a lock
+// whose owning process on this host is gone is stale and is taken over.
+async function acquireJobLock(dir, jobId) {
+  const lockDir = path.join(dir, 'run.lock');
+  const ownerFile = path.join(lockDir, 'owner.json');
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await mkdir(lockDir);
+      await writeFile(ownerFile, JSON.stringify({ pid: process.pid, host: os.hostname(), acquiredAt: new Date().toISOString() }));
+      return async () => { await rm(lockDir, { recursive: true, force: true }); };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      let owner = null;
+      try { owner = JSON.parse(await readFile(ownerFile, 'utf8')); } catch { owner = null; }
+      if (owner && owner.host === os.hostname() && !processAlive(owner.pid)) {
+        await rm(lockDir, { recursive: true, force: true });
+        continue;
+      }
+      const error = new Error(`job ${jobId} is already being run by ${owner ? `pid ${owner.pid} on ${owner.host}` : 'another process'}`);
+      error.code = 'JOB_LOCKED';
+      throw error;
+    }
+  }
+  const error = new Error(`job ${jobId} lock could not be acquired`);
+  error.code = 'JOB_LOCKED';
+  throw error;
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code !== 'ESRCH';
+  }
+}
+
+export async function runJob(options = {}) {
+  const { jobId, kind, root, steps } = options;
+  if (!jobId) throw new Error('runJob requires jobId');
+  if (!kind) throw new Error('runJob requires kind');
+  if (!root) throw new Error('runJob requires root');
+  if (!Array.isArray(steps) || steps.length === 0) throw new Error('runJob requires at least one step');
+  const dir = assertJobIdConfined(root, jobId);
+  await ensureDir(dir);
+  const release = await acquireJobLock(dir, jobId);
+  try {
+    return await runJobUnlocked(options);
+  } finally {
+    await release();
+  }
+}
+
+async function runJobUnlocked({
   jobId,
   kind,
   root,
@@ -295,10 +354,14 @@ export async function runJob({
 
   // Every state write goes through one queue: a heartbeat can never land
   // after (and overwrite) a newer transition, nor race it on the temp file.
+  // A failed write rejects only its own caller: the queue continues from a
+  // settled promise, so one transient error (EMFILE, ENOSPC) cannot fail every
+  // later transition and leave the job stuck in "running".
   let writes = Promise.resolve();
   const writeState = (snapshot) => {
-    writes = writes.then(() => writeJson(paths.state, snapshot));
-    return writes;
+    const next = writes.catch(() => {}).then(() => writeJson(paths.state, snapshot));
+    writes = next;
+    return next;
   };
 
   const persist = async (nextState, extra = {}) => {
@@ -364,7 +427,14 @@ export async function runJob({
     const beat = heartbeatMs > 0 ? setInterval(heartbeat, heartbeatMs) : null;
     beat?.unref?.();
     try {
-      output = await step.run({ input, outputs, signal, audit, budget: jobBudget });
+      // persistBudget lets a step make a usage change durable immediately
+      // (before it records that the change happened), instead of waiting for
+      // the next heartbeat or transition.
+      const persistBudget = async () => {
+        state = { ...state, budget: jobBudget.snapshot(now()), updatedAt: new Date(now()).toISOString() };
+        await writeState(state);
+      };
+      output = await step.run({ input, outputs, signal, audit, budget: jobBudget, persistBudget });
     } catch (error) {
       if (beat) clearInterval(beat);
       if (error instanceof JobCancelledError || signal?.aborted) {

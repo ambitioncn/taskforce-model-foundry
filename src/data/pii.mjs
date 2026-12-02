@@ -33,12 +33,25 @@ function cnIdChecksum(id) {
 
 export const PII_RULES = [
   {
+    kind: 'credential',
+    severity: 'critical',
+    placeholder: '$1=[REDACTED:CREDENTIAL]',
+    // Runs first, on raw text, so it consumes the whole value: run after the
+    // email or provider-key rules it saw "[REDACTED:…]" at the start of a value
+    // and left the rest (e.g. ":Hunter2Tail") in plain text. The lookahead only
+    // keeps already-redacted input such as "password=[REDACTED:CREDENTIAL]"
+    // from being counted again.
+    pattern: /\b(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[=:]\s*["']?(?!\[REDACTED:)[^\s"',;]{6,}["']?/gi,
+    replace: (match, name) => `${name}=[REDACTED:CREDENTIAL]`,
+  },
+  {
     kind: 'email',
     severity: 'high',
     placeholder: '[REDACTED:EMAIL]',
-    // Bounded parts (RFC 5321 lengths) keep the scan linear: unbounded `+`
-    // runs made an adversarial "a.a.a…" string take seconds per record.
-    pattern: /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b/g,
+    // A match may only start where a local-part run starts (lookbehind, not
+    // \b), which keeps the scan linear on adversarial "a.a.a…" input without
+    // capping the local part: long local parts are still matched in full.
+    pattern: /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b/g,
   },
   {
     kind: 'credential',
@@ -54,15 +67,6 @@ export const PII_RULES = [
     severity: 'critical',
     placeholder: 'Bearer [REDACTED:CREDENTIAL]',
     pattern: /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/g,
-  },
-  {
-    kind: 'credential',
-    severity: 'critical',
-    placeholder: '$1=[REDACTED:CREDENTIAL]',
-    // The value may not start with a redaction placeholder, so a redacted
-    // "password=[REDACTED:CREDENTIAL]" is never matched (and counted) again.
-    pattern: /\b(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[=:]\s*["']?(?!\[REDACTED:)[^\s"',;]{6,}["']?/gi,
-    replace: (match, name) => `${name}=[REDACTED:CREDENTIAL]`,
   },
   {
     kind: 'cn_id',
@@ -190,11 +194,23 @@ export function applyRecordPiiPolicy({ prompt = null, completion = null, text = 
   // already redacted by a field's own findings: e.g. the key tail left in the
   // completion. Two separately redactable items glued together by the join
   // ("a@b.com" + "password: …") are not.
+  // Field findings merged once into sorted, disjoint intervals; each check is
+  // then a single sweep (the per-character scan was quadratic on huge records).
+  const intervals = [];
+  for (const f of [...fieldFindings].sort((a, b) => a.start - b.start)) {
+    const last = intervals[intervals.length - 1];
+    if (last && f.start <= last.end) last.end = Math.max(last.end, f.start + f.length);
+    else intervals.push({ start: f.start, end: f.start + f.length });
+  }
   const covered = (from, to) => {
-    for (let i = from; i < to; i += 1) {
-      if (!fieldFindings.some((f) => f.start <= i && i < f.start + f.length)) return false;
+    let reached = from;
+    for (const span of intervals) {
+      if (span.end <= reached) continue;
+      if (span.start > reached) return false;
+      reached = span.end;
+      if (reached >= to) return true;
     }
-    return true;
+    return reached >= to;
   };
   const boundary = paired
     ? scanPii(`${prompt}${completion}`)

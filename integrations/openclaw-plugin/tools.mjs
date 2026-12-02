@@ -20,7 +20,7 @@ export function toolNameFor(action) {
  */
 export function buildTools(tool, { config = {} } = {}) {
   const adapter = createOpenClawAdapter({
-    baseDir: config.baseDir ?? process.cwd(),
+    baseDir: config.baseDir ?? null, // unset: the client falls back to cwd and guards that fallback
     configFile: config.configFile ?? null,
     allowCompute: config.allowCompute ?? true,
   });

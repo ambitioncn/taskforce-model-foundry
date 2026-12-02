@@ -173,6 +173,9 @@ function trainSpec({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode
       // Hard wall-clock cap (the job's remaining budget): stop at a step
       // boundary, keep a checkpoint, and fail as budget exceeded.
       hardMaxSeconds: budget.hardMaxSeconds ?? null,
+      // The same cap as an absolute epoch deadline, fixed before the worker
+      // starts: process start and the torch imports count against it.
+      hardDeadlineAt: budget.hardMaxSeconds == null ? null : Date.now() / 1000 + budget.hardMaxSeconds,
       checkpointEvery: budget.checkpointEvery ?? 0,
     },
     ...limits,
@@ -189,6 +192,13 @@ export function failureCode(result, stderr = '', memoryBound = false) {
   if (memoryBound) return 'BACKEND_MEMORY_LIMIT';
   if (result.signal === 'SIGKILL') return 'BACKEND_RESOURCE_LIMIT';
   return 'BACKEND_FAILED';
+}
+
+// A kill timer derived from the job's remaining wall clock (hardMaxSeconds)
+// firing is the job budget running out, not a backend timeout.
+export function timeoutCodeFor(code, budget = {}) {
+  const hardIsBinding = budget.hardMaxSeconds != null && (budget.maxSeconds == null || budget.hardMaxSeconds <= budget.maxSeconds);
+  return code === 'BACKEND_TIMEOUT' && hardIsBinding ? 'BACKEND_TIME_BUDGET' : code;
 }
 
 // Wall-clock kill for a training worker: none unless a time budget was set,
@@ -212,7 +222,7 @@ export async function runBinding(spec) {
     outDir, resumeFrom, examplesFile, op, attemptId, maxMemoryMb, maxCpuSeconds, threads,
     budget = {}, ...shape
   } = spec;
-  const { maxTokens, hardMaxTokens, maxSeconds, hardMaxSeconds, checkpointEvery, ...trajectory } = budget;
+  const { maxTokens, hardMaxTokens, maxSeconds, hardMaxSeconds, hardDeadlineAt, checkpointEvery, ...trajectory } = budget;
   return sha256Json({ format: 'tmf-hf-run-binding-v1', ...shape, budget: trajectory, examplesSha256: await sha256File(examplesFile) });
 }
 
@@ -595,6 +605,7 @@ const backend = {
     try {
       ran = await runOp('train', spec, { outDir, timeoutMs, signal });
     } catch (err) {
+      if (err?.code) err.code = timeoutCodeFor(err.code, budget);
       // Lets the caller find this attempt's committed-token sidecar.
       err.attemptId = attemptId;
       err.progressFile = path.join(outDir, 'train-progress.json');

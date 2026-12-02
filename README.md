@@ -143,8 +143,18 @@ After a hard-killed attempt, tokens spent since the last durable training-step
 receipt cannot be reconstructed and must not be reported as a verified
 cumulative total. `hf-peft` takes its step count from `trainBudget.maxSteps`,
 then `hyper.steps` (20 if neither is set), honours the job `seed`, trains
-plain-text records on every position, and only kills its worker on wall clock
-when `trainBudget.maxSeconds` is set.
+plain-text records on every position (rows whose prompt leaves no supervised
+token are skipped and counted), and only kills its worker on wall clock when
+`trainBudget.maxSeconds` is set. Across cancel and resume, `hf-peft` keeps its
+token accounting: each checkpoint stores the tokens its weights were trained
+on, so `trainBudget.maxTokens` bounds the whole run (`runTokensSeen`), and an
+attempt that stops without a result is charged the tokens it committed (from
+`train-progress.json`), so a resume never gets a fresh job token budget. The
+job's remaining `maxWallClockMs` is passed to the worker as a hard limit: it
+stops at a step boundary, keeps a checkpoint and fails the job as
+`budget_exceeded`. Re-entering a run whose checkpoint already reached
+`maxSteps` publishes that checkpoint (`stopReason: already_complete`) instead
+of training past it.
 
 Job budgets survive resumes: wall-clock time is cumulative across attempts,
 and a resume may tighten but never raise or remove a limit recorded by an

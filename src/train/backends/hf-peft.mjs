@@ -142,7 +142,7 @@ export function numericSeed(value) {
   return crypto.createHash('sha256').update(String(value)).digest().readUInt32BE(0) & 0x7fffffff;
 }
 
-function trainSpec({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode, resumeFrom = null, seed = null }) {
+function trainSpec({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode, resumeFrom = null, seed = null, attemptId = null }) {
   const limits = limitsFrom(budget, { ...hyper, maxSeqLen: handle?.modelConfig?.maxSeqLen ?? hyper.maxSeqLen });
   const steps = resolveStepBudget({ budget, hyper });
   return {
@@ -154,6 +154,9 @@ function trainSpec({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode
     examplesFile,
     outDir,
     resumeFrom,
+    // Ties train-progress.json to this attempt, so a job only charges tokens
+    // an attempt really committed (never a stale sidecar of an earlier one).
+    attemptId,
     batchSize: hyper.batchSize ?? 2,
     lr: hyper.lr ?? 1e-3,
     // An explicit hyper.seed wins; otherwise the job seed is honoured.
@@ -167,6 +170,9 @@ function trainSpec({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode
       // Hard cap (e.g. the job's remaining token budget): fail rather than cross it.
       hardMaxTokens: budget.hardMaxTokens ?? null,
       maxSeconds: budget.maxSeconds ?? null,
+      // Hard wall-clock cap (the job's remaining budget): stop at a step
+      // boundary, keep a checkpoint, and fail as budget exceeded.
+      hardMaxSeconds: budget.hardMaxSeconds ?? null,
       checkpointEvery: budget.checkpointEvery ?? 0,
     },
     ...limits,
@@ -178,6 +184,7 @@ function trainSpec({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode
 // as a resource limit.
 export function failureCode(result, stderr = '', memoryBound = false) {
   if (/TMF_TRAIN_TOKEN_BUDGET_EXCEEDED/.test(stderr)) return 'BACKEND_TOKEN_BUDGET';
+  if (/TMF_TRAIN_TIME_BUDGET_EXCEEDED/.test(stderr)) return 'BACKEND_TIME_BUDGET';
   if (result.timedOut) return 'BACKEND_TIMEOUT';
   if (memoryBound) return 'BACKEND_MEMORY_LIMIT';
   if (result.signal === 'SIGKILL') return 'BACKEND_RESOURCE_LIMIT';
@@ -187,7 +194,8 @@ export function failureCode(result, stderr = '', memoryBound = false) {
 // Wall-clock kill for a training worker: none unless a time budget was set,
 // plus a grace period for the cooperative in-worker stop and adapter save.
 export function trainTimeoutMs(budget = {}) {
-  return budget.maxSeconds == null ? null : (budget.maxSeconds + 120) * 1000;
+  const limits = [budget.maxSeconds, budget.hardMaxSeconds].filter((value) => value != null);
+  return limits.length === 0 ? null : (Math.min(...limits) + 120) * 1000;
 }
 
 const BINDING_FILE = 'run-binding.json';
@@ -196,11 +204,15 @@ const BINDING_FILE = 'run-binding.json';
 // content of the examples. A checkpoint is only resumed by the run it belongs
 // to, so a different run sharing an outDir cannot continue foreign weights.
 export async function runBinding(spec) {
-  const { outDir, resumeFrom, examplesFile, op, budget = {}, ...shape } = spec;
-  // Stop conditions (token caps, wall clock, checkpoint cadence) do not change
-  // the training trajectory, and a resume may legitimately tighten them; only
+  // Stop conditions (token caps, wall clock, checkpoint cadence), resource
+  // bounds (memory, CPU seconds, threads) and per-attempt ids do not change
+  // the training trajectory, and a resume may legitimately change them; only
   // what shapes the weights (incl. maxSteps, which drives the LR schedule) binds.
-  const { maxTokens, hardMaxTokens, maxSeconds, checkpointEvery, ...trajectory } = budget;
+  const {
+    outDir, resumeFrom, examplesFile, op, attemptId, maxMemoryMb, maxCpuSeconds, threads,
+    budget = {}, ...shape
+  } = spec;
+  const { maxTokens, hardMaxTokens, maxSeconds, hardMaxSeconds, checkpointEvery, ...trajectory } = budget;
   return sha256Json({ format: 'tmf-hf-run-binding-v1', ...shape, budget: trajectory, examplesSha256: await sha256File(examplesFile) });
 }
 
@@ -524,9 +536,9 @@ const backend = {
   // The spec and command are written to disk even when the backend is
   // unavailable, so the training recipe this backend would run is reviewable
   // without running it.
-  async renderTrainingScript({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode, resumeFrom = null, seed = null }) {
+  async renderTrainingScript({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode, resumeFrom = null, seed = null, attemptId = null }) {
     await ensureDir(outDir);
-    const spec = trainSpec({ handle, examplesFile, hyper, budget, outDir, mode, resumeFrom, seed });
+    const spec = trainSpec({ handle, examplesFile, hyper, budget, outDir, mode, resumeFrom, seed, attemptId });
     const specFile = path.join(outDir, 'hf-peft-train-spec.json');
     await writeFileAtomic(specFile, `${JSON.stringify(spec, null, 2)}\n`);
     const file = path.join(outDir, 'hf-peft-train.sh');
@@ -544,6 +556,7 @@ const backend = {
     seed = null,
     resume = null,
     signal = null,
+    attemptId = crypto.randomUUID(),
     outDir = path.join(process.cwd(), '.tmf-run', 'hf-peft'),
   } = {}) {
     const probe = await backend.probe();
@@ -565,7 +578,7 @@ const backend = {
       resume = await bindResumeCheckpoint(outDir, binding);
     }
     const rendered = await backend.renderTrainingScript({
-      handle, examplesFile: trainFile, hyper, budget, outDir, mode, resumeFrom: resume, seed,
+      handle, examplesFile: trainFile, hyper, budget, outDir, mode, resumeFrom: resume, seed, attemptId,
     });
     if (!probe.available) {
       const err = unavailable('train', probe);
@@ -578,8 +591,18 @@ const backend = {
     // No wall-clock kill unless a time budget was set; the grace period lets
     // the cooperative in-worker stop and the adapter save finish first.
     const timeoutMs = trainTimeoutMs(budget);
-    const { payload, specFile } = await runOp('train', spec, { outDir, timeoutMs, signal });
+    let ran;
+    try {
+      ran = await runOp('train', spec, { outDir, timeoutMs, signal });
+    } catch (err) {
+      // Lets the caller find this attempt's committed-token sidecar.
+      err.attemptId = attemptId;
+      err.progressFile = path.join(outDir, 'train-progress.json');
+      throw err;
+    }
+    const { payload, specFile } = ran;
     return {
+      attemptId,
       metrics: payload.metrics,
       history: payload.history,
       stopReason: payload.metrics.stopReason,

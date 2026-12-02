@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import backend, { trainTimeoutMs, failureCode, bindResumeCheckpoint, runBinding } from '../src/train/backends/hf-peft.mjs';
 
@@ -308,8 +309,125 @@ test('the hf-peft run binding ignores stop conditions so a tightened resume keep
     lr: 0.001, seed: 1, budget: { maxSteps: 10, maxTokens: 1000, hardMaxTokens: 5000, maxSeconds: 60, checkpointEvery: 2, ...budget }, ...extra });
   const base = await runBinding(spec({}));
   assert.equal(await runBinding(spec({ maxTokens: 10, hardMaxTokens: 20, maxSeconds: 5, checkpointEvery: 1 })), base);
+  // Resource bounds and per-attempt ids are not part of the trajectory either.
+  assert.equal(await runBinding(spec({ hardMaxSeconds: 3 }, { maxMemoryMb: 8192, maxCpuSeconds: 60, threads: 4, attemptId: 'other' })), base);
   assert.notEqual(await runBinding(spec({ maxSteps: 11 })), base, 'maxSteps drives the LR schedule');
   assert.notEqual(await runBinding(spec({}, { lr: 0.002 })), base);
   fs.writeFileSync(examplesFile, '{"prompt":"a","completion":"c"}\n');
   assert.notEqual(await runBinding(spec({})), base, 'different data is a different run');
+});
+
+// ---- Round-2 review: resume accounting, finished reruns, wall clock ------
+
+const sameRows = (count) => {
+  const row = JSON.parse(fs.readFileSync(examplesFile, 'utf8').split('\n')[0]);
+  return Array.from({ length: count }, () => row);
+};
+const sha = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+
+test('hf-peft per-run token cap counts tokens already in a resumed checkpoint', { skip }, async () => {
+  const base = await backend.createModel({ modelId, outDir: runDir });
+  const dir = await freshDir('soft-cap-resume');
+  const examples = sameRows(8);
+  const probeRun = await backend.train({
+    handle: base, examples, mode: 'lora', outDir: await freshDir('soft-cap-probe'), hyper: tokenHyper, budget: { ...tokenBudget },
+  });
+  const perRow = probeRun.metrics.tokensSeen;
+  const run = (extra, resume = null) => backend.train({
+    handle: base, examples, mode: 'lora', outDir: dir, resume, hyper: tokenHyper,
+    budget: { ...tokenBudget, maxSteps: 6, checkpointEvery: 1, ...extra },
+  });
+  // First attempt stops at its per-run cap after 3 steps (checkpoint-3).
+  const first = await run({ maxTokens: 3 * perRow });
+  assert.equal(first.stopReason, 'max_tokens');
+  assert.equal(first.metrics.totalSteps, 3);
+  assert.equal(first.metrics.runTokensSeen, 3 * perRow);
+  // Resuming under a 4-row cap may train exactly one more step, not three.
+  const resumed = await run({ maxTokens: 4 * perRow }, path.join(dir, 'checkpoint-3'));
+  assert.equal(resumed.metrics.startStep, 3);
+  assert.equal(resumed.metrics.steps, 1);
+  assert.equal(resumed.metrics.tokensSeen, perRow, 'tokens of this attempt');
+  assert.equal(resumed.metrics.runTokensSeen, 4 * perRow, 'tokens the weights were trained on');
+  // At the same cap again, nothing is left: no step, and no displacement
+  // measured from a fresh adapter init.
+  const idle = await run({ maxTokens: 4 * perRow }, path.join(dir, 'checkpoint-4'));
+  assert.equal(idle.metrics.steps, 0);
+  assert.equal(idle.metrics.parameterL2Delta, 0, 'delta is measured after the checkpoint is loaded');
+});
+
+test('hf-peft does not train past maxSteps when a finished run is re-entered', { skip }, async () => {
+  const base = await backend.createModel({ modelId, outDir: runDir });
+  const dir = await freshDir('finished-rerun');
+  const args = { handle: base, examples: sameRows(6), mode: 'lora', outDir: dir, hyper: tokenHyper, budget: { ...tokenBudget, maxSteps: 2, checkpointEvery: 2 } };
+  const first = await backend.train(args);
+  assert.equal(first.metrics.totalSteps, 2);
+  const again = await backend.train(args); // auto-resumes this run's checkpoint-2
+  assert.equal(again.stopReason, 'already_complete');
+  assert.equal(again.metrics.steps, 0);
+  assert.equal(again.metrics.tokensSeen, 0);
+  assert.equal(again.metrics.totalSteps, 2);
+  assert.ok(!fs.existsSync(path.join(dir, 'checkpoint-3')), 'no step past maxSteps');
+  assert.equal(sha(path.join(again.handle.adapterDir, 'adapter_model.safetensors')),
+    sha(path.join(dir, 'checkpoint-2', 'adapter_model.safetensors')), 'the finished checkpoint is published unchanged');
+});
+
+test('hf-peft stops at the job wall-clock hard limit, keeps a checkpoint and records its tokens', { skip }, async () => {
+  const base = await backend.createModel({ modelId, outDir: runDir });
+  const dir = await freshDir('hard-time');
+  await assert.rejects(
+    () => backend.train({ handle: base, examples: sameRows(6), mode: 'lora', outDir: dir, hyper: tokenHyper,
+      budget: { ...tokenBudget, maxSteps: 50, checkpointEvery: 100, hardMaxSeconds: 0 } }),
+    (err) => {
+      assert.equal(err.code, 'BACKEND_TIME_BUDGET');
+      const progress = JSON.parse(fs.readFileSync(err.progressFile, 'utf8'));
+      assert.equal(progress.attemptId, err.attemptId);
+      assert.ok(progress.attemptTokensSeen > 0, 'committed tokens are on disk for the job to charge');
+      return true;
+    },
+  );
+  assert.ok(fs.existsSync(path.join(dir, 'checkpoint-1')), 'progress up to the stop is kept as a checkpoint');
+});
+
+test('hf-peft skips rows whose prompt leaves no supervised token', { skip }, async () => {
+  const base = await backend.createModel({ modelId, outDir: runDir });
+  const longPrompt = Array.from({ length: 40 }, (_, i) => `word${i}`).join(' ');
+  const trained = await backend.train({
+    handle: base, mode: 'lora', outDir: await freshDir('prompt-only'),
+    examples: [{ prompt: longPrompt, completion: ' end' }, { prompt: 'a', completion: ' b' }],
+    hyper: { ...tokenHyper, maxSeqLen: 8 }, budget: { ...tokenBudget, maxSteps: 4 },
+  });
+  assert.equal(trained.metrics.skippedNoSupervisedTokens, 1);
+  assert.ok(trained.history.every((entry) => entry.loss > 0), JSON.stringify(trained.history));
+});
+
+test('a cancelled hf-peft job attempt is charged the tokens it trained, so resume cannot reset the budget', { skip }, async () => {
+  const { runTrainingJob } = await import('../src/jobs/train.mjs');
+  const { readJobState } = await import('../src/jobs/runner.mjs');
+  const { writeSyntheticCorpus } = await import('../src/data/synth.mjs');
+  const root = path.join(runDir, 'job-cancel-tokens');
+  await fs.promises.rm(root, { recursive: true, force: true });
+  const corpus = await writeSyntheticCorpus(path.join(root, 'corpus'), { taskCount: 60, pretrainCount: 0, seed: 'hf-cancel' });
+  const job = {
+    root, backend, datasets: corpus.datasets.filter((d) => d.name !== 'pretrain'), jobId: 'hf-cancel',
+    modelConfig: { modelId }, hyper: tokenHyper, maxSeqLen: 64,
+    trainBudget: { maxSteps: 40, checkpointEvery: 2, maxMemoryMb: 65536, threads: 1 },
+    budget: { maxTokens: 1000000 },
+  };
+  const controller = new AbortController();
+  const checkpoint = path.join(root, 'hf-cancel', 'model', 'checkpoint-4');
+  const watcher = setInterval(() => { if (fs.existsSync(path.join(checkpoint, 'trainer_state.json'))) controller.abort('pause'); }, 20);
+  await assert.rejects(() => runTrainingJob({ ...job, signal: controller.signal }));
+  clearInterval(watcher);
+  const cancelled = await readJobState(root, 'hf-cancel');
+  assert.equal(cancelled.state, 'cancelled');
+  const progress = JSON.parse(fs.readFileSync(path.join(root, 'hf-cancel', 'model', 'train-progress.json'), 'utf8'));
+  assert.ok(progress.attemptTokensSeen > 0);
+  assert.equal(cancelled.budget.usage.tokens, progress.attemptTokensSeen, 'the unfinished attempt is charged');
+  const resumed = await runTrainingJob({ ...job, resumeCancelled: true });
+  assert.equal(resumed.state, 'succeeded');
+  const metrics = resumed.result.train.metrics;
+  assert.ok(metrics.startStep >= 4, 'resumed from the checkpoint');
+  assert.equal(resumed.budget.usage.tokens, progress.attemptTokensSeen + metrics.tokensSeen,
+    'job usage covers both attempts');
+  assert.ok(resumed.budget.usage.tokens >= metrics.runTokensSeen, 'every token in the weights was charged');
 });

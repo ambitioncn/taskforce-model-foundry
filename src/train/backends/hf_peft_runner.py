@@ -32,21 +32,125 @@ def emit(payload):
     sys.stdout.flush()
 
 
-def write_training_progress(out_dir, step, max_steps, checkpoint_step=0):
-    """Publish small, atomic progress independent of buffered trainer stdout."""
+def write_json_atomic(target, payload):
+    temporary = f"{target}.tmp-{os.getpid()}-{time.time_ns()}"
+    with open(temporary, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(temporary, target)
+
+
+def write_training_progress(out_dir, step, max_steps, checkpoint_step=0, attempt_id=None, tokens=None):
+    """Publish small, atomic progress independent of buffered trainer stdout.
+
+    `attemptTokensSeen` is the input-token count of optimizer steps this
+    attempt has applied. The job charges it when the attempt does not finish
+    (cancel, kill, budget stop), so cancel+resume cannot reset the budget.
+    """
     payload = {
         "format": "tmf-train-progress-v1",
+        "attemptId": attempt_id,
         "step": int(step),
         "maxSteps": int(max_steps),
         "checkpointStep": int(checkpoint_step),
         "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    target = os.path.join(out_dir, "train-progress.json")
-    temporary = f"{target}.tmp-{os.getpid()}-{time.time_ns()}"
-    with open(temporary, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh)
-        fh.write("\n")
-    os.replace(temporary, target)
+    if tokens is not None:
+        payload["attemptTokensSeen"] = int(tokens["input"])
+        payload["attemptSupervisedTokensSeen"] = int(tokens["supervised"])
+    write_json_atomic(os.path.join(out_dir, "train-progress.json"), payload)
+
+
+# Cumulative committed tokens are stored next to each Trainer checkpoint, so a
+# resumed run checks its per-run token cap against everything the weights in
+# that checkpoint were trained on, not just this attempt.
+CHECKPOINT_TOKENS_FILE = "tmf_tokens.json"
+
+
+def read_checkpoint_tokens(checkpoint_dir):
+    try:
+        with open(os.path.join(checkpoint_dir, CHECKPOINT_TOKENS_FILE), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return {"input": int(data.get("input", 0)), "supervised": int(data.get("supervised", 0))}
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def checkpoint_global_step(checkpoint_dir):
+    try:
+        with open(os.path.join(checkpoint_dir, "trainer_state.json"), encoding="utf-8") as fh:
+            return int(json.load(fh).get("global_step", 0))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+# Trainer bookkeeping inside a checkpoint, as opposed to the model/adapter
+# save_pretrained output. Reusing a finished checkpoint copies everything else.
+TRAINER_STATE_FILES = {
+    "optimizer.pt", "scheduler.pt", "scaler.pt", "trainer_state.json", "training_args.bin", CHECKPOINT_TOKENS_FILE,
+}
+
+
+def reuse_finished_checkpoint(spec, checkpoint_dir, global_step, max_steps):
+    """A run whose newest checkpoint already reached maxSteps is complete.
+
+    Re-entering trainer.train() would run one more step past maxSteps (and
+    charge its tokens), so the checkpoint's weights are published as the
+    adapter directory instead, with no training in this attempt.
+    """
+    import shutil
+
+    out_dir = spec["outDir"]
+    adapter_dir = os.path.join(out_dir, "adapter")
+    if os.path.isdir(adapter_dir):
+        shutil.rmtree(adapter_dir)
+    os.makedirs(adapter_dir)
+    for name in sorted(os.listdir(checkpoint_dir)):
+        source = os.path.join(checkpoint_dir, name)
+        if name in TRAINER_STATE_FILES or name.startswith("rng_state") or not os.path.isfile(source):
+            continue
+        shutil.copy2(source, os.path.join(adapter_dir, name))
+    tokens = read_checkpoint_tokens(checkpoint_dir) or {"input": 0, "supervised": 0}
+    write_training_progress(out_dir, global_step, max_steps, global_step, spec.get("attemptId"), {"input": 0, "supervised": 0})
+    checkpoints = sorted(
+        os.path.join(out_dir, d) for d in os.listdir(out_dir) if d.startswith("checkpoint-")
+    )
+    metrics = {
+        "backend": "hf-peft",
+        "device": None,
+        "peakCudaAllocatedMb": None,
+        "mode": spec.get("mode", "lora"),
+        "resumedFrom": checkpoint_dir,
+        "steps": 0,
+        "startStep": global_step,
+        "totalSteps": global_step,
+        "firstLoss": None,
+        "finalLoss": None,
+        "bestLoss": None,
+        "trainLossMean": None,
+        "trainableParams": None,
+        "parameterL2Delta": 0.0,
+        "tokensSeen": 0,
+        "supervisedTokensSeen": 0,
+        "runTokensSeen": tokens["input"],
+        "skippedNoSupervisedTokens": 0,
+        "datasetTokens": None,
+        "wallClockSeconds": 0.0,
+        "peakRssMb": peak_rss_mb(),
+        "stepBudget": int(max_steps),
+        "stopReason": "already_complete",
+        "unsupportedTrainerArgs": [],
+    }
+    emit({
+        "op": "train",
+        "metrics": metrics,
+        "history": [],
+        "adapterDir": adapter_dir,
+        "checkpoints": checkpoints,
+        "limits": spec.get("_appliedLimits"),
+    })
 
 
 def apply_limits(spec):
@@ -205,6 +309,15 @@ def l2_delta(before, after, torch):
 
 
 def op_train(spec):
+    budget = spec.get("budget") or {}
+    max_steps = int(budget.get("maxSteps", 20))
+    resume = spec.get("resumeFrom")
+    if resume:
+        finished_at = checkpoint_global_step(resume)
+        if finished_at is not None and finished_at >= max_steps:
+            reuse_finished_checkpoint(spec, resume, finished_at, max_steps)
+            return
+
     import torch
     from datasets import Dataset
     from transformers import (
@@ -224,29 +337,52 @@ def op_train(spec):
     if not rows:
         raise ValueError("training needs at least one example")
     max_len = int(spec.get("maxSeqLen", 128))
-    ds = Dataset.from_list([encode_row(tok, r, max_len) for r in rows])
+    encoded = [encode_row(tok, r, max_len) for r in rows]
+    # A prompt that fills max_len leaves no supervised label. Such a row would
+    # still spend tokens and move AdamW momentum while logging loss 0, so it is
+    # skipped and counted, as dataset.mjs does for the builtin backend.
+    supervised_rows = [e for e in encoded if any(label != -100 for label in e["labels"])]
+    skipped_no_label = len(encoded) - len(supervised_rows)
+    if not supervised_rows:
+        raise ValueError("no training example has a supervised token after truncation (prompt fills maxSeqLen)")
+    ds = Dataset.from_list(supervised_rows)
 
-    budget = spec.get("budget") or {}
     max_seconds = budget.get("maxSeconds")
     stop_state = {"reason": None}
 
     out_dir = spec["outDir"]
     os.makedirs(out_dir, exist_ok=True)
-    max_steps = int(budget.get("maxSteps", 20))
-    resume = spec.get("resumeFrom")
     checkpoint_step = int(os.path.basename(resume).removeprefix("checkpoint-")) if resume else 0
     start_step = checkpoint_step
+    attempt_id = spec.get("attemptId")
+    # Tokens already in the resumed checkpoint's weights (0 for a fresh run).
+    prior_tokens = (read_checkpoint_tokens(resume) if resume else None) or {"input": 0, "supervised": 0}
+    hard_max_seconds = budget.get("hardMaxSeconds")
 
     class BudgetCallback(TrainerCallback):
         """Cooperative stop: checked between steps, never mid-kernel."""
+
+        def on_train_begin(self, args, state, control, **kwargs):
+            # Runs after a resumed checkpoint's weights are loaded, so the
+            # displacement measures this attempt only.
+            snapshots["before"] = trainable_snapshot(model, torch)
+            return control
 
         def on_step_end(self, args, state, control, **kwargs):
             # Micro-batches of a completed optimizer step are now in the weights.
             token_counts["input"] += token_counts["pendingInput"]
             token_counts["supervised"] += token_counts["pendingSupervised"]
             token_counts["pendingInput"] = token_counts["pendingSupervised"] = 0
-            write_training_progress(out_dir, state.global_step, max_steps, checkpoint_step)
-            if max_seconds and (time.time() - started) > float(max_seconds):
+            write_training_progress(out_dir, state.global_step, max_steps, checkpoint_step, attempt_id, token_counts)
+            elapsed = time.time() - started
+            if hard_max_seconds is not None and elapsed > float(hard_max_seconds):
+                # The job's wall-clock budget is spent: stop at this step
+                # boundary, keep the progress as a checkpoint, then fail.
+                stop_state["reason"] = "hard_time_budget"
+                control.should_training_stop = True
+                if save_steps > 0:
+                    control.should_save = True
+            elif max_seconds and elapsed > float(max_seconds):
                 stop_state["reason"] = "time_budget"
                 control.should_training_stop = True
             return control
@@ -254,7 +390,14 @@ def op_train(spec):
         def on_save(self, args, state, control, **kwargs):
             nonlocal checkpoint_step
             checkpoint_step = int(state.global_step)
-            write_training_progress(out_dir, state.global_step, max_steps, checkpoint_step)
+            checkpoint_dir = os.path.join(args.output_dir, f"checkpoint-{checkpoint_step}")
+            if os.path.isdir(checkpoint_dir):
+                write_json_atomic(os.path.join(checkpoint_dir, CHECKPOINT_TOKENS_FILE), {
+                    "input": prior_tokens["input"] + token_counts["input"],
+                    "supervised": prior_tokens["supervised"] + token_counts["supervised"],
+                    "globalStep": checkpoint_step,
+                })
+            write_training_progress(out_dir, state.global_step, max_steps, checkpoint_step, attempt_id, token_counts)
             return control
 
     save_steps = int(budget.get("checkpointEvery", 0) or 0)
@@ -315,9 +458,12 @@ def op_train(spec):
         def training_step(self, model, inputs, *args, **kwargs):
             batch_tokens = int(inputs["attention_mask"].sum())
             would_use = token_counts["input"] + token_counts["pendingInput"] + batch_tokens
+            # The hard cap is the job's remaining budget, which already excludes
+            # earlier attempts (the job charges them), so it bounds this attempt.
             if hard_cap is not None and would_use > int(hard_cap):
                 raise RuntimeError("TMF_TRAIN_TOKEN_BUDGET_EXCEEDED: next batch would exceed the job token budget")
-            if soft_cap is not None and would_use > int(soft_cap):
+            # The soft cap bounds the run: tokens already in the resumed weights count.
+            if soft_cap is not None and prior_tokens["input"] + would_use > int(soft_cap):
                 raise TokenBudgetStop()
             token_counts["pendingInput"] += batch_tokens
             token_counts["pendingSupervised"] += int((inputs["labels"] != -100).sum())
@@ -325,7 +471,7 @@ def op_train(spec):
 
     trainer = BudgetedTrainer(model=model, args=args, train_dataset=ds, data_collator=collator, callbacks=[BudgetCallback()])
 
-    before = trainable_snapshot(model, torch)
+    snapshots = {"before": None}
     result = None
     try:
         result = trainer.train(resume_from_checkpoint=resume if resume else None)
@@ -335,6 +481,10 @@ def op_train(spec):
         # of the last completed step.
         stop_state["reason"] = "max_tokens"
     after = trainable_snapshot(model, torch)
+    before = snapshots["before"] if snapshots["before"] is not None else after
+    if stop_state["reason"] == "hard_time_budget":
+        write_training_progress(out_dir, trainer.state.global_step, max_steps, checkpoint_step, attempt_id, token_counts)
+        raise RuntimeError("TMF_TRAIN_TIME_BUDGET_EXCEEDED: the job wall-clock budget was spent during training")
 
     # log_history is restored from a resumed checkpoint; this attempt's work is
     # only what came after the step it resumed from.
@@ -369,6 +519,9 @@ def op_train(spec):
         # attempt (not whole-dataset size, not prefetched batches).
         "tokensSeen": token_counts["input"],
         "supervisedTokensSeen": token_counts["supervised"],
+        # Tokens the returned weights were trained on across resumed attempts.
+        "runTokensSeen": prior_tokens["input"] + token_counts["input"],
+        "skippedNoSupervisedTokens": skipped_no_label,
         "datasetTokens": int(sum(len(r["input_ids"]) for r in ds)),
         "wallClockSeconds": round(time.time() - started, 3),
         "peakRssMb": peak_rss_mb(),

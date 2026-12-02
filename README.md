@@ -212,6 +212,13 @@ validate`, when CI must fail on a bad config.
 
 ## Scope and authority
 
+Sensitive-data handling in the data pipeline is pattern-based: it redacts,
+drops or fails on the formats its rules know (emails, phone numbers, card and
+ID numbers, provider keys and tokens, `key=value` credentials, private-key
+blocks, IP addresses). It is a safety net, not a guarantee: formats it has no
+rule for pass through. Review and classify real data before training on it;
+`classification: restricted` keeps a dataset out of training altogether.
+
 Synthetic data and local CPU training are the default. Real private company
 data, paid training runs, production changes and publishing are each separately
 authorized operations and are never performed implicitly.

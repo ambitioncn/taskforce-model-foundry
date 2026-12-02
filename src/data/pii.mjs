@@ -31,6 +31,12 @@ function cnIdChecksum(id) {
   return checks[sum % 11] === id[17].toUpperCase();
 }
 
+const CREDENTIAL_KEY = /(?:^|[_-])(?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)(?:$|[_-])|[_-]token$/i;
+function isCredentialKey(key = '', separator = '') {
+  if (/^token$/i.test(key)) return /=/.test(separator); // bare "token" only as an assignment
+  return CREDENTIAL_KEY.test(key) || /^(password|passwd|secret|apikey)$/i.test(key);
+}
+
 export const PII_RULES = [
   {
     kind: 'credential',
@@ -42,8 +48,15 @@ export const PII_RULES = [
     // "password=[REDACTED:CREDENTIAL]" from being counted again.
     // A quoted value may contain spaces (a passphrase); an unquoted one runs to
     // whitespace, a quote or ";" (commas included, so "ab,cdefgh" is caught).
-    pattern: /\b(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[=:]\s*(?:"(?!\[REDACTED:)[^"\n]{6,}"|'(?!\[REDACTED:)[^'\n]{6,}'|(?!\[REDACTED:)[^\s"';]{6,})/gi,
-    replace: (match, name) => `${name}=[REDACTED:CREDENTIAL]`,
+    // One bounded key run (no nested quantifiers, so the scan stays linear),
+    // optionally quoted as in JSON ("password": "…"); validate() decides
+    // whether the key names a credential, prefixes and suffixes included
+    // (DB_PASSWORD, client_secret, aws_secret_access_key, refresh_token). A
+    // bare "token" only counts in assignment form (token=…), so prose such as
+    // "token: generation" is left alone.
+    pattern: /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{1,64})(["']?\s*[=:])\s*(?:"(?!\[REDACTED:)[^"\n]{6,}"|'(?!\[REDACTED:)[^'\n]{6,}'|(?!\[REDACTED:)[^\s"';]{6,})/gi,
+    validate: (_match, groups) => isCredentialKey(groups[1], groups[2]),
+    replace: (match, key) => `${key}=[REDACTED:CREDENTIAL]`,
   },
   {
     kind: 'email',
@@ -87,7 +100,8 @@ export const PII_RULES = [
     kind: 'phone',
     severity: 'high',
     placeholder: '[REDACTED:PHONE]',
-    pattern: /(?:\+\d{1,3}[\s-]?)?\b1[3-9]\d{9}\b|\+\d{1,3}[\s-]?\d{3}[\s-]?\d{3}[\s-]?\d{4}\b/g,
+    // Includes mainland mobiles written in groups: +86 138 0013 8000.
+    pattern: /(?:\+\d{1,3}[\s-]?)?\b1[3-9]\d{9}\b|\+\d{1,3}[\s-]?\d{3}[\s-]?\d{3}[\s-]?\d{4}\b|(?:\+?86[\s-]?)?\b1[3-9]\d[\s-]\d{4}[\s-]\d{4}\b/g,
   },
   {
     kind: 'phone',
@@ -112,7 +126,9 @@ export const PII_RULES = [
     // Covers PGP ("PRIVATE KEY BLOCK") too. A block without its END line is
     // redacted to the end of the text: a truncated key is still a key, and the
     // `|$` alternative keeps the scan linear (no rescan from every BEGIN).
-    pattern: /-----BEGIN [A-Z ]*PRIVATE KEY[A-Z ]*-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY[A-Z ]*-----|$)/g,
+    // Header labels are bounded ({0,40}): unbounded "[A-Z ]*" runs around
+    // "PRIVATE KEY" made a crafted header quadratic.
+    pattern: /-----BEGIN [A-Z ]{0,40}PRIVATE KEY[A-Z ]{0,40}-----[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY[A-Z ]{0,40}-----|$)/g,
   },
 ];
 
@@ -134,7 +150,7 @@ function rawMatches(value) {
         rule.pattern.lastIndex += 1;
         continue;
       }
-      if (rule.validate && !rule.validate(match[0])) continue;
+      if (rule.validate && !rule.validate(match[0], match)) continue;
       matches.push({ rule, order, start: match.index, end: match.index + match[0].length, match: [...match] });
     }
   });

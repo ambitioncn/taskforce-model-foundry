@@ -387,14 +387,17 @@ test('processes racing to take over one stale lock never run the step together',
   const root = await freshRoot('takeover-race');
   const os = await import('node:os');
   const { spawnSync } = await import('node:child_process');
-  for (let trial = 0; trial < 15; trial += 1) {
+  for (let trial = 0; trial < 20; trial += 1) {
     const job = `t${trial}`;
     const deadPid = spawnSync(process.execPath, ['-e', '0']).pid;
     await fs.mkdir(`${root}/${job}/run.lock`, { recursive: true });
     await fs.writeFile(`${root}/${job}/run.lock/owner.json`, JSON.stringify({ token: 'dead', pid: deadPid, host: os.hostname() }));
-    const results = await Promise.all(Array.from({ length: 4 }, () => runContender([root, job, 'race', 150, 30000])));
+    const results = await Promise.all(Array.from({ length: 8 }, () => runContender([root, job, 'race', 150, 30000])));
     assert.equal(results.filter((r) => r.ok).length, 1, `trial ${trial}: exactly one winner (${JSON.stringify(results)})`);
     for (const r of results.filter((r) => !r.ok)) assert.equal(r.code, 'JOB_LOCKED', `trial ${trial}: ${r.message}`);
+    // Nothing is left behind: no lease, no takeover mutex, no moved-aside copies.
+    const leftovers = (await fs.readdir(`${root}/${job}`)).filter((name) => name.startsWith('run.lock'));
+    assert.deepEqual(leftovers, [], `trial ${trial}: leftover lock entries`);
   }
   await assert.rejects(fs.access(`${root}/overlaps`), 'no two contenders were ever inside the step together');
 });
@@ -411,4 +414,20 @@ test('a run whose lease is taken over commits nothing further', async () => {
   await assert.rejects(() => runJob({ jobId: 'j', kind: 'test', root, steps }), (err) => err.code === 'JOB_LOCKED');
   const state = await readJobState(root, 'j');
   assert.deepEqual(state.completedSteps, [], 'the step result was not committed');
+});
+
+test('a runner that lost its lease writes no terminal state on the failure path either', async () => {
+  const root = await freshRoot('fenced-failure');
+  await runJob({ jobId: 'j', kind: 'test', root, steps: [{ name: 'a', run: async () => 1 }], resume: true })
+    .catch(() => null);
+  const root2 = await freshRoot('fenced-failure-2');
+  const steps = [{ name: 'a', run: async () => {
+    const file = `${root2}/j/run.lock/owner.json`;
+    const owner = JSON.parse(await fs.readFile(file, 'utf8'));
+    await fs.writeFile(file, JSON.stringify({ ...owner, token: 'new-holder' }));
+    throw new Error('step failed after losing the lease');
+  } }];
+  await assert.rejects(() => runJob({ jobId: 'j', kind: 'test', root: root2, steps }), (err) => err.code === 'JOB_LOCKED');
+  const state = await readJobState(root2, 'j');
+  assert.equal(state.state, 'running', 'the fenced-out runner did not record failed over the new holder');
 });

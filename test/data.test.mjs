@@ -598,3 +598,35 @@ test('truncated and PGP private keys, quoted passphrases and comma values are re
   applyRecordPiiPolicy({ prompt: '-----BEGIN RSA PRIVATE KEY-----\n'.repeat(15000), completion: 'x', text: 'y' });
   assert.ok(Date.now() - started < 2000, `BEGIN flood took ${Date.now() - started}ms`);
 });
+
+test('credential keys in JSON and with prefixes or suffixes are redacted; prose about tokens is not', () => {
+  for (const [input, expected] of [
+    ['{"password": "Sup3rS3cretValue"}', /Sup3rS3cret/],
+    ['{"api_key":"abcdef123456"}', /abcdef123456/],
+    ['DB_PASSWORD=Sup3rS3cretValue', /Sup3rS3cret/],
+    ['client_secret=Sup3rS3cretValue', /Sup3rS3cret/],
+    ['aws_secret_access_key=wJalrXUtnFEMIK7MDENG', /wJalrXUtn/],
+    ['refresh_token: abcdefghijk', /abcdefghijk/],
+    ['token=Sup3rS3cretValue', /Sup3rS3cret/],
+    ['call +86 138 0013 8000 today', /138 0013/],
+  ]) {
+    assert.doesNotMatch(redactPii(input).text, expected, input);
+  }
+  for (const prose of ['the token: generation step', 'tokenizer: bpe-vocab', 'secretary=Margaret_Smith']) {
+    assert.equal(redactPii(prose).text, prose, prose);
+  }
+});
+
+test('the PII rules stay linear on adversarial key, header and quote floods', () => {
+  for (const [name, input] of [
+    ['private-key header flood', `-----BEGIN ${'PRIVATE KEY '.repeat(87000)}`],
+    ['key prefix flood', `${'a_'.repeat(400000)}=x`],
+    ['credential prefix flood', 'password_'.repeat(100000)],
+    ['assignment flood', 'password='.repeat(100000)],
+    ['quote flood', 'password:"'.repeat(80000)],
+  ]) {
+    const started = Date.now();
+    redactPii(input);
+    assert.ok(Date.now() - started < 2000, `${name} took ${Date.now() - started}ms`);
+  }
+});

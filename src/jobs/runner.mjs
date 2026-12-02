@@ -268,7 +268,22 @@ async function readOwner(lockDir) {
 }
 
 // Returns the evidence a takeover must still find, or null when the lease is live.
-async function staleLease(lockDir, ttlMs) {
+async function heartbeatExpired(lockDir, owner, ttlMs) {
+  const now = Date.now();
+  if (!owner?.heartbeatAt) {
+    // Crash between mkdir and the owner write, or a torn owner file.
+    try {
+      const { mtimeMs } = await stat(lockDir);
+      return now - mtimeMs > ttlMs;
+    } catch {
+      return true;
+    }
+  }
+  return now - Date.parse(owner.heartbeatAt) > ttlMs;
+}
+
+// True when the lease in lockDir may be taken over.
+async function leaseIsStale(lockDir, ttlMs) {
   const owner = await readOwner(lockDir);
   // An owner without pidNs (older format) on this host is checked by pid too.
   const sameMachine = owner && owner.host === SELF.host && (owner.pidNs == null || owner.pidNs === SELF.pidNs);
@@ -276,93 +291,99 @@ async function staleLease(lockDir, ttlMs) {
     if (owner.pid === process.pid) {
       // Our own pid: either a lease this process holds, or one left by an
       // earlier process that had this pid (e.g. before a container restart).
-      return heldLocks.has(lockDir) ? null : { token: owner.token ?? null };
+      return !heldLocks.has(lockDir);
     }
-    const alive = processAlive(owner.pid)
-      && (owner.startTime == null || processStartTime(owner.pid) === owner.startTime);
-    return alive ? null : { token: owner.token ?? null };
+    if (!processAlive(owner.pid)) return true;
+    // With a recorded start time (Linux), a live pid with another start time
+    // is a reused pid: stale. Without one, liveness alone cannot tell a reused
+    // pid apart, so the heartbeat decides.
+    if (owner.startTime != null && SELF.startTime != null) return processStartTime(owner.pid) !== owner.startTime;
+    return heartbeatExpired(lockDir, owner, ttlMs);
   }
-  const now = Date.now();
-  if (!owner?.heartbeatAt) {
-    // Crash between mkdir and the owner write, or a torn owner file.
-    try {
-      const { mtimeMs } = await stat(lockDir);
-      return now - mtimeMs > ttlMs ? { token: owner?.token ?? null } : null;
-    } catch {
-      return { token: null };
-    }
-  }
-  return now - Date.parse(owner.heartbeatAt) > ttlMs ? { token: owner.token ?? null } : null;
+  return heartbeatExpired(lockDir, owner, ttlMs);
 }
 
 function lockedError(jobId, lockDir, ttlMs) {
   const error = new Error(`job ${jobId} is already being run by another process (lock ${lockDir}); `
-    + `a lease left by a crashed runner expires (at most ${Math.round(ttlMs / 1000)}s after its last heartbeat on another host)`);
+    + `a lease left by a crashed runner is released automatically (at once on this host, within ${Math.round(ttlMs / 1000)}s from another host)`);
   error.code = 'JOB_LOCKED';
   return error;
+}
+
+// Takeovers are serialized by a second, short-lived mutex directory: only its
+// holder may remove a stale lease, and it re-checks staleness while holding
+// it. A lease is never moved back, so no contender can ever displace a live
+// one. A mutex left by a crashed takeover expires after TAKEOVER_TTL_MS.
+const TAKEOVER_TTL_MS = 10000;
+
+async function withTakeoverMutex(lockDir, fn) {
+  const mutex = `${lockDir}.takeover`;
+  try {
+    await mkdir(mutex);
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
+    const info = await stat(mutex).catch(() => null);
+    if (info && Date.now() - info.mtimeMs <= TAKEOVER_TTL_MS) return false; // another takeover is in progress
+    // Expired mutex from a crashed takeover: clear it; the next attempt retries.
+    await rm(mutex, { recursive: true, force: true });
+    return false;
+  }
+  try {
+    await fn();
+    return true;
+  } finally {
+    await rm(mutex, { recursive: true, force: true });
+  }
 }
 
 async function acquireJobLock(dir, jobId, { ttlMs = LOCK_TTL_MS, refreshMs = LOCK_REFRESH_MS } = {}) {
   const lockDir = path.join(dir, 'run.lock');
   const ownerFile = path.join(lockDir, 'owner.json');
   const token = randomUUID();
-  // Written via temp file + rename inside the lock directory, never creating
-  // it: if the lease was taken over, the write fails instead of resurrecting it.
+  let createdIno = null;
+  // Only ever written into the lock directory this runner created (same
+  // inode), via temp file + rename, never creating it: a lease that was taken
+  // over is not resurrected or overwritten.
+  const ownsDirectory = async () => {
+    const info = await stat(lockDir).catch(() => null);
+    return info !== null && info.ino === createdIno;
+  };
   const writeOwner = async () => {
     const tmp = `${ownerFile}.${token}.tmp`;
     await writeFile(tmp, JSON.stringify({ token, pid: process.pid, ...SELF, heartbeatAt: new Date().toISOString() }));
     await rename(tmp, ownerFile);
   };
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    let created;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
     try {
       await mkdir(lockDir);
-      created = await stat(lockDir);
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
-      if (heldLocks.has(lockDir)) throw lockedError(jobId, lockDir, ttlMs);
-      const stale = await staleLease(lockDir, ttlMs);
-      if (!stale) throw lockedError(jobId, lockDir, ttlMs);
-      // Move the stale lease aside, then make sure what we moved is the lease
-      // we judged stale: a faster contender may already have replaced it.
-      const aside = `${lockDir}.stale-${token}`;
-      try {
-        await rename(lockDir, aside);
-      } catch (renameErr) {
-        if (renameErr?.code === 'ENOENT') continue;
-        throw renameErr;
-      }
-      const moved = await readOwner(aside);
-      if ((moved?.token ?? null) !== stale.token) {
-        // We moved a live lease: put it back and yield to its holder.
-        await rename(aside, lockDir).catch(() => {});
-        throw lockedError(jobId, lockDir, ttlMs);
-      }
-      await rm(aside, { recursive: true, force: true });
-      continue;
+      if (heldLocks.has(lockDir) || !(await leaseIsStale(lockDir, ttlMs))) throw lockedError(jobId, lockDir, ttlMs);
+      const removed = await withTakeoverMutex(lockDir, async () => {
+        // Re-check under the mutex: the lease may have been replaced meanwhile.
+        if (await leaseIsStale(lockDir, ttlMs)) await rm(lockDir, { recursive: true, force: true });
+      });
+      if (!removed) await new Promise((resolve) => setTimeout(resolve, 20 + Math.random() * 30));
+      continue; // contend again with a plain mkdir: exactly one runner wins it
     }
     try {
+      createdIno = (await stat(lockDir)).ino;
       await writeOwner();
     } catch (err) {
-      // Remove the directory only if it is still the one we created.
-      const now = await stat(lockDir).catch(() => null);
-      if (now && now.ino === created.ino) await rm(lockDir, { recursive: true, force: true });
+      if (createdIno !== null && await ownsDirectory()) await rm(lockDir, { recursive: true, force: true });
       if (err?.code === 'ENOENT') throw lockedError(jobId, lockDir, ttlMs);
       throw err;
     }
     heldLocks.add(lockDir);
     let inflight = Promise.resolve();
-    const refresh = async () => {
-      const owner = await readOwner(lockDir);
-      if (owner?.token === token) await writeOwner();
-    };
+    const stillOurs = async () => (await ownsDirectory()) && (await readOwner(lockDir))?.token === token;
+    const refresh = async () => { if (await stillOurs()) await writeOwner(); };
     const timer = refreshMs > 0 ? setInterval(() => { inflight = refresh().catch(() => {}); }, refreshMs) : null;
     timer?.unref?.();
     return {
       // Fencing: a run commits nothing once its lease is no longer its own.
       async assertHeld() {
-        const owner = await readOwner(lockDir);
-        if (owner?.token !== token) {
+        if (!(await stillOurs())) {
           const error = lockedError(jobId, lockDir, ttlMs);
           error.message = `job ${jobId} lost its run lease to another runner; stopping without committing`;
           throw error;
@@ -372,8 +393,7 @@ async function acquireJobLock(dir, jobId, { ttlMs = LOCK_TTL_MS, refreshMs = LOC
         if (timer) clearInterval(timer);
         await inflight; // never let an in-flight refresh land after release
         heldLocks.delete(lockDir);
-        const owner = await readOwner(lockDir);
-        if (owner?.token === token) await rm(lockDir, { recursive: true, force: true });
+        if (await stillOurs()) await rm(lockDir, { recursive: true, force: true });
       },
     };
   }
@@ -512,6 +532,10 @@ async function runJobUnlocked({
 
   const persist = async (nextState, extra = {}) => {
     if (nextState && nextState !== state.state) assertTransition(state.state, nextState);
+    // Fenced: a runner that lost its lease writes no state at all, on every
+    // path (success, failure, cancel, budget), so it cannot overwrite the
+    // new holder's state.
+    await assertLease?.();
     state = {
       ...state,
       ...extra,
@@ -523,7 +547,15 @@ async function runJobUnlocked({
     return state;
   };
 
-  const heartbeat = () => {
+  let leaseLost = false;
+  const heartbeat = async () => {
+    if (leaseLost) return;
+    try {
+      await assertLease?.();
+    } catch {
+      leaseLost = true; // stop writing; the step's end re-checks and stops the run
+      return;
+    }
     state = { ...state, budget: jobBudget.snapshot(now()), updatedAt: new Date(now()).toISOString() };
     writeState(state).catch(() => {});
   };
@@ -571,13 +603,14 @@ async function runJobUnlocked({
     await assertLease?.();
     await audit('step.started', { step: step.name });
     let output;
-    const beat = heartbeatMs > 0 ? setInterval(heartbeat, heartbeatMs) : null;
+    const beat = heartbeatMs > 0 ? setInterval(() => { heartbeat().catch(() => {}); }, heartbeatMs) : null;
     beat?.unref?.();
     try {
       // persistBudget lets a step make a usage change durable immediately
       // (before it records that the change happened), instead of waiting for
       // the next heartbeat or transition.
       const persistBudget = async () => {
+        await assertLease?.();
         state = { ...state, budget: jobBudget.snapshot(now()), updatedAt: new Date(now()).toISOString() };
         await writeState(state);
       };

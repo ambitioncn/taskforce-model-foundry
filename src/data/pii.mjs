@@ -41,17 +41,30 @@ function keySegments(key) {
 // cls_token: [CLS]); a token-like key only counts with a secret-like value:
 // one opaque run with letters and digits.
 function secretLikeValue(value) {
-  return /^[A-Za-z0-9._~+/=-]{12,}$/.test(value) && /[A-Za-z]/.test(value) && /\d/.test(value) && !/^[a-z_]+\.[a-z_.]+$/.test(value);
+  return /^[A-Za-z0-9._~+/=%-]{12,}$/.test(value) && /[A-Za-z]/.test(value) && /\d/.test(value) && !/^[a-z_]+\.[a-z_.]+$/.test(value);
 }
+
+// Token names that always denote a credential, unlike tokenizer vocabulary
+// (pad_token, cls_token, next_token, special_token, ...).
+const CREDENTIAL_TOKEN_PREFIXES = new Set(['access', 'refresh', 'auth', 'id', 'api', 'session', 'bearer', 'oauth',
+  'csrf', 'xsrf', 'bot', 'personal', 'client', 'secret', 'github', 'gitlab', 'slack', 'npm', 'pypi', 'hf', 'service']);
+// Keys that name, locate or describe a secret rather than hold it.
+const DESCRIPTOR_SUFFIXES = new Set(['name', 'names', 'id', 'ref', 'path', 'file', 'hint', 'length', 'type', 'url', 'arn']);
 
 function isCredentialKey(key = '', separator = '', value = '') {
   const parts = keySegments(key);
   if (parts.length === 0) return false;
+  const last = parts[parts.length - 1];
+  if (parts.length > 1 && DESCRIPTOR_SUFFIXES.has(last)) return false; // secretName, password_file
   const joined = parts.join('_');
-  if (parts.some((p) => /password|passwd|passphrase/.test(p) || p === 'pwd' || p === 'secret' || p === 'secrets'
+  if (parts.some((p) => /password|passwd|passphrase/.test(p) || p === 'secret' || p === 'secrets'
     || p === 'apikey' || p === 'privatekey') || /api_key|private_key|secret_key/.test(joined)) return true;
-  if (parts[parts.length - 1] === 'token' || /token$/.test(parts[parts.length - 1])) {
-    if (parts.length === 1 && !/=/.test(separator)) return false; // "token: …" is prose
+  // "pwd" is also the working directory (PWD=/home/alice): only a non-path value.
+  if (parts.includes('pwd')) return !/^[~./]/.test(value) && !value.includes('/');
+  if (/token$/.test(last)) {
+    const prefix = last === 'token' ? parts[parts.length - 2] : last.slice(0, -'token'.length);
+    if (prefix && CREDENTIAL_TOKEN_PREFIXES.has(prefix)) return true; // access_token, refreshToken
+    if (parts.length === 1 && last === 'token' && !/=/.test(separator)) return false; // "token: …" is prose
     return secretLikeValue(value);
   }
   return false;
@@ -76,8 +89,23 @@ export const PII_RULES = [
     // "token: generation" is left alone.
     // Values are bounded (<= 256 chars) so that retrying a rejected candidate
     // one character later stays linear.
-    pattern: /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{1,64})(["']?\s*[=:])\s*("(?!\[REDACTED:)[^"\n]{6,256}"|'(?!\[REDACTED:)[^'\n]{6,256}'|(?!\[REDACTED:)[^\s"';]{6,256})/gi,
+    pattern: /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{1,64})(["']?\s*[=:])\s*("(?!\[REDACTED:)[^"\n]{6,256}"?|'(?!\[REDACTED:)[^'\n]{6,256}'?|(?!\[REDACTED:)[^\s"';]{6,256})/gi,
     validate: (_match, groups) => isCredentialKey(groups[1], groups[2], String(groups[3] ?? '').replace(/^["']|["']$/g, '')),
+    // The pattern bounds the value for speed; an accepted match is extended to
+    // the real end of the value (closing quote, or the end of an unquoted run)
+    // so a long secret is never cut off.
+    extend: (text, end, groups) => {
+      const value = String(groups[3] ?? '');
+      const quote = value[0] === '"' || value[0] === "'" ? value[0] : null;
+      if (quote && value.length > 1 && value.endsWith(quote)) return end;
+      let i = end;
+      if (quote) {
+        while (i < text.length && text[i] !== quote && text[i] !== '\n') i += 1;
+        return text[i] === quote ? i + 1 : i;
+      }
+      while (i < text.length && !/[\s"';]/.test(text[i])) i += 1;
+      return i;
+    },
     replace: (match, key) => `${key}=[REDACTED:CREDENTIAL]`,
   },
   {
@@ -107,15 +135,16 @@ export const PII_RULES = [
   {
     kind: 'credential',
     severity: 'critical',
-    placeholder: 'Basic [REDACTED:CREDENTIAL]',
-    pattern: /\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}/g,
+    placeholder: 'Authorization: Basic [REDACTED:CREDENTIAL]',
+    // Only in an Authorization header: "Basic Authentication" is plain English.
+    pattern: /\bAuthorization:\s*Basic\s+[A-Za-z0-9+/]{8,}={0,2}/gi,
   },
   {
     kind: 'credential',
     severity: 'critical',
     placeholder: '[REDACTED:CREDENTIAL]@',
     // Credentials in connection URLs: postgres://user:pass@host, redis://:pw@host.
-    pattern: /\b([a-z][a-z0-9+.-]{1,20}:\/\/)[^\s/:@]{0,64}:[^\s/@]{1,128}@/gi,
+    pattern: /\b([a-z][a-z0-9+.-]{1,20}:\/\/)(?!\[REDACTED:)[^\s/:@]{0,64}:[^\s/@]{1,128}@/gi,
     replace: (match, scheme) => `${scheme}[REDACTED:CREDENTIAL]@`,
   },
   {
@@ -132,6 +161,8 @@ export const PII_RULES = [
     pattern: LUHN_CANDIDATE,
     // The candidate may run into a neighbouring number (expiry, CVV): keep the
     // longest prefix of 13-19 digits that passes the Luhn check.
+    // Only cut at a separator: a card in an unbroken digit run must be the
+    // whole run (13-19 digits), as before, so long ids are not mined for cards.
     refine: (m) => {
       let digits = '';
       let best = 0;
@@ -139,7 +170,8 @@ export const PII_RULES = [
         const code = m.charCodeAt(i);
         if (code < 48 || code > 57) continue;
         digits += m[i];
-        if (digits.length >= 13 && digits.length <= 19 && luhnValid(digits)) best = i + 1;
+        const groupEnds = i + 1 === m.length || m[i + 1] === ' ' || m[i + 1] === '-';
+        if (groupEnds && digits.length >= 13 && digits.length <= 19 && luhnValid(digits)) best = i + 1;
       }
       return best;
     },
@@ -211,8 +243,9 @@ function rawMatches(value) {
       }
       const kept = [...match];
       kept[0] = match[0].slice(0, length);
-      matches.push({ rule, order, start: match.index, end: match.index + length, match: kept });
-      rule.pattern.lastIndex = match.index + length;
+      const end = rule.extend ? rule.extend(value, match.index + length, kept) : match.index + length;
+      matches.push({ rule, order, start: match.index, end, match: kept });
+      rule.pattern.lastIndex = end;
     }
   });
   return matches;

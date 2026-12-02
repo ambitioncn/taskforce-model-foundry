@@ -448,3 +448,19 @@ test('the same job reached through a symlinked run root is still locked within o
   assert.equal((await first).state, 'succeeded');
   await fs.rm(alias, { force: true });
 });
+
+test('without a recorded process start time, a live owner keeps its lease', async () => {
+  const os = await import('node:os');
+  const { spawn } = await import('node:child_process');
+  const root = await freshRoot('no-start-time');
+  const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'ignore' });
+  try {
+    await fs.mkdir(`${root}/j/run.lock`, { recursive: true });
+    const stale = new Date(Date.now() - 60000).toISOString();
+    await fs.writeFile(`${root}/j/run.lock/owner.json`, JSON.stringify({ token: 't', pid: sleeper.pid, host: os.hostname(), startTime: null, heartbeatAt: stale }));
+    await assert.rejects(() => runJob({ jobId: 'j', kind: 't', root, steps: [{ name: 'a', run: async () => 1 }], lock: { ttlMs: 1000 } }),
+      (err) => err.code === 'JOB_LOCKED');
+  } finally {
+    sleeper.kill();
+  }
+});

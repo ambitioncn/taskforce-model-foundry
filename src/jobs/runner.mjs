@@ -297,10 +297,11 @@ async function leaseIsStale(lockDir, ttlMs) {
     }
     if (!processAlive(owner.pid)) return true;
     // With a recorded start time (Linux), a live pid with another start time
-    // is a reused pid: stale. Without one, liveness alone cannot tell a reused
-    // pid apart, so the heartbeat decides.
+    // is a reused pid: stale. Without one (macOS, Windows) a live pid keeps its
+    // lease: taking over a live run whose event loop is busy is worse than
+    // waiting for a reused pid's process to exit.
     if (owner.startTime != null && SELF.startTime != null) return processStartTime(owner.pid) !== owner.startTime;
-    return heartbeatExpired(lockDir, owner, ttlMs);
+    return false;
   }
   return heartbeatExpired(lockDir, owner, ttlMs);
 }

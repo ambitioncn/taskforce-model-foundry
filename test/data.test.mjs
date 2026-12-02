@@ -683,3 +683,38 @@ test('retrying rejected candidates stays linear on adversarial input', () => {
     assert.ok(Date.now() - started < 4000, `${name} took ${Date.now() - started}ms`);
   }
 });
+
+test('regressions from bounded values and new rules stay fixed', () => {
+  const long = 'A'.repeat(300);
+  for (const [input, leak] of [
+    [`api_key=${long}TAILSECRET`, /TAILSECRET/],
+    [`{"password": "${long}TAIL"}`, /TAIL/],
+    ['access_token=abcdefghijklmnop', /abcdefghijklmnop/],
+    ['?access_token=EAAB%2Bxyz%2F123abc', /EAAB/],
+  ]) {
+    assert.doesNotMatch(redactPii(input).text, leak, input.slice(0, 40));
+  }
+  for (const text of ['Basic Authentication is covered in chapter 3', 'Basic Concepts', 'PWD=/home/alice/project',
+    'pwd: /usr/src/app', 'secretName: db-credentials', 'password_file=/run/secrets/db']) {
+    assert.equal(redactPii(text).text, text, text);
+  }
+  assert.deepEqual(redactPii('postgres://[REDACTED:CREDENTIAL]@db').applied, [], 'a placeholder is not re-matched');
+  // Card numbers are only cut from a run at a separator: long ids are not mined.
+  let flagged = 0;
+  for (let i = 0; i < 2000; i += 1) {
+    const id = Array.from({ length: 22 }, () => Math.floor(Math.random() * 10)).join('');
+    if (redactPii(id).applied.length) flagged += 1;
+  }
+  assert.equal(flagged, 0, 'unseparated 22-digit ids are never treated as cards');
+});
+
+test('extending accepted values stays linear', () => {
+  for (const [name, input] of [
+    ['one long value', `api_key=${'A'.repeat(1000000)}`],
+    ['many long quoted values', `password: "${'B'.repeat(300)}" `.repeat(3000)],
+  ]) {
+    const started = Date.now();
+    redactPii(input);
+    assert.ok(Date.now() - started < 4000, `${name} took ${Date.now() - started}ms`);
+  }
+});

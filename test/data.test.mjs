@@ -770,3 +770,20 @@ test('long hyphenated keys, variable-name settings and uncommon card layouts', (
     assert.equal(redactPii(list).text, list, list);
   }
 });
+
+test('an unquoted credential value that swallows the next key does not hide its secret', () => {
+  for (const [input, secret] of [
+    ['db_password:abcdef,password: hunter22', 'hunter22'],
+    ['confirm_password: secret: hunter22', 'hunter22'],
+    ['DB_PASSWORD=abcdef,api_key= sk_live_value99', 'sk_live_value99'],
+  ]) {
+    const { text } = redactPii(input);
+    assert.ok(!text.includes(secret), `${input} -> ${text}`);
+    assert.ok(scanPii(input).length > 0);
+  }
+  // Still linear when every value contains another key.
+  const flood = 'a_password:'.repeat(100_000);
+  const started = Date.now();
+  redactPii(flood);
+  assert.ok(Date.now() - started < 8000);
+});

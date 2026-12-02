@@ -111,6 +111,8 @@ function isCredentialKey(key = '', separator = '', value = '') {
   return false;
 }
 
+const unquotedRunEnd = { text: null, from: 0, to: 0 };
+
 export const PII_RULES = [
   {
     kind: 'credential',
@@ -146,8 +148,21 @@ export const PII_RULES = [
         while (i < text.length && text[i] !== quote && text[i] !== '\n') i += 1;
         return text[i] === quote ? i + 1 : i;
       }
+      // Nested matches inside one run share its end, so the walk is cached
+      // to keep the scan linear when the search resumes inside a value.
+      if (unquotedRunEnd.text === text && end >= unquotedRunEnd.from && end <= unquotedRunEnd.to) return unquotedRunEnd.to;
       while (i < text.length && !/[\s"';]/.test(text[i])) i += 1;
+      Object.assign(unquotedRunEnd, { text, from: end, to: i });
       return i;
+    },
+    // An unquoted value can swallow the next "key:" ("db_password:abc,password:
+    // hunter22"), so the search resumes at the value's start rather than its
+    // end: a credential found inside it extends the merged span over the real
+    // secret that follows.
+    resume: (match) => {
+      const value = String(match[3] ?? '');
+      if (value[0] === '"' || value[0] === "'") return null;
+      return match[0].indexOf(value, match[1].length + match[2].length);
     },
     replace: (match, key) => `${key}=[REDACTED:CREDENTIAL]`,
   },
@@ -315,7 +330,8 @@ function rawMatches(value) {
       kept[0] = match[0].slice(0, length);
       const end = rule.extend ? rule.extend(value, match.index + length, kept) : match.index + length;
       matches.push({ rule, order, start: match.index, end, match: kept });
-      rule.pattern.lastIndex = end;
+      const resume = rule.resume ? rule.resume(kept) : null;
+      rule.pattern.lastIndex = resume > 0 ? match.index + resume : end;
     }
   });
   return matches;

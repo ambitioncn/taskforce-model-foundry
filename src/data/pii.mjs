@@ -40,7 +40,9 @@ export const PII_RULES = [
     // value is redacted even when another rule matches part of it. The
     // lookahead keeps already-redacted input such as
     // "password=[REDACTED:CREDENTIAL]" from being counted again.
-    pattern: /\b(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[=:]\s*["']?(?!\[REDACTED:)[^\s"',;]{6,}["']?/gi,
+    // A quoted value may contain spaces (a passphrase); an unquoted one runs to
+    // whitespace, a quote or ";" (commas included, so "ab,cdefgh" is caught).
+    pattern: /\b(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\s*[=:]\s*(?:"(?!\[REDACTED:)[^"\n]{6,}"|'(?!\[REDACTED:)[^'\n]{6,}'|(?!\[REDACTED:)[^\s"';]{6,})/gi,
     replace: (match, name) => `${name}=[REDACTED:CREDENTIAL]`,
   },
   {
@@ -107,7 +109,10 @@ export const PII_RULES = [
     kind: 'private_key_block',
     severity: 'critical',
     placeholder: '[REDACTED:PRIVATE_KEY]',
-    pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+    // Covers PGP ("PRIVATE KEY BLOCK") too. A block without its END line is
+    // redacted to the end of the text: a truncated key is still a key, and the
+    // `|$` alternative keeps the scan linear (no rescan from every BEGIN).
+    pattern: /-----BEGIN [A-Z ]*PRIVATE KEY[A-Z ]*-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY[A-Z ]*-----|$)/g,
   },
 ];
 

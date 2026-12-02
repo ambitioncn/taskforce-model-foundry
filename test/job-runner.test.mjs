@@ -362,3 +362,53 @@ test('audit redaction keeps machine identifiers verbatim but still redacts PII i
   // An "Id" key whose value is free text (not an identifier shape) is still redacted.
   assert.doesNotMatch(redactForAudit({ ownerId: 'alice@corp.com' }).ownerId, /alice@corp\.com/);
 });
+
+const contender = new URL('./fixtures/lock-contender.mjs', import.meta.url).pathname;
+async function runContender(args) {
+  const { spawn } = await import('node:child_process');
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [contender, ...args.map(String)], { stdio: ['ignore', 'pipe', 'inherit'] });
+    let out = '';
+    child.stdout.on('data', (chunk) => { out += chunk; });
+    child.on('exit', () => resolve(JSON.parse(out.trim().split('\n').pop())));
+  });
+}
+
+test('a live holder whose event loop is blocked past the TTL keeps its lock', async () => {
+  const root = await freshRoot('busy-holder');
+  const holder = runContender([root, 'j', 'busy', 2000, 300]);
+  await new Promise((resolve) => setTimeout(resolve, 1200)); // holder's heartbeat is now > TTL old
+  const second = await runContender([root, 'j', 'race', 10, 300]);
+  assert.equal(second.code, 'JOB_LOCKED', 'a live run on this host is never taken over');
+  assert.equal((await holder).state, 'succeeded');
+});
+
+test('processes racing to take over one stale lock never run the step together', async () => {
+  const root = await freshRoot('takeover-race');
+  const os = await import('node:os');
+  const { spawnSync } = await import('node:child_process');
+  for (let trial = 0; trial < 15; trial += 1) {
+    const job = `t${trial}`;
+    const deadPid = spawnSync(process.execPath, ['-e', '0']).pid;
+    await fs.mkdir(`${root}/${job}/run.lock`, { recursive: true });
+    await fs.writeFile(`${root}/${job}/run.lock/owner.json`, JSON.stringify({ token: 'dead', pid: deadPid, host: os.hostname() }));
+    const results = await Promise.all(Array.from({ length: 4 }, () => runContender([root, job, 'race', 150, 30000])));
+    assert.equal(results.filter((r) => r.ok).length, 1, `trial ${trial}: exactly one winner (${JSON.stringify(results)})`);
+    for (const r of results.filter((r) => !r.ok)) assert.equal(r.code, 'JOB_LOCKED', `trial ${trial}: ${r.message}`);
+  }
+  await assert.rejects(fs.access(`${root}/overlaps`), 'no two contenders were ever inside the step together');
+});
+
+test('a run whose lease is taken over commits nothing further', async () => {
+  const root = await freshRoot('fenced');
+  const steps = [{ name: 'a', run: async () => {
+    // Simulate a takeover by another runner while this step runs.
+    const file = `${root}/j/run.lock/owner.json`;
+    const owner = JSON.parse(await fs.readFile(file, 'utf8'));
+    await fs.writeFile(file, JSON.stringify({ ...owner, token: 'someone-else' }));
+    return 1;
+  } }];
+  await assert.rejects(() => runJob({ jobId: 'j', kind: 'test', root, steps }), (err) => err.code === 'JOB_LOCKED');
+  const state = await readJobState(root, 'j');
+  assert.deepEqual(state.completedSteps, [], 'the step result was not committed');
+});

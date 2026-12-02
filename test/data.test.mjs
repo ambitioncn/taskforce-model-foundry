@@ -582,3 +582,19 @@ test('scan and redaction agree: every scanned character is removed by redaction'
     }
   }
 });
+
+test('truncated and PGP private keys, quoted passphrases and comma values are redacted; BEGIN floods stay fast', () => {
+  for (const [input, leak] of [
+    ['key -----BEGIN RSA PRIVATE KEY-----\nMIIEtruncatedbodywithoutend', /MIIEtruncated/],
+    ['-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBsecretmaterial\n-----END PGP PRIVATE KEY BLOCK-----', /lQOYBsecret/],
+    ['password="correct horse battery staple" next', /horse|battery|staple/],
+    ["secret='two words here' next", /two words/],
+    ['password=ab,cdefghij next', /cdefghij/],
+  ]) {
+    assert.doesNotMatch(redactPii(input).text, leak, input);
+  }
+  const started = Date.now();
+  redactPii('-----BEGIN RSA PRIVATE KEY-----\n'.repeat(30000));
+  applyRecordPiiPolicy({ prompt: '-----BEGIN RSA PRIVATE KEY-----\n'.repeat(15000), completion: 'x', text: 'y' });
+  assert.ok(Date.now() - started < 2000, `BEGIN flood took ${Date.now() - started}ms`);
+});

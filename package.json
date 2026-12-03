@@ -32,6 +32,7 @@
     "integrations/hermes-plugin/",
     "scripts/e2e-demo.sh",
     "README.md",
+    "CHANGELOG.md",
     "package.json",
     "!docs/reports",
     "!**/__pycache__",

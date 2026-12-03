@@ -1,0 +1,197 @@
+name: Release
+# Manually dispatched release: tag, GitHub release, npm and ClawHub.
+# Every step is idempotent, so a failed run can be dispatched again.
+# verify checks the version, commit and changelog and runs the test suite
+# before anything is tagged or published; dry_run previews without creating
+# or publishing anything.
+#
+# Setup (once):
+# - Create the "release" environment in this repository's settings.
+# - npm: add a Trusted Publisher for this repository, workflow release.yml
+#   and environment "release" on npmjs.com (no token needed), or store an
+#   automation token as the NPM_TOKEN secret of the "release" environment.
+# - ClawHub: run `clawhub login` and `clawhub token` locally and store the
+#   token as the CLAWHUB_TOKEN secret of the "release" environment.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release; must equal package.json at the commit
+        required: true
+        type: string
+      commit:
+        description: "Commit on main to release (default: the dispatched ref)"
+        required: false
+        type: string
+      clawhub_version:
+        description: "ClawHub skill version (default: same as version)"
+        required: false
+        type: string
+      publish_npm:
+        type: boolean
+        default: true
+      publish_clawhub:
+        type: boolean
+        default: true
+      dry_run:
+        description: "Verify and preview only; create and publish nothing"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: meta
+        name: Check version, commit and changelog
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must be X.Y.Z"; exit 1; }
+          sha=$(git rev-parse HEAD)
+          git fetch -q origin main
+          git merge-base --is-ancestor "$sha" origin/main || { echo "::error::$sha is not on main"; exit 1; }
+          pkg=$(node -p "require('./package.json').version")
+          [ "$pkg" = "$VERSION" ] || { echo "::error::package.json is $pkg, not $VERSION"; exit 1; }
+          plugin=$(node -p "require('./openclaw.plugin.json').version")
+          [ "$plugin" = "$VERSION" ] || { echo "::error::openclaw.plugin.json is $plugin, not $VERSION"; exit 1; }
+          cli=$(node bin/tmf.mjs --version)
+          [ "$cli" = "$VERSION" ] || { echo "::error::tmf --version prints $cli, not $VERSION"; exit 1; }
+          grep -q "^## $VERSION - " CHANGELOG.md || { echo "::error::CHANGELOG.md has no '## $VERSION - ' section"; exit 1; }
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            tagged=$(git ls-remote --tags origin "refs/tags/v$VERSION^{}" | cut -f1)
+            [ -n "$tagged" ] || tagged=$(git ls-remote --tags origin "refs/tags/v$VERSION" | cut -f1)
+            [ "$tagged" = "$sha" ] || { echo "::error::tag v$VERSION already points at $tagged"; exit 1; }
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Test suite
+        run: npm test
+      - name: OpenClaw example tests
+        run: python3 -m unittest discover -s examples/openclaw -p "test_*.py"
+      - name: Hermes plugin tests
+        run: python3 -m unittest discover -s integrations/hermes-plugin/tests -p "test_*.py"
+      - name: Package contents
+        run: npm pack --dry-run
+
+  release:
+    needs: verify
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      VERSION: ${{ inputs.version }}
+      SHA: ${{ needs.verify.outputs.sha }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          fetch-depth: 0
+      # No registry-url: setup-node would inject a placeholder NODE_AUTH_TOKEN
+      # that takes precedence over npm's trusted-publisher OIDC exchange.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk -v v="$VERSION" '
+            $0 ~ "^## " v " - " { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Tag
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            echo "tag v$VERSION already exists"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "v$VERSION" "$SHA" -m "Taskforce Model Foundry $VERSION"
+            git push origin "v$VERSION"
+          fi
+
+      - name: GitHub release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "release v$VERSION already exists"
+          else
+            gh release create "v$VERSION" --verify-tag --title "Taskforce Model Foundry $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+      - name: npm
+        if: ${{ inputs.publish_npm }}
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          name=$(node -p "require('./package.json').name")
+          if [ "$(npm view "$name@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; then
+            echo "$name@$VERSION is already on npm"; exit 0
+          fi
+          # Trusted publishing (OIDC) needs npm 11.5.1 or newer.
+          npm install -g npm@^11.5.1
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > "$HOME/.npmrc"
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            npm publish --dry-run --access public --ignore-scripts
+          else
+            npm publish --provenance --access public --ignore-scripts
+          fi
+
+      - name: ClawHub
+        if: ${{ inputs.publish_clawhub }}
+        env:
+          CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
+          CLAWHUB_VERSION: ${{ inputs.clawhub_version || inputs.version }}
+          CLAWHUB_DISABLE_TELEMETRY: '1'
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          clawhub() { npx -y clawhub@0.27.0 --no-input "$@"; }
+          if [ -z "$CLAWHUB_TOKEN" ]; then
+            echo "::error::CLAWHUB_TOKEN is not set in the release environment"; exit 1
+          fi
+          clawhub login --token "$CLAWHUB_TOKEN"
+          clawhub whoami
+          if clawhub inspect taskforce-model-foundry --version "$CLAWHUB_VERSION" --json >/dev/null 2>&1; then
+            echo "ClawHub taskforce-model-foundry@$CLAWHUB_VERSION already exists"; exit 0
+          fi
+          args=(skill publish skills/taskforce-model-foundry
+            --slug taskforce-model-foundry
+            --name "Taskforce Model Foundry"
+            --version "$CLAWHUB_VERSION"
+            --changelog "Release $VERSION: https://github.com/$REPO/releases/tag/v$VERSION"
+            --tags latest
+            --source-repo "$REPO" --source-commit "$SHA" --source-ref "v$VERSION"
+            --source-path skills/taskforce-model-foundry)
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          clawhub "${args[@]}"

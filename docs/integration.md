@@ -11,6 +11,24 @@ Verified against the packaged artifact, not the source tree: see
 `npm pack` → clean-directory `npm i` → in-process adapter run that produced the
 numbers quoted here.
 
+## Safe OpenClaw plugin upgrades
+
+For an existing OpenClaw installation, use the packaged
+`scripts/openclaw-safe-upgrade.sh VERSION` instead of stopping the Gateway from
+the agent session requesting the update. Run `--check` first. The script refuses
+to proceed while a `tmf-*.service` job is running, copies itself to a durable
+state directory, and dispatches a detached user-systemd unit. The unit stops
+the Gateway for the plugin update, restarts it even after an update error, then
+checks that the requested plugin version is **loaded** and the Gateway RPC is
+healthy. Its result and log remain under
+`~/.local/state/tmf-openclaw-upgrade/upgrade-*/` (or `$XDG_STATE_HOME`).
+
+The initiating agent session may disconnect during the Gateway restart. After
+reconnecting, read the retained `result` and `upgrade.log`; do not repeat the
+update just because the initiating call was interrupted. A failed result calls
+for inspection of the installed plugin and Gateway before recovery. This helper
+does not resume campaigns or GPU jobs.
+
 ## 1. Install
 
 The package has **zero runtime dependencies** and needs Node.js >= 20

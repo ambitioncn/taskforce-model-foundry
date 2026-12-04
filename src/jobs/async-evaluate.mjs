@@ -78,7 +78,17 @@ export async function launchBackgroundWorker(workerPath, requestFile, statusFile
   const launcher = process.env.TMF_BACKGROUND_LAUNCHER ?? process.env.TMF_EVAL_LAUNCHER;
   if (launcher !== 'direct' && process.platform === 'linux') {
     try {
-      await execFileAsync('systemd-run', ['--user', '--collect', '--unit=' + unit, process.execPath, workerPath, requestFile, statusFile], { timeout: 10000 });
+      // Transient user units do not inherit the initiating process environment.
+      // Propagate only the explicit runtime selectors needed by HF/PEFT; do not
+      // copy arbitrary environment variables (which may include credentials).
+      const selectors = ['TMF_DEVICE', 'TMF_PYTHON', 'TMF_HF_MAX_MEMORY_MB', 'TMF_CUDA_MEMORY_FRACTION'];
+      const envArgs = selectors.filter((key) => process.env[key] !== undefined)
+        .map((key) => `--setenv=${key}=${process.env[key]}`);
+      const swapMax = process.env.TMF_BACKGROUND_MEMORY_SWAP_MAX;
+      if (swapMax && !/^\d+[KMG]?$/.test(swapMax)) throw new Error('TMF_BACKGROUND_MEMORY_SWAP_MAX must be a systemd size');
+      await execFileAsync('systemd-run', ['--user', '--collect', '--unit=' + unit,
+        ...(swapMax ? [`--property=MemorySwapMax=${swapMax}`] : []), ...envArgs,
+        process.execPath, workerPath, requestFile, statusFile], { timeout: 10000 });
       return { launcher: 'systemd', unit, restartDurable: true };
     } catch (err) {
       if (launcher === 'systemd') throw err;

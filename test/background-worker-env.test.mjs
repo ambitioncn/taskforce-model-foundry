@@ -1,0 +1,28 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+test('systemd worker gets only declared HF runtime selectors and swap cap', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tmf-worker-env-'));
+  const fake = join(dir, 'systemd-run');
+  await writeFile(fake, '#!/bin/sh\nprintf "%s\\n" "$@" > "$TMF_TEST_ARGS"\n', { mode: 0o755 });
+  const code = `import { launchBackgroundWorker } from ${JSON.stringify(resolve('src/jobs/async-evaluate.mjs'))};
+    await launchBackgroundWorker('/tmp/worker.mjs','/tmp/request.json','/tmp/result.json','tmf-test-env','/tmp/worker.log');`;
+  const argsFile = join(dir, 'args');
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+    encoding: 'utf8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}`,
+      TMF_TEST_ARGS: argsFile, TMF_BACKGROUND_LAUNCHER: 'systemd', TMF_DEVICE: 'cuda',
+      TMF_PYTHON: '/opt/python', TMF_HF_MAX_MEMORY_MB: '262144',
+      TMF_BACKGROUND_MEMORY_SWAP_MAX: '2G', TMF_SECRET_TEST: 'must-not-forward' },
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const args = await readFile(argsFile, 'utf8');
+  assert.match(args, /--setenv=TMF_DEVICE=cuda/);
+  assert.match(args, /--setenv=TMF_PYTHON=\/opt\/python/);
+  assert.match(args, /--setenv=TMF_HF_MAX_MEMORY_MB=262144/);
+  assert.match(args, /--property=MemorySwapMax=2G/);
+  assert.doesNotMatch(args, /TMF_SECRET_TEST/);
+});

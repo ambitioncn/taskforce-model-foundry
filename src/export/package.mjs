@@ -389,7 +389,12 @@ export async function exportModel({
   try {
     await rename(staging, finalRoot);
   } catch (err) {
-    if (previous && !(await exists(finalRoot))) await rename(previous, finalRoot).catch(() => {});
+    if (previous) {
+      // Restore the previous bundle if the path is still free; if another
+      // export took it meanwhile, the previous bundle is superseded either way.
+      if (!(await exists(finalRoot))) await rename(previous, finalRoot).catch(() => {});
+      else await rm(previous, { recursive: true, force: true });
+    }
     await rm(staging, { recursive: true, force: true });
     throw err;
   }

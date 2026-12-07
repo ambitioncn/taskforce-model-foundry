@@ -249,7 +249,7 @@ async function resolveArtifacts({ artifacts, config, jobId }) {
     maxVocab: config.model.maxVocab, maxSeqLen: config.model.maxSeqLen,
   });
   if (state.inputDigest && state.inputDigest !== sha256Json(input)) {
-    const err = new Error(`job ${id} was trained with a different config; evaluate and export need the config it trained with (or train a new jobId)`);
+    const err = new Error(`job ${id} was trained with a different config (settings and dataset paths are compared as written); evaluate and export need the config it trained with, or train a new jobId`);
     err.code = 'JOB_INPUT_CHANGED';
     throw err;
   }

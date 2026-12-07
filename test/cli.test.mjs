@@ -588,5 +588,11 @@ test('init with a config in a subdirectory, and data.config / hyper.lora validat
     const validate = await tmf(['config', 'validate', '-C', dir, '-c', 'conf/tmf.config.json']);
     assert.notEqual(validate.code, 0, JSON.stringify(patch));
     assert.match(validate.stdout + validate.stderr, expected, JSON.stringify(patch));
-  }
+  }  // Values the pipeline accepts stay valid: normalisation off, a numeric split seed, no record limit.
+  await fs.writeFile(configFile, JSON.stringify({ ...config,
+    data: { ...config.data, config: { clean: { normalizeUnicode: false }, split: { seed: 42 }, maxRecords: 0 } } }));
+  const accepted = await tmf(['config', 'validate', '-C', dir, '-c', 'conf/tmf.config.json']);
+  assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
+  await fs.writeFile(configFile, JSON.stringify({ ...config, data: { ...config.data, config: { split: { train: null } } } }));
+  assert.notEqual((await tmf(['config', 'validate', '-C', dir, '-c', 'conf/tmf.config.json'])).code, 0, 'null must not override a default');
 });

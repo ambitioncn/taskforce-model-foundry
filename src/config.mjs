@@ -344,7 +344,12 @@ function validateDataConfig(errors, raw) {
         }
         const expected = Array.isArray(defaults[sub]) ? 'array' : typeof defaults[sub];
         const actual = Array.isArray(subValue) ? 'array' : typeof subValue;
-        if (subValue !== null && expected !== 'object' && actual !== expected) errors.add(`${at}.${sub}`, `must be ${expected === 'array' ? 'an array' : `a ${expected}`}`);
+        // A few keys take more than their default's type: normalizeUnicode
+        // false turns normalisation off, and a split seed may be a number.
+        const alsoAllowed = { 'clean.normalizeUnicode': ['boolean'], 'split.seed': ['number'] }[`${key}.${sub}`] ?? [];
+        if (subValue === null || (actual !== expected && !alsoAllowed.includes(actual))) {
+          errors.add(`${at}.${sub}`, `must be ${expected === 'array' ? 'an array' : `a ${expected}`}`);
+        }
       }
       if (key === 'pii') {
         if (value.policy !== undefined && !PII_POLICIES.includes(value.policy)) errors.add(`${at}.policy`, `must be one of ${PII_POLICIES.join(', ')}`);
@@ -354,8 +359,9 @@ function validateDataConfig(errors, raw) {
       if (!Array.isArray(value) || value.some((c) => !ALLOWED_CLASSIFICATIONS.includes(c))) errors.add(at, `must be an array of ${ALLOWED_CLASSIFICATIONS.join(', ')}`);
     } else if (key === 'failOnLeakage' && typeof value !== 'boolean') {
       errors.add(at, 'must be a boolean');
-    } else if (key === 'maxRecords' && value !== null && !(Number.isInteger(value) && value > 0)) {
-      errors.add(at, 'must be a positive integer or null');
+    } else if (key === 'maxRecords' && value !== null && !(Number.isInteger(value) && value >= 0)) {
+      // 0 and null both mean "no limit", as in the pipeline.
+      errors.add(at, 'must be a non-negative integer (0 = no limit) or null');
     }
   }
   return config;

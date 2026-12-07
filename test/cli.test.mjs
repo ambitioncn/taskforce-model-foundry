@@ -415,3 +415,36 @@ test('builtin-js has no hidden time cap and refuses a token cap below one batch'
   await assert.rejects(backend.train({ handle, examples, mode: 'lora', hyper: { batchSize: 4 }, budget: { maxSteps: 5, maxTokens: 1 } }),
     /smaller than the first batch/);
 });
+
+test('an exported bundle runs its own inference.md recipe and describes its data honestly', async () => {
+  const dir = await tmpdir('recipe');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '80'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.hyper = { ...(config.hyper ?? {}), steps: 6 };
+  // Lenient project gates so a tiny run is exportable; the recipe is what is under test.
+  config.eval = { ...(config.eval ?? {}), gates: [
+    { id: 'loss_finite', metric: 'tuned.holdout.loss', comparator: 'lte', threshold: 1000 },
+  ] };
+  for (const dataset of config.data.datasets) { dataset.source = 'customer-export'; dataset.license = 'proprietary'; }
+  await fs.writeFile(configFile, JSON.stringify(config));
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'r1', '--json'])).code, 0);
+  const evaluate = await tmf(['evaluate', '-C', dir, '--job', 'r1', '--json']);
+  assert.equal(evaluate.code, 0, evaluate.stdout + evaluate.stderr);
+  const out = path.join(dir, 'bundle');
+  const exported = await tmf(['export', '-C', dir, '--job', 'r1', '--out', out, '--json']);
+  assert.equal(exported.code, 0, exported.stdout + exported.stderr);
+
+  const recipe = await fs.readFile(path.join(out, 'inference.md'), 'utf8');
+  const code = recipe.match(/```js\n([\s\S]*?)```/)[1]
+    .replace("from 'taskforce-model-foundry'", `from ${JSON.stringify(path.join(repo, 'src', 'index.mjs'))}`)
+    .replace("'<your prompt>'", "'hello'") + '\nconsole.log(JSON.stringify({ ok: typeof out === "string" }));';
+  assert.match(code, /maxNewTokens: 48/);
+  const ran = await run(process.execPath, ['--input-type=module', '-e', code], { cwd: out });
+  assert.equal(JSON.parse(ran.stdout.trim().split('\n').pop()).ok, true);
+
+  const card = await fs.readFile(path.join(out, 'model-card.md'), 'utf8');
+  assert.doesNotMatch(card, /Synthetic, generated locally/);
+  assert.match(card, /license: proprietary/);
+  assert.match(card, /independence: `verified`/);
+});

@@ -94,7 +94,7 @@ ${isSyntheticData(config)
 ## Measured results
 
 Measured on an independent holdout split that training never saw
-(independence: \`${report.independence?.verdict ?? report.independence?.status ?? 'see eval-report.json'}\`).
+(independence: \`${report.independence?.ok === true ? 'verified' : report.independence?.ok === false ? 'NOT verified' : 'see eval-report.json'}\`).
 
 | metric | value |
 | --- | --- |
@@ -114,14 +114,20 @@ Verdict: **${report.verdict?.status}** — ${report.verdict?.summary ?? ''}
 
 ## Training data
 
-Synthetic, generated locally. See \`data-report.json\` for the record counts,
-dedupe and PII-scan results, and split digests.
+${isSyntheticData(config)
+    ? 'Synthetic, generated locally.'
+    : `Datasets: ${(config?.data?.datasets ?? []).map((d) => `\`${d?.name ?? d}\`${d?.license ? ` (license: ${d.license})` : ''}${d?.classification ? `, ${d.classification}` : ''}`).join('; ') || 'see the training config'}.`}
+See \`data-report.json\` for the record counts, dedupe and PII-scan results,
+and split digests.
 
 ## Limitations and intended use
 
-- Demonstration and integration testing only.
+${isSyntheticData(config) ? `- Demonstration and integration testing only.
 - Synthetic task distribution; behaviour outside it is unmeasured.
-- No safety tuning, no real-world evaluation, no production authorisation.
+- No safety tuning, no real-world evaluation, no production authorisation.` : `- Measured only on the holdout split of the datasets above; behaviour outside
+  that distribution is unmeasured.
+- No safety tuning is applied by this toolkit. Fitness for any production use
+  needs its own review and authorisation.`}
 
 ## Reproduce and roll back
 
@@ -133,8 +139,9 @@ ${files.map((f) => `- \`${f.path}\` (sha256 \`${f.sha256.slice(0, 16)}…\`)`).j
 `;
 }
 
-function renderInferenceDoc({ name, version, artifacts, config }) {
+function renderInferenceDoc({ name, version, artifacts, config, report }) {
   const adapter = artifacts?.adapterCheckpoint;
+  const maxNewTokens = report?.execution?.maxNewTokens ?? 48;
   return `# Reproducible inference and rollback — ${name} ${version}
 
 ## Verify the bundle first
@@ -151,11 +158,12 @@ bundle was modified after export: do not load it.
 \`\`\`js
 import { backends } from 'taskforce-model-foundry';
 
+await backends.loadDefaultBackends();
 const backend = await backends.resolveBackend('${config?.backend ?? 'builtin-js'}');
 const handle = await backend.loadModel({
   file: 'weights/base.json',${adapter ? "\n  attachAdapter: 'weights/adapter.json'," : ''}
 });
-const out = await backend.generate({ handle, prompt: '<your prompt>', maxNewTokens: 34 });
+const out = await backend.generate({ handle, prompt: '<your prompt>', maxNewTokens: ${maxNewTokens} });
 \`\`\`
 
 Generation defaults to temperature 0 (greedy) and is deterministic, so the same prompt and the
@@ -460,7 +468,7 @@ export async function exportModel({
 
   const card = renderModelCard({ name, version, createdAt, report: evalReport, artifacts, config, files });
   await writeFileAtomic(path.join(root, 'model-card.md'), card);
-  const inference = renderInferenceDoc({ name, version, artifacts, config });
+  const inference = renderInferenceDoc({ name, version, artifacts, config, report: evalReport });
   await writeFileAtomic(path.join(root, 'inference.md'), inference);
 
   for (const doc of ['model-card.md', 'inference.md']) {

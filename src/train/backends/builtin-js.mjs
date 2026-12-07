@@ -155,14 +155,20 @@ const backend = {
     }
     handle.model.loadAdapterState(payload.params);
     handle.adapterMeta = payload.meta ?? {};
+    handle.adapterBaseFingerprint = payload.baseFingerprint ?? null;
     handle.kind = 'base+adapter';
     return handle;
   },
 
   // Digest of the base weights; used to bind an adapter to the base it was
   // trained against and to prove in evidence that weights changed.
+  // With a LoRA adapter attached the digest also covers the adapter weights,
+  // so a tuned base+adapter handle is distinguishable from its base (and from
+  // another adapter on the same base). A plain base keeps its original digest,
+  // which adapters record as their baseFingerprint.
   fingerprint(handle) {
-    return sha256Json(handle.model.stateDict());
+    if (!handle.model.loraAttached) return sha256Json(handle.model.stateDict());
+    return sha256Json({ base: handle.model.stateDict(), adapter: handle.model.adapterState() });
   },
 
   async saveModel({ handle, file, kind = 'base', meta = {} } = {}) {

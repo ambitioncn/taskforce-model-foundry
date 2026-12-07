@@ -87,6 +87,7 @@ test('the evaluation job scores checkpoints from disk and gates both ways', asyn
   const handle = await builtin.createModel({ modelConfig: MODEL_CONFIG, tokenizer, seed: 3 });
   const baseFile = `${WORK}/base.json`;
   await builtin.saveModel({ handle, file: baseFile, kind: 'base', meta: { stage: 'test-base' } });
+  const baseFingerprint = builtin.fingerprint(handle);
   await builtin.train({
     handle,
     examples: trainExamples,
@@ -100,7 +101,7 @@ test('the evaluation job scores checkpoints from disk and gates both ways', asyn
     handle,
     file: adapterFile,
     kind: 'adapter',
-    meta: { stage: 'test-lora', baseCheckpoint: baseFile },
+    meta: { stage: 'test-lora', baseCheckpoint: baseFile, baseFingerprint },
   });
 
   const lenient = [
@@ -138,7 +139,9 @@ test('the evaluation job scores checkpoints from disk and gates both ways', asyn
   assert.equal(passing.inputs.splits.trainWithheld, 4);
   assert.equal(passing.lineage.dataReport, 'synthetic-inline');
   assert.equal(passing.lineage.gateDefinitions.length, 2);
-  assert.equal(passing.lineage.baseFingerprint, passing.lineage.tunedFingerprint);
+  // The tuned (base+adapter) fingerprint covers the adapter, so it differs from
+  // the base; the binding is checked against the base recorded in the adapter.
+  assert.notEqual(passing.lineage.baseFingerprint, passing.lineage.tunedFingerprint);
   assert.equal(passing.lineage.adapterBoundToBase, true);
   assert.match(passing.reportDigest, /^[0-9a-f]{64}$/);
 

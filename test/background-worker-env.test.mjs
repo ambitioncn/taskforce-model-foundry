@@ -41,3 +41,23 @@ test('an invalid swap cap fails the start instead of falling back without it', a
     assert.match(run.stderr, /TMF_BACKGROUND_MEMORY_SWAP_MAX must be a systemd size/);
   }
 });
+
+test('the swap cap accepts every systemd size form and rejects others', async () => {
+  const { launchBackgroundWorker } = await import('../src/jobs/async-evaluate.mjs');
+  const saved = { ...process.env };
+  try {
+    process.env.TMF_BACKGROUND_LAUNCHER = 'direct';
+    for (const bad of ['2 GB', '1g', '-1', 'lots', '1P']) {
+      process.env.TMF_BACKGROUND_MEMORY_SWAP_MAX = bad;
+      await assert.rejects(launchBackgroundWorker('/nonexistent', '/tmp/r', '/tmp/s', 'u', '/nonexistent/dir/log'), /must be a systemd size/, bad);
+    }
+    for (const good of ['0', '512M', '1.5G', '1T', '50%', 'infinity']) {
+      process.env.TMF_BACKGROUND_MEMORY_SWAP_MAX = good;
+      // Passes validation and fails later, opening the log in a missing directory.
+      await assert.rejects(launchBackgroundWorker('/nonexistent', '/tmp/r', '/tmp/s', 'u', '/nonexistent/dir/log'), /ENOENT/, good);
+    }
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+  }
+});

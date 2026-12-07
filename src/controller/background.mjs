@@ -1,7 +1,7 @@
 // Optional process host for campaigns. It does not depend on an agent harness;
 // systemd user units are preferred on Linux, with a detached-process fallback.
 import path from 'node:path';
-import { open, mkdir, stat, unlink, readFile } from 'node:fs/promises';
+import { open, mkdir, rm, stat, unlink, readFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -87,8 +87,17 @@ export async function startCampaign({ planFile, resumeCancelled = false } = {}) 
     const statusFile = path.join(attemptDir, 'worker-result.json');
     await writeJson(requestFile, { planFile: loaded.file, inputDigest, attempt, resumeCancelled });
     const requestId = inputDigest.slice(0, 24);
-    const launch = await launchBackgroundWorker(workerFile, requestFile, statusFile,
-      `tmf-campaign-${requestId}-${attempt}`, path.join(attemptDir, 'worker.log'));
+    let launch;
+    try {
+      launch = await launchBackgroundWorker(workerFile, requestFile, statusFile,
+        `tmf-campaign-${requestId}-${attempt}`, path.join(attemptDir, 'worker.log'));
+    } catch (err) {
+      // Nothing was started for this attempt and no launch record points at
+      // it, so remove it: the next start reuses the attempt number instead of
+      // failing on the leftover directory forever.
+      await rm(attemptDir, { recursive: true, force: true });
+      throw err;
+    }
     const record = { ...launch, attempt, requestId, campaignId: loaded.plan.id,
       startedAt: new Date().toISOString(), workerResultFile: statusFile,
       logFile: path.join(attemptDir, 'worker.log') };

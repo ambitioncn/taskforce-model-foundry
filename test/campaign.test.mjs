@@ -108,7 +108,8 @@ test('standalone background campaign deduplicates and reaches a durable decision
   const deadline = Date.now() + 90000;
   while (Date.now() < deadline) {
     final = await backgroundCampaignStatus({ planFile });
-    if (['succeeded', 'failed', 'interrupted'].includes(final.state)) break;
+    // The run persists `succeeded` just before the worker writes its result.
+    if (['failed', 'interrupted'].includes(final.state) || (final.state === 'succeeded' && final.workerResult)) break;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
   assert.equal(final.state, 'succeeded', JSON.stringify({ state: final.run, worker: final.workerResult }));
@@ -117,6 +118,25 @@ test('standalone background campaign deduplicates and reaches a durable decision
   const replay = await startCampaign({ planFile });
   assert.equal(replay.reused, true);
   assert.equal(replay.state, 'succeeded');
+});
+
+test('a failed worker launch does not block later campaign starts', async (t) => {
+  const { planFile } = await fixture(t, { candidateCount: 1 });
+  const saved = { launcher: process.env.TMF_BACKGROUND_LAUNCHER, swap: process.env.TMF_BACKGROUND_MEMORY_SWAP_MAX };
+  t.after(() => {
+    for (const [key, value] of [['TMF_BACKGROUND_LAUNCHER', saved.launcher], ['TMF_BACKGROUND_MEMORY_SWAP_MAX', saved.swap]]) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  process.env.TMF_BACKGROUND_LAUNCHER = 'direct';
+  process.env.TMF_BACKGROUND_MEMORY_SWAP_MAX = '2 GB';
+  const { startCampaign, cancelCampaign } = await import('../src/controller/background.mjs');
+  await assert.rejects(startCampaign({ planFile }), /TMF_BACKGROUND_MEMORY_SWAP_MAX/);
+  delete process.env.TMF_BACKGROUND_MEMORY_SWAP_MAX;
+  const started = await startCampaign({ planFile });
+  assert.equal(started.reused, false);
+  assert.equal(started.launch.attempt, 1);
+  await cancelCampaign({ planFile });
 });
 
 test('CLI runs and queries a campaign without an agent harness', async (t) => {

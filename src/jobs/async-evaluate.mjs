@@ -79,8 +79,8 @@ export async function launchBackgroundWorker(workerPath, requestFile, statusFile
   // Validated before a launcher is chosen: a bad value fails the start instead
   // of being swallowed by the fallback to a direct launch (which has no cap).
   const swapMax = process.env.TMF_BACKGROUND_MEMORY_SWAP_MAX;
-  if (swapMax && !/^\d+[KMG]?$/.test(swapMax)) {
-    throw new Error('TMF_BACKGROUND_MEMORY_SWAP_MAX must be a systemd size such as 0, 512M or 2G');
+  if (swapMax && !/^(?:\d+(?:\.\d+)?[KMGT]?|\d+(?:\.\d+)?%|infinity)$/.test(swapMax)) {
+    throw new Error('TMF_BACKGROUND_MEMORY_SWAP_MAX must be a systemd size such as 0, 512M, 2G, 50% or infinity');
   }
   if (launcher !== 'direct' && process.platform === 'linux') {
     try {

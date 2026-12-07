@@ -540,3 +540,32 @@ test('evaluate and export describe the job with the config it trained with', asy
   assert.ok(manifest.lineage.data.datasets.every((d) => d.license === 'synthetic'));
   assert.doesNotMatch(await fs.readFile(path.join(out, 'model-card.md'), 'utf8'), /CC-BY-4\.0/);
 });
+
+test('evaluate refuses a split file edited after training', async () => {
+  const dir = await tmpdir('split');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.hyper = { ...config.hyper, steps: 10 };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  assert.equal((await tmf(['train', '-C', dir, '--job', 's1', '--json'])).code, 0);
+  const holdout = path.join(dir, '.tmf-run', 's1', 'data', 'holdout.jsonl');
+  const lines = (await fs.readFile(holdout, 'utf8')).trim().split('\n');
+  await fs.writeFile(holdout, lines.slice(0, -3).join('\n') + '\n');
+  const evaluate = await tmf(['evaluate', '-C', dir, '--job', 's1', '--json']);
+  assert.equal(evaluate.code, 1, evaluate.stdout + evaluate.stderr);
+  assert.equal(JSON.parse(evaluate.stdout).code, 'SPLIT_CHANGED');
+  // Expected refusals are clean JSON with stable codes, not stack traces.
+  for (const [args, code] of [
+    [['evaluate', '--job', 'nope'], 'JOB_NOT_FOUND'],
+    [['export', '--job', 'nope', '--out', path.join(dir, 'o')], 'JOB_NOT_FOUND'],
+  ]) {
+    const run = await tmf([...args, '-C', dir, '--json']);
+    assert.equal(run.code, 1, run.stdout + run.stderr);
+    assert.equal(JSON.parse(run.stdout).code, code);
+    assert.doesNotMatch(run.stderr, /\n\s+at /);
+  }
+  await fs.writeFile(path.join(dir, 'report.json'), JSON.stringify({ format: 'tmf-eval-report-v1', reportDigest: 'x' }));
+  const bad = await tmf(['export', '-C', dir, '--job', 's1', '--report', 'report.json', '--out', path.join(dir, 'o'), '--json']);
+  assert.equal(JSON.parse(bad.stdout).code, 'REPORT_INVALID', bad.stdout + bad.stderr);
+});

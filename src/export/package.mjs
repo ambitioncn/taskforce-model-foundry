@@ -126,8 +126,8 @@ ${isSyntheticData(config)
       const name = typeof d === 'string' ? d : (d?.name ?? 'unnamed');
       return `\`${text(name)}\`${d?.license ? ` (license: ${text(d.license)})` : ''}${d?.classification ? `, ${text(d.classification)}` : ''}`;
     }).join('; ') || 'see the training config'}.`}
-See \`data-report.json\` for the record counts, dedupe and PII-scan results,
-and split digests.
+See \`data-report.json\` for the record counts and dedupe and PII-scan
+results; \`manifest.json\` records the split sizes the evaluation used.
 
 ## Limitations and intended use
 

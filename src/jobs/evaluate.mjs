@@ -19,12 +19,20 @@ import { pointerWeightDir, weightTreeDigest } from '../core/weights.mjs';
 // A report handed in from outside (`tmf export --report`) is only usable as a
 // gate record if it still hashes to its own `reportDigest`: otherwise the
 // bundle would claim lineage for numbers nobody evaluated.
+// An eval report that is malformed, altered or for another job: a usage
+// problem the CLI reports cleanly (REPORT_INVALID) rather than as a crash.
+function reportInvalid(message) {
+  const err = new Error(message);
+  err.code = 'REPORT_INVALID';
+  return err;
+}
+
 export function assertReportIntegrity(report, { jobId = null } = {}) {
-  if (!report || typeof report !== 'object') throw new Error('eval report must be an object');
+  if (!report || typeof report !== 'object') throw reportInvalid('eval report must be an object');
   if (report.format !== EVAL_REPORT_FORMAT) {
-    throw new Error(`eval report format mismatch: expected ${EVAL_REPORT_FORMAT}, got ${report.format ?? 'none'}`);
+    throw reportInvalid(`eval report format mismatch: expected ${EVAL_REPORT_FORMAT}, got ${report.format ?? 'none'}`);
   }
-  if (!report.reportDigest) throw new Error('eval report is missing reportDigest');
+  if (!report.reportDigest) throw reportInvalid('eval report is missing reportDigest');
   // Mirror how the digest was produced: `reportDigest` stays as an undefined
   // key (which canonicalizes to null), while `reportFile` — attached only
   // in-memory after the write — must be absent, not undefined.
@@ -32,11 +40,11 @@ export function assertReportIntegrity(report, { jobId = null } = {}) {
   delete canonical.reportFile;
   const recomputed = sha256Json(canonical);
   if (recomputed !== report.reportDigest) {
-    throw new Error(`eval report digest mismatch: file claims ${report.reportDigest}, contents hash to ${recomputed}`);
+    throw reportInvalid(`eval report digest mismatch: file claims ${report.reportDigest}, contents hash to ${recomputed}`);
   }
   const reportJob = report.lineage?.jobId ?? null;
   if (jobId && reportJob && reportJob !== jobId) {
-    throw new Error(`eval report belongs to job ${reportJob}, not ${jobId}`);
+    throw reportInvalid(`eval report belongs to job ${reportJob}, not ${jobId}`);
   }
   return report;
 }

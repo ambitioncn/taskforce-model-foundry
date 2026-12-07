@@ -208,6 +208,12 @@ async function loadEvalSplits({ backend, artifacts, maxSeqLen }) {
   for (const split of EVAL_SPLITS) {
     const file = path.join(artifacts.dataDir, `${split}.jsonl`);
     if (!(await exists(file))) continue;
+    const recorded = artifacts.splitDigests?.[split];
+    if (recorded && recorded !== await sha256File(file)) {
+      const err = new Error(`evaluate: ${file} changed after training (sha256 differs from the one the data step recorded)`);
+      err.code = 'SPLIT_CHANGED';
+      throw err;
+    }
     records[split] = await readJsonl(file);
     // Same backend contract the training job uses: whichever side owns the
     // tokenizer is the side that encodes, so evaluation never feeds a
@@ -228,7 +234,11 @@ async function resolveArtifacts({ artifacts, config, jobId }) {
   const id = jobId ?? `train-${config.project}`;
   assertJobIdConfined(config.runRootAbsolute, id);
   const state = await readJobState(config.runRootAbsolute, id);
-  if (!state) throw new Error(`no durable job state for "${id}" under ${config.runRootAbsolute}; run tmf train first`);
+  if (!state) {
+    const err = new Error(`no durable job state for "${id}" under ${config.runRootAbsolute}; run tmf train first`);
+    err.code = 'JOB_NOT_FOUND';
+    throw err;
+  }
   // Evaluation and export describe the job with this config (lineage, seed,
   // hyperparameters, maxSeqLen for encoding): refuse a config edited since the
   // job trained, the same way a resume refuses it.

@@ -16,8 +16,8 @@ import crypto from 'node:crypto';
 import { runJob, readAuditLog, JobCancelledError, BudgetExceededError } from './runner.mjs';
 import { runDataPipeline } from '../data/pipeline.mjs';
 import { buildTokenizer, encodeRecords } from '../train/dataset.mjs';
-import { ensureDir, readJsonl, writeJson, readJsonIfExists } from '../core/fsx.mjs';
-import { sha256Json } from '../core/hash.mjs';
+import { ensureDir, readJsonl, writeJson, readJsonIfExists, exists } from '../core/fsx.mjs';
+import { sha256Json, sha256File } from '../core/hash.mjs';
 
 export const TRAIN_JOB_KIND = 'train';
 
@@ -201,6 +201,12 @@ export async function runTrainingJob({
           // says when the bundle is built.
           datasets: datasets.map((d) => ({ ...d })),
           reportDigest: sha256Json(report),
+          // Evaluation re-reads these files; their digests let it refuse a
+          // split that was edited after training.
+          splitDigests: Object.fromEntries(await Promise.all(Object.keys(splits).map(async (name) => {
+            const file = splitFile(dataDir, name);
+            return [name, (await exists(file)) ? await sha256File(file) : null];
+          }))),
           splits: Object.fromEntries(Object.entries(splits).map(([k, v]) => [k, v.length])),
         };
       },
@@ -416,7 +422,9 @@ export async function runTrainingJob({
  */
 export function trainingArtifacts(job) {
   if (job?.state !== 'succeeded') {
-    throw new Error(`training job ${job?.jobId ?? '<unknown>'} is ${job?.state ?? 'missing'}, not succeeded`);
+    const err = new Error(`training job ${job?.jobId ?? '<unknown>'} is ${job?.state ?? 'missing'}, not succeeded`);
+    err.code = 'JOB_NOT_SUCCEEDED';
+    throw err;
   }
   const { data, base, train } = job.result ?? {};
   if (!data || !base || !train) throw new Error('training job result is missing step outputs');
@@ -431,5 +439,6 @@ export function trainingArtifacts(job) {
     externalQuality: job.result.externalQuality ?? null,
     // Recorded by jobs trained since this field was added; null for older ones.
     datasets: data.datasets ?? null,
+    splitDigests: data.splitDigests ?? null,
   };
 }

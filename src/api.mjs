@@ -6,7 +6,7 @@
 
 import path from 'node:path';
 import process from 'node:process';
-import { loadConfig, validateConfig, exampleConfig, ConfigError } from './config.mjs';
+import { loadConfig, validateConfig, exampleConfig, ConfigError, usesDemoGates } from './config.mjs';
 import { loadDefaultBackends, probeBackends, resolveBackend, listBackends } from './train/backends/index.mjs';
 import { runTrainingJob, trainingArtifacts } from './jobs/train.mjs';
 import { readJobState, readAuditLog, assertJobIdConfined } from './jobs/runner.mjs';
@@ -96,6 +96,14 @@ export async function doctor({ baseDir = process.cwd(), configFile = null, requi
         level: 'required',
         ok: await exists(file),
         detail: (await exists(file)) ? file : `missing dataset file: ${file}`,
+      });
+    }
+    if (usesDemoGates(config.eval?.gates)) {
+      checks.push({
+        id: 'demo-gates',
+        level: 'optional',
+        ok: false,
+        detail: 'eval.gates are the demo gates written by tmf init: they only show the pipeline works. Replace them with your own thresholds before relying on a passed evaluation.',
       });
     }
     checks.push({

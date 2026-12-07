@@ -128,11 +128,18 @@ function validateBudget(errors, at, raw) {
     // No backend reports spend, so a cost cap could never trigger; accepting
     // it would promise a limit that is not enforced.
     if (key === 'maxCostCny' || key === 'maxCostUsd') {
-      errors.add(`${at}.${key}`, 'cost budgets are not enforced (no backend reports cost); bound the job with maxTokens, maxSteps or maxWallClockMs');
+      errors.add(`${at}.${key}`, 'cost budgets are not enforced (no backend reports cost); bound the job with maxTokens or maxWallClockMs');
       continue;
     }
-    if (!['maxTokens', 'maxSteps', 'maxWallClockMs'].includes(key)) {
-      errors.add(`${at}.${key}`, 'unknown budget key (allowed: maxTokens, maxSteps, maxWallClockMs)');
+    // budget.maxSteps capped the job's pipeline steps (data, base, train,
+    // finalize), not training steps: below 4 it failed a job after training,
+    // above 4 it capped nothing. Training steps are a run budget.
+    if (key === 'maxSteps') {
+      errors.add(`${at}.${key}`, 'is no longer supported (it counted job steps, not training steps); cap training with trainBudget.maxSteps or hyper.steps');
+      continue;
+    }
+    if (!['maxTokens', 'maxWallClockMs'].includes(key)) {
+      errors.add(`${at}.${key}`, 'unknown budget key (allowed: maxTokens, maxWallClockMs)');
       continue;
     }
     if (typeof value !== 'number' || !(value > 0)) {
@@ -512,9 +519,28 @@ export function exampleConfig({ project = 'tmf-project', dataDir = 'data' } = {}
       config: {},
     },
     // lr stays at the small end on purpose: 0.05 oscillates on the builtin-js
-    // AdamW path and loses the holdout improvement, while 0.005 converged
-    // (holdout loss 0.248876 vs 4.82943 baseline on the reference run).
+    // AdamW path and loses the holdout improvement, while 0.005 converges
+    // (holdout loss about 3.0 vs 4.81 baseline on the generated corpus).
     hyper: { steps: 120, lr: 0.005, batchSize: 4 },
     budget: { maxTokens: 2000000, maxWallClockMs: 900000 },
+    // Demo gates, so a first run can complete init -> train -> evaluate ->
+    // export. They still require a real holdout improvement without a
+    // validation regression, but not the absolute loss or exact match the
+    // default gates demand, which a two-minute CPU run cannot reach. The
+    // demo_ prefix is flagged by doctor, the model card and the CLI.
+    eval: { gates: DEMO_GATES.map((gate) => ({ ...gate })) },
   };
+}
+
+export const DEMO_GATE_PREFIX = 'demo_';
+
+export const DEMO_GATES = [
+  { id: 'demo_holdout_loss_improvement', metric: 'improvement.holdoutLossRelative', comparator: 'gte', threshold: 0.2,
+    description: 'DEMO ONLY: holdout loss must drop by at least 20% relative to the baseline. Replace these gates with your own before real use.' },
+  { id: 'demo_no_validation_regression', metric: 'improvement.validationLossRelative', comparator: 'gte', threshold: -0.05,
+    description: 'DEMO ONLY: validation loss must not regress by more than 5% relative. Replace these gates with your own before real use.' },
+];
+
+export function usesDemoGates(gates) {
+  return Array.isArray(gates) && gates.some((gate) => String(gate?.id ?? '').startsWith(DEMO_GATE_PREFIX));
 }

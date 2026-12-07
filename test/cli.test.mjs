@@ -468,3 +468,34 @@ test('tmf export --report with malformed JSON is a usage error, not a stack trac
   assert.match(exported.stderr, /not valid JSON/);
   assert.doesNotMatch(exported.stderr, /\n\s+at /);
 });
+
+test('a default tmf init project completes train, evaluate and export, flagged as demo gates', async () => {
+  const dir = await tmpdir('demo');
+  const init = await tmf(['init', '-C', dir]);
+  assert.equal(init.code, 0, init.stderr);
+  assert.match(init.stdout, /demo gates/);
+  const doctor = JSON.parse((await tmf(['doctor', '-C', dir, '--json'])).stdout);
+  assert.equal(doctor.ok, true);
+  assert.ok(doctor.checks.some((c) => c.id === 'demo-gates' && c.level === 'optional' && !c.ok), 'doctor warns about demo gates');
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'first', '--json'])).code, 0);
+  const evaluate = await tmf(['evaluate', '-C', dir, '--job', 'first', '--json']);
+  assert.equal(evaluate.code, 0, evaluate.stdout + evaluate.stderr);
+  const out = path.join(dir, 'bundle');
+  const exported = await tmf(['export', '-C', dir, '--job', 'first', '--out', out, '--json']);
+  assert.equal(exported.code, 0, exported.stdout + exported.stderr);
+  const card = await fs.readFile(path.join(out, 'model-card.md'), 'utf8');
+  assert.match(card, /\*\*Demo gates\.\*\*/);
+  assert.match(card, /demo_holdout_loss_improvement/);
+});
+
+test('budget.maxSteps is refused with a pointer to the training step budget', async () => {
+  const dir = await tmpdir('jobsteps');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '40'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.budget = { ...config.budget, maxSteps: 3 };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  const validate = await tmf(['config', 'validate', '-C', dir]);
+  assert.notEqual(validate.code, 0);
+  assert.match(validate.stdout + validate.stderr, /budget\.maxSteps.*trainBudget\.maxSteps or hyper\.steps/s);
+});

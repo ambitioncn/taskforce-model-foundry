@@ -6,6 +6,7 @@
 // be packaged at all. That is deliberate -- an export directory is the thing
 // people copy around, and a bundle on disk is a claim of improvement.
 
+import { usesDemoGates } from '../config.mjs';
 import path from 'node:path';
 import { copyFile, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { ensureDir, writeJson, writeFileAtomic, exists } from '../core/fsx.mjs';
@@ -111,7 +112,11 @@ Measured on an independent holdout split that training never saw
 ${gateRows || '| (none recorded) | | | | |'}
 
 Verdict: **${report.verdict?.status}** — ${report.verdict?.summary ?? ''}
-
+${usesDemoGates(report.lineage?.gateDefinitions) ? `
+**Demo gates.** This model was judged by the demo gates \`tmf init\` writes
+(ids \`demo_*\`). They show the pipeline works end to end; they are not a
+quality bar. Do not treat this verdict as fitness for use.
+` : ''}
 ## Training data
 
 ${isSyntheticData(config)

@@ -151,6 +151,7 @@ async function cmdInit(opts, baseDir) {
   out(opts, { configFile: file, datasets: config.data.datasets }, [
     `wrote ${file}`,
     `synthetic corpus in ${corpus.outDir}`,
+    'eval.gates are demo gates (ids demo_*): replace them with your own thresholds before real use',
     'next: tmf doctor, then tmf train',
   ]);
   return 0;

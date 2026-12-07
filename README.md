@@ -200,10 +200,13 @@ trainer checkpoint. Cancellation is **cooperative** -- the Python worker is
 not offered, and there is no rollback beyond the step receipts.
 
 Gate thresholds are project policy, declared under `eval.gates`, and the
-built-in list is only the default. The defaults were calibrated against the
-`builtin-js` demo, so a random-init tiny fixture cannot clear them -- the first
-`hf-peft` export run stopped at `EXPORT_BLOCKED` with exact match 0 after 16
-steps, which is the gate working rather than the export path failing. Declaring
+built-in list is only the default. The defaults are a real quality bar
+(absolute holdout loss and exact match included) that a short CPU demo run
+cannot clear, so `tmf init` writes two **demo gates** instead (ids `demo_*`):
+the tuned model must cut holdout loss by 20% without a validation regression.
+That lets a first run go all the way to an exported bundle; `tmf doctor`
+warns while they are in place, and a bundle judged by them says so in its
+model card. Replace them with your own thresholds before real use. Declaring
 `eval.gates` replaces the default list wholesale instead of merging it, because
 a half-overridden gate set silently drops checks; an empty list, a duplicate
 gate id, an unknown comparator and a `minSamples` without its `sampleMetric`

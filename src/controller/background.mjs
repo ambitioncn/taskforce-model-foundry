@@ -9,7 +9,7 @@ import { ensureDir, readJsonIfExists, writeJson } from '../core/fsx.mjs';
 import { sha256Json } from '../core/hash.mjs';
 import { readJobState } from '../jobs/runner.mjs';
 import { launchBackgroundWorker } from '../jobs/async-evaluate.mjs';
-import { loadCampaign, campaignStatus } from './campaign.mjs';
+import { loadCampaign, locateCampaign, campaignStatus } from './campaign.mjs';
 
 const workerFile = fileURLToPath(new URL('./campaign-worker.mjs', import.meta.url));
 const execFileAsync = promisify(execFile);
@@ -107,8 +107,11 @@ export async function startCampaign({ planFile, resumeCancelled = false } = {}) 
   });
 }
 
+// Status and cancel locate the campaign without validating its inputs (see
+// locateCampaign): an edited or broken plan input must not make a running
+// worker impossible to inspect or stop.
 export async function backgroundCampaignStatus({ planFile } = {}) {
-  const loaded = await loadCampaign(planFile);
+  const loaded = await locateCampaign(planFile);
   const loc = location(loaded);
   const result = await campaignStatus({ planFile });
   const launch = await readJsonIfExists(loc.launchFile);
@@ -117,10 +120,15 @@ export async function backgroundCampaignStatus({ planFile } = {}) {
   const state = result.state?.state ?? (launch ? 'starting' : 'not_started');
   const missingWorker = launch && !workerActive && !workerResult &&
     Date.now() - Date.parse(launch.startedAt) >= 10000;
+  // A worker that wrote its result has exited. If the durable run still
+  // reads non-terminal (a trial hit another runner's job lock and the worker
+  // gave up), the worker's own outcome is the truth, not `running`.
+  const nonTerminal = ['queued', 'running', 'starting'].includes(state);
   return { campaignId: loaded.plan.id,
     state: workerResult?.state === 'failed' ? 'failed'
       : workerResult?.state === 'interrupted' && state === 'cancelled' ? 'interrupted'
-        : ['running', 'starting'].includes(state) && missingWorker ? 'interrupted' : state,
+        : workerResult?.state && nonTerminal ? workerResult.state
+          : nonTerminal && missingWorker ? 'interrupted' : state,
     run: result.state, decision: result.state?.state === 'succeeded'
       ? (await readJsonIfExists(path.join(loc.dir, 'result.json')))?.result ?? null : null,
     launch, workerResult, workerActive };

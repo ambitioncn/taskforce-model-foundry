@@ -309,3 +309,68 @@ test('a trial whose job is locked by another runner leaves the campaign resumabl
   const resumed = await runCampaign({ planFile });
   assert.equal(resumed.state, 'succeeded');
 });
+
+async function directLauncher(t) {
+  const old = process.env.TMF_BACKGROUND_LAUNCHER;
+  process.env.TMF_BACKGROUND_LAUNCHER = 'direct';
+  t.after(() => { if (old === undefined) delete process.env.TMF_BACKGROUND_LAUNCHER; else process.env.TMF_BACKGROUND_LAUNCHER = old; });
+  return import('../src/controller/background.mjs');
+}
+
+async function pollStatus(backgroundCampaignStatus, planFile, predicate) {
+  const deadline = Date.now() + 90000;
+  let status;
+  while (Date.now() < deadline) {
+    status = await backgroundCampaignStatus({ planFile });
+    if (predicate(status)) return status;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`timed out: ${JSON.stringify({ state: status?.state, run: status?.run?.state, worker: status?.workerResult })}`);
+}
+
+test('background status reports a worker that gave up on a locked trial as interrupted, and start continues it', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const { startCampaign, backgroundCampaignStatus, cancelCampaign } = await directLauncher(t);
+  const lockDir = path.join(dir, '.tmf-run', 'fixture--c0', 'run.lock');
+  await fs.mkdir(lockDir, { recursive: true });
+  await fs.writeFile(path.join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, host: os.hostname(), token: 'x', heartbeatAt: new Date().toISOString() }));
+  await startCampaign({ planFile });
+  const stopped = await pollStatus(backgroundCampaignStatus, planFile, (s) => s.workerResult);
+  assert.equal(stopped.workerResult.error.code, 'JOB_LOCKED');
+  assert.equal(stopped.run.state, 'running', 'the durable run is resumable, not terminal');
+  assert.equal(stopped.state, 'interrupted', 'an exited worker is not reported as running');
+  const cancel = await cancelCampaign({ planFile });
+  assert.equal(cancel.cancelRequested, undefined, 'nothing to signal');
+  assert.equal(cancel.state, 'interrupted');
+  await fs.rm(lockDir, { recursive: true });
+  const resumed = await startCampaign({ planFile });
+  assert.equal(resumed.reused, false, 'a plain start continues the interrupted campaign');
+  const done = await pollStatus(backgroundCampaignStatus, planFile, (s) => s.workerResult && s.launch?.attempt === 2);
+  assert.equal(done.state, 'succeeded', JSON.stringify(done.workerResult));
+});
+
+test('a running campaign can be queried and cancelled after one of its inputs becomes invalid', async (t) => {
+  const { dir, planFile } = await fixture(t);
+  for (const name of ['candidate-0.json', 'candidate-1.json']) {
+    const file = path.join(dir, name);
+    const config = JSON.parse(await fs.readFile(file));
+    config.hyper.steps = 400;
+    await fs.writeFile(file, JSON.stringify(config));
+  }
+  const plan = JSON.parse(await fs.readFile(planFile));
+  plan.budget.maxTotalTrainSteps = 800;
+  await fs.writeFile(planFile, JSON.stringify(plan));
+  const { startCampaign, backgroundCampaignStatus, cancelCampaign } = await directLauncher(t);
+  const first = await startCampaign({ planFile });
+  t.after(() => { try { process.kill(first.launch.pid, 'SIGKILL'); } catch { /* already exited */ } });
+  await pollStatus(backgroundCampaignStatus, planFile, (s) => s.run?.state === 'running');
+  await fs.writeFile(path.join(dir, 'candidate-1.json'), '{ broken');
+  await assert.rejects(() => loadCampaign(planFile), /not valid JSON|invalid config/);
+  const running = await backgroundCampaignStatus({ planFile });
+  assert.equal(running.state, 'running');
+  const cancel = await cancelCampaign({ planFile });
+  assert.equal(cancel.cancelRequested, true);
+  const cancelled = await pollStatus(backgroundCampaignStatus, planFile, (s) => s.workerResult);
+  assert.equal(cancelled.workerResult.state, 'cancelled');
+  assert.equal((await campaignStatus({ planFile })).state.state, 'cancelled');
+});

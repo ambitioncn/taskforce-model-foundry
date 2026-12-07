@@ -346,9 +346,47 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
     input, signal, resume: true, resumeCancelled });
 }
 
+/**
+ * Find a campaign's run directory from the plan id and the runRoot its
+ * configs name, without validating candidates, datasets or gates. Status and
+ * cancel must keep working after a plan input was edited or broken, or a
+ * running worker could no longer be inspected or stopped. Every config the
+ * plan names is a possible runRoot (one may have been edited since the
+ * start); the first that already holds this campaign wins.
+ */
+export async function locateCampaign(planFile) {
+  const file = path.resolve(planFile);
+  const baseDir = path.dirname(file);
+  const plan = await readJson(file);
+  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) throw new Error('campaign must be an object');
+  if (!ID.test(plan.id ?? '')) throw new Error('campaign.id must be a safe identifier');
+  const configFiles = [];
+  for (const [index, candidate] of (Array.isArray(plan.candidates) ? plan.candidates : []).entries()) {
+    configFiles.push(confinedFile(baseDir, candidate?.configFile, `campaign.candidates[${index}].configFile`));
+  }
+  if (plan.proposal && typeof plan.proposal === 'object') {
+    configFiles.push(confinedFile(baseDir, plan.proposal.baseConfigFile, 'campaign.proposal.baseConfigFile'));
+  }
+  const runRoots = [];
+  for (const configFile of configFiles) {
+    let raw = null;
+    try { raw = await readJson(configFile); } catch { raw = null; }
+    // Same resolution as loadConfig: relative to the config's own directory,
+    // with the config default when unset (or unreadable).
+    const runRoot = typeof raw?.runRoot === 'string' && raw.runRoot ? raw.runRoot : '.tmf-run';
+    const absolute = path.resolve(path.dirname(configFile), runRoot);
+    if (!runRoots.includes(absolute)) runRoots.push(absolute);
+  }
+  if (runRoots.length === 0) throw new Error('campaign names no candidate or proposal config');
+  for (const runRoot of runRoots) {
+    if (await exists(path.join(runRoot, 'campaigns', plan.id))) return { file, plan, runRoot };
+  }
+  return { file, plan, runRoot: runRoots[0] };
+}
+
 export async function campaignStatus({ planFile } = {}) {
-  const loaded = await loadCampaign(planFile);
-  const root = path.join(loaded.runRoot, 'campaigns');
-  const state = await readJobState(root, loaded.plan.id);
-  return { found: Boolean(state), state, audit: state ? await readAuditLog(root, loaded.plan.id) : [] };
+  const located = await locateCampaign(planFile);
+  const root = path.join(located.runRoot, 'campaigns');
+  const state = await readJobState(root, located.plan.id);
+  return { found: Boolean(state), state, audit: state ? await readAuditLog(root, located.plan.id) : [] };
 }

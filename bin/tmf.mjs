@@ -148,7 +148,9 @@ async function cmdInit(opts, baseDir) {
   const corpus = await synthesize({ baseDir, outDir: dataDir, taskCount: opts.count ?? 160 });
   config.data.datasets = Object.entries(corpus.files ?? {}).map(([name, p]) => ({
     name,
-    path: path.relative(baseDir, p),
+    // Relative to the config file, which is how loadConfig resolves it
+    // (tmf init -c sub/tmf.config.json used to write paths relative to -C).
+    path: path.relative(path.dirname(file), p),
     format: 'jsonl',
     license: 'synthetic',
     source: 'tmf synth',

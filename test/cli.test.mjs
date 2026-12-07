@@ -569,3 +569,24 @@ test('evaluate refuses a split file edited after training', async () => {
   const bad = await tmf(['export', '-C', dir, '--job', 's1', '--report', 'report.json', '--out', path.join(dir, 'o'), '--json']);
   assert.equal(JSON.parse(bad.stdout).code, 'REPORT_INVALID', bad.stdout + bad.stderr);
 });
+
+test('init with a config in a subdirectory, and data.config / hyper.lora validation', async () => {
+  const dir = await tmpdir('subconf');
+  assert.equal((await tmf(['init', '-C', dir, '-c', 'conf/tmf.config.json', '--count', '60'])).code, 0);
+  const doctor = await tmf(['doctor', '-C', dir, '-c', 'conf/tmf.config.json', '--json']);
+  assert.equal(doctor.code, 0, doctor.stdout + doctor.stderr);
+  const configFile = path.join(dir, 'conf', 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  for (const [patch, expected] of [
+    [{ data: { ...config.data, config: { spilt: {} } } }, /data\.config\.spilt/],
+    [{ data: { ...config.data, config: { pii: { policy: 'fail', blockSeverity: 'critcal' } } } }, /data\.config\.pii\.blockSeverity/],
+    [{ hyper: { ...config.hyper, lora: { rank: 0 } } }, /hyper\.lora\.rank/],
+    [{ hyper: { ...config.hyper, lora: { alpha: 'x' } } }, /hyper\.lora\.alpha/],
+    [{ hyper: { ...config.hyper, lora: { rnak: 8 } } }, /hyper\.lora\.rnak/],
+  ]) {
+    await fs.writeFile(configFile, JSON.stringify({ ...config, ...patch }));
+    const validate = await tmf(['config', 'validate', '-C', dir, '-c', 'conf/tmf.config.json']);
+    assert.notEqual(validate.code, 0, JSON.stringify(patch));
+    assert.match(validate.stdout + validate.stderr, expected, JSON.stringify(patch));
+  }
+});

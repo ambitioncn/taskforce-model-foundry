@@ -380,8 +380,20 @@ export async function exportModel({
     await rm(staging, { recursive: true, force: true });
     throw err;
   }
-  await rm(finalRoot, { recursive: true, force: true });
-  await rename(staging, finalRoot);
+  // Swap in the new bundle without a window where the previous one is already
+  // deleted: move it aside, rename, then drop it. If the rename fails (e.g. a
+  // concurrent export took the path), restore the previous bundle and clean
+  // up this staging directory instead of leaving both lost or stranded.
+  const previous = (await exists(finalRoot)) ? `${staging}.previous` : null;
+  if (previous) await rename(finalRoot, previous);
+  try {
+    await rename(staging, finalRoot);
+  } catch (err) {
+    if (previous && !(await exists(finalRoot))) await rename(previous, finalRoot).catch(() => {});
+    await rm(staging, { recursive: true, force: true });
+    throw err;
+  }
+  if (previous) await rm(previous, { recursive: true, force: true });
   return { ...built, outDir: finalRoot, manifestFile: path.join(finalRoot, 'manifest.json'),
     checksumsFile: path.join(finalRoot, 'checksums.txt') };
 

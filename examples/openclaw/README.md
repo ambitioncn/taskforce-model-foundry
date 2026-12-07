@@ -54,3 +54,49 @@ and one real terminal delivery before relying on alerts. Use an OpenClaw
 delivery route to the job's owner, and explicitly say that the GPU job
 **stopped**, whether another job will start, and whether the overall
 acceptance contract passed.
+
+## Durable outer continuation (separate from terminal notifications)
+
+`outer-continuation-gate.mjs` exports `renderContinuationGate(statePath,
+{ recoveryMs })`. Call it with your private absolute controller-state path and
+install the returned JavaScript body as a recurring OpenClaw condition trigger
+(e.g. every five minutes). It uses the condition runtime's `exec` and `trigger`
+bindings; paths are shell-quoted and then JSON-encoded, not pasted as code.
+It does not install or change a scheduler. Verify your runtime supports these
+bindings and commits returned trigger state **only after payload success**.
+Do not silently depend on an unsupported `next_check` action or on a one-shot
+job surviving completion. Use one durable controller, not duplicate watchers.
+
+A synthetic state document (keep actual state outside the repository):
+
+```json
+{"revision":1,"status":"active","phase":"preflight","nextDueAt":"2030-01-01T00:00:00Z"}
+```
+
+Active, due revisions fire; future due times and unchanged revisions stay quiet
+without inference. After one hour an unchanged active revision fires for recovery
+(configurable). If a payload fails, leave the previous trigger state uncommitted
+so the next tick retries. Missing/malformed state throws rather than hiding an
+error. Blocked/complete states are quiet. Test actual scheduler retry semantics
+and one owner-routed terminal delivery before relying on the installation.
+
+The payload must do **one bounded phase**, then atomically persist revision + 1,
+phase, status, nextDueAt and durable evidence/job IDs before returning success.
+Verify existing effects before retrying; a trigger cursor is not an exactly-once
+launch guarantee. Reconcile live worker identity and receipts to avoid duplicate
+GPU submissions. Bound phase/global budgets and deadlines, enforce approval/data
+and frozen acceptance gates before each launch, and stop resources on failure.
+Persist immutable launch contracts and use approved checkpoints/data only.
+
+A successful worker or exhausted candidate search completes a **phase**, not the
+overall objective. Keep status active while authorized next phases remain. Mark
+blocked only with a concrete dependency and resume condition, after checking
+other authorized routes; notify once. Mark complete only when the entire frozen
+acceptance contract passes. Keep terminal notifications separate from execution.
+On no material change, retain revision and use `no_change`/`NO_REPLY`.
+
+Run the fixture-only gate tests (no scheduler, GPU, or private files required):
+
+```bash
+node examples/openclaw/outer-continuation-gate.test.mjs
+```

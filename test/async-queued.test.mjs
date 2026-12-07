@@ -51,3 +51,17 @@ test('a queued training request whose worker is gone becomes interrupted; a live
   const dead = await backgroundTrainingStatus({ baseDir: dir, configFile, jobId: 'j', requestId: REQUEST_ID });
   assert.equal(dead.state, 'interrupted');
 });
+
+test('a cancel requested while queued ends as cancelled once the worker is known never to start', async (t) => {
+  const { dir, configFile, runRoot } = await project(t);
+  const reqDir = path.join(runRoot, 'j', 'background-training', REQUEST_ID);
+  const old = new Date(Date.now() - QUEUE_GRACE_MS - 1000).toISOString();
+  await writeJson(path.join(reqDir, 'status.json'), { ...queued(old), state: 'cancel_requested' });
+  await writeJson(path.join(reqDir, 'attempt-1', 'launch.json'), { launcher: 'direct', pid: process.pid });
+  const alive = await backgroundTrainingStatus({ baseDir: dir, configFile, jobId: 'j', requestId: REQUEST_ID });
+  assert.equal(alive.state, 'cancel_requested', 'a live worker still gets to see the cancel');
+  await writeJson(path.join(reqDir, 'attempt-1', 'launch.json'), { launcher: 'direct', pid: deadPid() });
+  const dead = await backgroundTrainingStatus({ baseDir: dir, configFile, jobId: 'j', requestId: REQUEST_ID });
+  assert.equal(dead.state, 'cancelled');
+  assert.equal(dead.error.code, 'CANCELLED_BEFORE_START');
+});

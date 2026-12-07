@@ -65,9 +65,18 @@ export async function launchMayBeAlive(launch) {
  * be retried. After the grace period, a dead launch becomes `interrupted`.
  */
 export async function reconcileQueued(status, launch, statusFile, now = Date.now()) {
-  if (status?.state !== 'queued' || !launch) return null;
+  if (!['queued', 'cancel_requested'].includes(status?.state) || !launch) return null;
   if (now - Date.parse(status.createdAt) < QUEUE_GRACE_MS) return null;
   if (await launchMayBeAlive(launch)) return null;
+  // A cancel that landed while the request was queued, for a worker that never
+  // started, is simply done: without this the request stayed cancel_requested
+  // forever and its job id could not be used again.
+  if (status.state === 'cancel_requested') {
+    const cancelled = { ...status, ...launch, state: 'cancelled', finishedAt: new Date(now).toISOString(),
+      error: { code: 'CANCELLED_BEFORE_START', message: 'cancelled before the worker started' } };
+    await writeJson(statusFile, cancelled);
+    return cancelled;
+  }
   const interrupted = { ...status, ...launch, state: 'interrupted', finishedAt: new Date(now).toISOString(),
     error: { code: 'WORKER_NEVER_STARTED', message: 'worker exited before reporting running; retry the same request explicitly' } };
   await writeJson(statusFile, interrupted);

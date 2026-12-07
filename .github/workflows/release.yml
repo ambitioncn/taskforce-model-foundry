@@ -51,12 +51,12 @@ jobs:
     outputs:
       sha: ${{ steps.meta.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.commit || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - id: meta
@@ -103,13 +103,13 @@ jobs:
       SHA: ${{ needs.verify.outputs.sha }}
       DRY_RUN: ${{ inputs.dry_run }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ needs.verify.outputs.sha }}
           fetch-depth: 0
       # No registry-url: setup-node would inject a placeholder NODE_AUTH_TOKEN
       # that takes precedence over npm's trusted-publisher OIDC exchange.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - name: Release notes from CHANGELOG.md

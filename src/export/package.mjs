@@ -11,6 +11,7 @@ import { copyFile, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { ensureDir, writeJson, writeFileAtomic, exists } from '../core/fsx.mjs';
 import { sha256File, sha256Json, stableStringify } from '../core/hash.mjs';
 import { DEFAULT_GATES } from '../eval/gates.mjs';
+import { usesDemoGates } from '../config.mjs';
 import { VERSION } from '../version.mjs';
 import { assertReportIntegrity } from '../jobs/evaluate.mjs';
 import { EMBED_EXTENSIONS, EMBED_MAX_DEPTH, weightEntriesDigest } from '../core/weights.mjs';
@@ -111,7 +112,11 @@ Measured on an independent holdout split that training never saw
 ${gateRows || '| (none recorded) | | | | |'}
 
 Verdict: **${report.verdict?.status}** — ${report.verdict?.summary ?? ''}
-
+${usesDemoGates(report.lineage?.gateDefinitions) ? `
+**Demo gates.** This model was judged by the demo gates \`tmf init\` writes
+(ids \`demo_*\`). They show the pipeline works end to end; they are not a
+quality bar. Do not treat this verdict as fitness for use.
+` : ''}
 ## Training data
 
 ${isSyntheticData(config)
@@ -442,6 +447,8 @@ export async function exportModel({
       reportDigest: evalReport.reportDigest ?? null,
       independence: evalReport.independence ?? null,
       gates: evalReport.gates?.results ?? [],
+      // Judged by the tmf init demo gates: a pipeline check, not a quality bar.
+      demoGates: usesDemoGates(evalReport.lineage?.gateDefinitions),
       lineage: evalReport.lineage ?? null,
     },
     externalQuality: externalQuality ? {

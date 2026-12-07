@@ -382,7 +382,7 @@ test('JOB_LOCKED and a refused export target get clean messages and stable exit 
 
 test('config validation covers trainBudget, model keys and optimizer ranges', async () => {
   const dir = await tmpdir('strict');
-  assert.equal((await tmf(['init', '-C', dir, '--count', '40'])).code, 0);
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
   const configFile = path.join(dir, 'tmf.config.json');
   const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
   const cases = [
@@ -461,10 +461,54 @@ test('an exported bundle runs its own inference.md recipe and describes its data
 
 test('tmf export --report with malformed JSON is a usage error, not a stack trace', async () => {
   const dir = await tmpdir('badreport');
-  assert.equal((await tmf(['init', '-C', dir, '--count', '40'])).code, 0);
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
   await fs.writeFile(path.join(dir, 'report.json'), '{ not json');
   const exported = await tmf(['export', '-C', dir, '--job', 'x', '--report', 'report.json']);
   assert.equal(exported.code, 2, exported.stdout + exported.stderr);
   assert.match(exported.stderr, /not valid JSON/);
   assert.doesNotMatch(exported.stderr, /\n\s+at /);
+});
+
+test('a default tmf init project completes train, evaluate and export, flagged as demo gates', async () => {
+  const dir = await tmpdir('demo');
+  const init = await tmf(['init', '-C', dir]);
+  assert.equal(init.code, 0, init.stderr);
+  assert.match(init.stdout, /demo gates/);
+  const doctor = JSON.parse((await tmf(['doctor', '-C', dir, '--json'])).stdout);
+  assert.equal(doctor.ok, true);
+  assert.ok(doctor.checks.some((c) => c.id === 'demo-gates' && c.level === 'optional' && !c.ok), 'doctor warns about demo gates');
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'first', '--json'])).code, 0);
+  const evaluate = await tmf(['evaluate', '-C', dir, '--job', 'first', '--json']);
+  assert.equal(evaluate.code, 0, evaluate.stdout + evaluate.stderr);
+  const out = path.join(dir, 'bundle');
+  const exported = await tmf(['export', '-C', dir, '--job', 'first', '--out', out, '--json']);
+  assert.equal(exported.code, 0, exported.stdout + exported.stderr);
+  const card = await fs.readFile(path.join(out, 'model-card.md'), 'utf8');
+  assert.match(card, /\*\*Demo gates\.\*\*/);
+  assert.match(card, /demo_holdout_loss_improvement/);
+  const manifest = JSON.parse(await fs.readFile(path.join(out, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.lineage.evaluation.demoGates, true);
+  // A campaign decides on its frozen gates, so the demo gates are refused there.
+  await fs.writeFile(path.join(dir, 'campaign.json'), JSON.stringify({ format: 'tmf-campaign-v1', id: 'c1',
+    candidates: [{ id: 'a', configFile: 'tmf.config.json' }],
+    budget: { maxTrials: 1, maxTotalTrainSteps: 400, deadlineAt: '2099-12-01T00:00:00Z' },
+    policy: { stopOnTechnicalPass: true, rankMetric: 'tuned.holdout.loss', direction: 'min' } }));
+  const { loadCampaign } = await import('../src/controller/campaign.mjs');
+  await assert.rejects(loadCampaign(path.join(dir, 'campaign.json')), /demo gates/);
+  // A project too small to train is refused at init.
+  const tiny = await tmf(['init', '-C', await tmpdir('tiny'), '--count', '40']);
+  assert.equal(tiny.code, 2);
+  assert.match(tiny.stderr, /at least 60/);
+});
+
+test('budget.maxSteps is refused with a pointer to the training step budget', async () => {
+  const dir = await tmpdir('jobsteps');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.budget = { ...config.budget, maxSteps: 3 };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  const validate = await tmf(['config', 'validate', '-C', dir]);
+  assert.notEqual(validate.code, 0);
+  assert.match(validate.stdout + validate.stderr, /budget\.maxSteps.*trainBudget\.maxSteps or hyper\.steps/s);
 });

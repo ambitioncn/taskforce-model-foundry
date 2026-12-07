@@ -130,11 +130,18 @@ async function cmdDoctor(opts, baseDir) {
   return report.ok ? 0 : 1;
 }
 
+const INIT_MIN_COUNT = 60;
+
 async function cmdInit(opts, baseDir) {
   const file = path.resolve(baseDir, opts.config ?? DEFAULT_CONFIG_FILES[0]);
   if (await exists(file)) {
     console.error(`refusing to overwrite existing config: ${file}`);
     return 1;
+  }
+  // Fewer tasks leave the holdout below the minimum number of scorable pairs,
+  // so the generated project could not train at all.
+  if (opts.count !== undefined && opts.count < INIT_MIN_COUNT) {
+    throw new UsageError(`tmf init needs --count of at least ${INIT_MIN_COUNT} so the holdout has enough scorable pairs (got ${opts.count})`);
   }
   const dataDir = opts.out ?? 'data';
   const config = exampleConfig({ project: path.basename(baseDir), dataDir });
@@ -151,6 +158,7 @@ async function cmdInit(opts, baseDir) {
   out(opts, { configFile: file, datasets: config.data.datasets }, [
     `wrote ${file}`,
     `synthetic corpus in ${corpus.outDir}`,
+    'eval.gates are demo gates (ids demo_*): replace them with your own thresholds before real use',
     'next: tmf doctor, then tmf train',
   ]);
   return 0;

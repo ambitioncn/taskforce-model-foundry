@@ -50,9 +50,17 @@ mkdir my-foundry && cd my-foundry
 tmf init --count 160
 ```
 
-This writes `tmf.config.json` plus a synthetic corpus under `data/`. `init`
+This writes `tmf.config.json` plus a synthetic corpus under `data/` (`--count`
+must be at least 60, or the holdout has too few scorable pairs to train). `init`
 refuses to overwrite an existing config (exit code 1), so re-running it cannot
-silently destroy your settings. To regenerate only the corpus later:
+silently destroy your settings.
+
+The generated config carries two **demo gates** in `eval.gates` (ids `demo_*`):
+the tuned model must cut holdout loss by 20% without a validation regression.
+They let this walkthrough reach an exported bundle; they are not a quality bar.
+`tmf doctor` warns while they are in place, a bundle judged by them says so in
+its model card, and campaigns refuse them. Replace them with your own
+thresholds before real use. To regenerate only the corpus later:
 
 ```bash
 tmf synth --out data --count 320
@@ -94,11 +102,11 @@ each one is checkpointed. Useful properties:
 | key | default | why |
 | --- | --- | --- |
 | `steps` | `120` | enough to see the loss move on a first run; raise it for real jobs |
-| `lr` | `0.005` | `0.05` oscillates on the builtin-js AdamW path and the holdout improvement disappears |
+| `lr` | `0.005` | a conservative start; tune it against the holdout gates, not the training loss |
 | `batchSize` | `4` | keeps a CPU-only run inside the default wall-clock budget |
 
-Raising `lr` back toward `0.05` is the single most common way to make a run
-look trained while the evaluation gates reject it.
+Judge a change to `steps` or `lr` by the holdout gates, not the training loss:
+a run can look trained while the independent evaluation rejects it.
 
 ## 6. Inspect what happened
 

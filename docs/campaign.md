@@ -34,7 +34,8 @@ explicit-candidate campaign looks like this:
 ```
 
 Each candidate is a normal Foundry config and must explicitly declare
-`eval.gates`; demo defaults are rejected. Candidates must have the same
+`eval.gates`; the built-in default gates and the `demo_*` gates `tmf init`
+writes are both rejected. Candidates must have the same
 project, backend, mode, model, dataset definitions and bytes, and technical
 and external-quality contracts. Hyperparameters and seed may differ. Before
 execution the controller fingerprints the manifest, configs and datasets; any

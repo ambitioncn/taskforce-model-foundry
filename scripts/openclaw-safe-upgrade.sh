@@ -7,9 +7,13 @@ usage() {
   exit 2
 }
 
+# The upgrade unit is named outside tmf-* so that the worker's own preflight,
+# which runs inside it, does not see itself as an active Foundry job. Units
+# from older copies of this script (tmf-openclaw-upgrade-*) are ignored for the
+# same reason; concurrent upgrades are excluded by the worker's flock.
 active_jobs() {
   systemctl --user list-units --type=service --state=running --no-legend 'tmf-*.service' |
-    awk 'NF { print $1 }'
+    awk 'NF && $1 !~ /^tmf-openclaw-upgrade-/ { print $1 }'
 }
 
 preflight() {
@@ -31,7 +35,7 @@ preflight() {
   fi
   if command -v pgrep >/dev/null; then
     local workers
-    workers="$(pgrep -af '[h]f_peft_runner.py|[a]sync-(train|evaluate)-worker.mjs' || true)"
+    workers="$(pgrep -u "$(id -u)" -af '[h]f_peft_runner.py|[a]sync-(train|evaluate)-worker.mjs' || true)"
     if [[ -n "$workers" ]]; then
       printf 'Active Foundry workers; upgrade deferred:\n%s\n' "$workers" >&2
       return 1
@@ -126,7 +130,7 @@ mkdir -p "$state_root"
 result_dir="$(mktemp -d "$state_root/upgrade-XXXXXXXX")"
 # Copy before dispatch: the installed package may be replaced during the update.
 cp "${BASH_SOURCE[0]}" "$result_dir/worker.sh"
-unit="tmf-openclaw-upgrade-$(date +%s)-$$"
+unit="openclaw-tmf-upgrade-$(date +%s)-$$"
 systemd-run --user --collect --setenv="PATH=$PATH" --unit "$unit" \
   /bin/bash "$result_dir/worker.sh" --worker "$version" "$result_dir"
 printf 'Started %s; inspect %s/result and %s/upgrade.log after Gateway reconnects.\n' "$unit" "$result_dir" "$result_dir"

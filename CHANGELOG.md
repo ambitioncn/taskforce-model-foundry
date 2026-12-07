@@ -20,6 +20,22 @@ All notable changes to this project are recorded here. Releases before
   malformed JSON is a usage error.
 - The placeholder filter matches whole words ("Mastodon" is no longer dropped
   for "todo"); very long texts and runs no longer overflow the stack.
+- hf-peft `full-finetune` results load as a complete model, so they can be
+  evaluated, gated and exported (every evaluation used to fail); LoRA training
+  on top of a full model is refused instead of silently training every
+  parameter.
+- hf-peft honours `hyper.weightDecay`, `clipNorm`, `warmupRatio` and
+  `minLrRatio` (campaign candidates that varied them trained identically) and
+  keeps a fractional LoRA alpha; set hyper keys override the matching
+  `model.hf` options, reported in `metrics.hyperOverrides`.
+- A proposal campaign whose base config sits in a subdirectory resolves its
+  candidates like the base config (the first trial failed with "dataset
+  changed").
+- A cancel requested while a background request was still queued ends as
+  `cancelled` when the worker never started, instead of blocking the job id.
+- OpenClaw terminal observer example: events are keyed by attempt (a retry
+  that ends in the same state alerts again) and `budget_exceeded` is terminal;
+  the review ledger rejects boolean indexes.
 
 ### Behaviour changes
 
@@ -29,6 +45,8 @@ All notable changes to this project are recorded here. Releases before
 | A `trainBudget.maxTokens` smaller than the first batch is an error | Raise it or lower `hyper.batchSize` |
 | builtin-js `lineage.tunedFingerprint` of an adapter run differs from the base fingerprint; an adapter that recorded no base digest reports `adapterBoundToBase: null` | Re-run the external quality scorer after re-evaluating a builtin LoRA job: a quality report bound to the old `tunedFingerprint` no longer matches |
 | `trainBudget: { maxSteps: null }` needs `maxSeconds` or `maxTokens` | Add one, or omit `maxSteps` |
+| An hf-peft config that already set `hyper.weightDecay`, `clipNorm`, `warmupRatio` or `minLrRatio` now trains with them, so its run binding changes and older checkpoints of that run are not resumed | Nothing; the run restarts from step 0 with the settings it declared |
+| The OpenClaw observer example's event key includes the attempt | A deduplicating trigger may alert once more for receipts seen before the upgrade |
 
 ## 0.5.1 - 2026-12-07
 

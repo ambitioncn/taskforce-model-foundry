@@ -740,10 +740,66 @@ OPS = {"train": op_train, "evaluate": op_evaluate, "evaluate_bundle": op_evaluat
        "generate": op_generate, "generate_batch": op_generate_batch}
 
 
+def exit_with_parent():
+    """Stop when the Node process that started this worker dies.
+
+    Node can die without killing its child (SIGKILL, OOM, a wrapper's
+    timeout). An orphaned worker would keep training and writing checkpoints
+    while the lease is taken over and a resume starts a second worker in the
+    same directory, and the tokens it spends would never be charged. Node
+    passes its pid in TMF_PARENT_PID; a worker started by hand (the rendered
+    hf-peft-train.sh, nohup) has none and is left alone. On Linux the kernel
+    also kills the worker with its direct parent (PR_SET_PDEATHSIG); a
+    watchdog thread checks the Node pid on every platform, which covers a
+    parent that died before this call and wrapper interpreters that do not
+    exec. Progress up to the last checkpoint is kept, as with a cancellation.
+    """
+    try:
+        node_pid = int(os.environ.get("TMF_PARENT_PID", ""))
+    except ValueError:
+        return
+    if node_pid <= 1:
+        return
+
+    def node_alive():
+        try:
+            os.kill(node_pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    # When Node is the direct parent, a change of parent also means it died:
+    # this catches a killed Node that is still a zombie (os.kill(pid, 0)
+    # succeeds on a zombie) where PR_SET_PDEATHSIG is unavailable.
+    direct_parent = os.getppid() == node_pid
+    if sys.platform.startswith("linux") and direct_parent:
+        try:
+            import ctypes
+            import signal
+            ctypes.CDLL(None, use_errno=True).prctl(1, int(signal.SIGKILL))  # PR_SET_PDEATHSIG
+        except Exception:  # noqa: BLE001 - the watchdog below still applies
+            pass
+    if not node_alive():
+        os._exit(137)
+
+    import threading
+
+    def watch():
+        while True:
+            time.sleep(1)
+            if not node_alive() or (direct_parent and os.getppid() != node_pid):
+                os._exit(137)
+
+    threading.Thread(target=watch, name="tmf-parent-watch", daemon=True).start()
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: hf_peft_runner.py <spec.json>", file=sys.stderr)
         return 2
+    exit_with_parent()
     with open(sys.argv[1], "r", encoding="utf-8") as fh:
         spec = json.load(fh)
     spec["_appliedLimits"] = apply_limits(spec)

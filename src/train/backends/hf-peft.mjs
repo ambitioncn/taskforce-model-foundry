@@ -21,12 +21,15 @@
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomic, ensureDir, readJson } from '../../core/fsx.mjs';
 import { sha256File, sha256Json } from '../../core/hash.mjs';
 import { resolveStepBudget } from './builtin-js.mjs';
+import { bundledWeightDir } from '../../core/weights.mjs';
 
 // `datasets` and `accelerate` are imported by the training path, so a probe
 // that omitted them would report "available" for an environment that cannot
@@ -47,11 +50,28 @@ function pythonBin() {
   return process.env.TMF_PYTHON || 'python3';
 }
 
+// Environment for a Python worker. Empty and relative PYTHONPATH entries
+// resolve against the working directory, so Python would import from it at
+// startup (sitecustomize.py runs before any script code): only absolute
+// entries are kept. TMF_PARENT_PID arms the worker's parent-death guard.
+function workerEnv() {
+  const env = { ...process.env, TMF_PARENT_PID: String(process.pid) };
+  if (env.PYTHONPATH !== undefined) {
+    const kept = env.PYTHONPATH.split(path.delimiter).filter((entry) => entry && path.isAbsolute(entry));
+    if (kept.length) env.PYTHONPATH = kept.join(path.delimiter); else delete env.PYTHONPATH;
+  }
+  return env;
+}
+
 function runPython(args, { timeoutMs = 600000, cwd, signal } = {}) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(pythonBin(), args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+      // TMF_PARENT_PID lets the worker stop when this process dies, even if
+      // it died before the worker could arm its own guard.
+      child = spawn(pythonBin(), args, {
+        cwd, stdio: ['ignore', 'pipe', 'pipe'], env: workerEnv(),
+      });
     } catch (err) {
       resolve({ code: -1, stdout: '', stderr: err.message, spawnFailed: true });
       return;
@@ -93,7 +113,14 @@ function runPython(args, { timeoutMs = 600000, cwd, signal } = {}) {
   });
 }
 
+// Run with python -c, which puts the working directory first on sys.path (an
+// empty PYTHONPATH entry adds it again as an absolute path): drop it before any
+// other import, or a json.py/torch.py in the directory the CLI was started
+// from would be imported (and executed) by the probe.
 const PROBE_SCRIPT = `
+import os, sys
+_cwd = os.getcwd()
+sys.path = [p for p in sys.path if p not in ('', '.') and os.path.abspath(p) != _cwd]
 import json, importlib
 report = {}
 for name in ${JSON.stringify(REQUIRED_PYTHON_PACKAGES)}:
@@ -266,6 +293,21 @@ export async function bindResumeCheckpoint(outDir, binding) {
   return checkpoints.find((checkpoint) => trainerStateReadable(checkpoint.path))?.path ?? null;
 }
 
+// Scratch space for one evaluate/generate call. A caller-supplied outDir is
+// used as is; otherwise every call gets its own directory, because a shared
+// fixed path let two overlapping evaluations (two tools in one Gateway, two
+// CLIs in one directory) read each other's spec, model and prompts. The
+// private directory is always removed; a failure carries the worker's stderr.
+async function scratchDir(outDir, op) {
+  if (outDir) {
+    await ensureDir(outDir);
+    return { dir: outDir, done: async () => {} };
+  }
+  const dir = await mkdtemp(path.join(os.tmpdir(), `tmf-hf-peft-${op}-`));
+  return { dir, done: () => rm(dir, { recursive: true, force: true }) };
+}
+
+
 async function writeSpec(spec, { outDir, op }) {
   await ensureDir(outDir);
   const file = path.join(outDir, `hf-peft-${op}-spec.json`);
@@ -379,16 +421,14 @@ const backend = {
   },
 
   async probe() {
-    const dir = path.join(process.cwd(), '.tmf-run', 'probe');
-    await ensureDir(dir);
-    const script = path.join(dir, 'hf-peft-probe.py');
-    await writeFileAtomic(script, PROBE_SCRIPT);
-    const result = await runPython([script], { timeoutMs: 120000 });
+    // Run inline: a read-only check (doctor, backends) must not create files in
+    // whatever directory it was started from.
+    const result = await runPython(['-c', PROBE_SCRIPT], { timeoutMs: 120000 });
     if (result.spawnFailed || result.code !== 0) {
       return {
         available: false,
         reason: `python interpreter unusable (${(result.stderr || '').trim().split('\n').slice(-1)[0] || `exit ${result.code}`})`,
-        details: { python: pythonBin(), probeScript: script },
+        details: { python: pythonBin() },
       };
     }
     let report;
@@ -466,6 +506,8 @@ const backend = {
   // base checkpoint and attaches the adapter checkpoint so baseline and tuned
   // are two separate handles over the same base. Without honouring it here the
   // "tuned" handle would silently be the untouched base model.
+  // Inside an export bundle, serve the weights embedded next to the pointer
+  // (see bundledWeightDir), not the original run's directory it still names.
   async loadModel({ file, attachAdapter = null } = {}) {
     const probe = await backend.probe();
     if (!probe.available) throw unavailable('load a checkpoint', probe);
@@ -479,8 +521,12 @@ const backend = {
       if (adapter.modelId !== payload.modelId) {
         throw new Error(`adapter base "${adapter.modelId}" does not match checkpoint base "${payload.modelId}"`);
       }
-      const adapterDir = adapter.adapterDir ?? adapter.dir ?? null;
+      const adapterDir = bundledWeightDir(attachAdapter) ?? adapter.adapterDir ?? adapter.dir ?? null;
       if (!adapterDir) throw new Error('adapter checkpoint has no adapter directory to attach');
+      // Without the directory the runner would silently serve the base model.
+      if (!fs.existsSync(adapterDir)) {
+        throw new Error(`adapter directory ${adapterDir} named by ${attachAdapter} does not exist`);
+      }
       return {
         backend: backend.id,
         kind: 'adapter',
@@ -493,12 +539,13 @@ const backend = {
         file: attachAdapter,
       };
     }
+    const embedded = bundledWeightDir(file);
     return {
       backend: backend.id,
       kind: payload.kind,
       modelId: payload.modelId,
-      dir: payload.dir,
-      adapterDir: payload.adapterDir ?? payload.dir ?? null,
+      dir: embedded ?? payload.dir,
+      adapterDir: embedded ?? payload.adapterDir ?? payload.dir ?? null,
       mode: payload.mode ?? 'lora',
       modelConfig: payload.modelConfig ?? {},
       meta: payload.meta ?? {},
@@ -641,39 +688,42 @@ const backend = {
     const probe = await backend.probe();
     if (!probe.available) throw unavailable('evaluate', probe);
     if (!handle?.modelId) throw new Error('hf-peft evaluate() requires a handle with modelId');
-    const dir = outDir ?? path.join(process.cwd(), '.tmf-run', 'hf-peft-eval');
-    await ensureDir(dir);
-    let file = examplesFile;
-    if (!file) {
-      if (!examples?.length) throw new Error('evaluation needs at least one example');
-      file = path.join(dir, 'eval-examples.jsonl');
-      await writeFileAtomic(file, `${examples.map((e) => JSON.stringify(e)).join('\n')}\n`);
+    const { dir, done } = await scratchDir(outDir, 'eval');
+    try {
+      let file = examplesFile;
+      if (!file) {
+        if (!examples?.length) throw new Error('evaluation needs at least one example');
+        file = path.join(dir, 'eval-examples.jsonl');
+        await writeFileAtomic(file, `${examples.map((e) => JSON.stringify(e)).join('\n')}\n`);
+      }
+      const spec = {
+        modelId: handle.modelId,
+        adapterDir: handle.adapterDir ?? handle.dir ?? null,
+        mode: handle.mode ?? 'lora',
+        hf: handle.modelConfig?.hf ?? {},
+        examplesFile: file,
+        ...limitsFrom(budget, {
+          ...hyper,
+          maxMemoryMb: handle.modelConfig?.hf?.maxMemoryMb ?? hyper.maxMemoryMb,
+          maxSeqLen: handle.modelConfig?.maxSeqLen ?? hyper.maxSeqLen,
+        }),
+      };
+      const { payload } = await runOp('evaluate', spec, {
+        outDir: dir, timeoutMs: ((budget.maxSeconds ?? 600) + 120) * 1000, signal,
+      });
+      return {
+        loss: payload.loss,
+        perplexity: payload.perplexity,
+        tokens: payload.tokens,
+        examples: payload.examples,
+        adapterLoaded: payload.adapterLoaded,
+        device: payload.device,
+        backend: backend.id,
+        limits: payload.limits,
+      };
+    } finally {
+      await done();
     }
-    const spec = {
-      modelId: handle.modelId,
-      adapterDir: handle.adapterDir ?? handle.dir ?? null,
-      mode: handle.mode ?? 'lora',
-      hf: handle.modelConfig?.hf ?? {},
-      examplesFile: file,
-      ...limitsFrom(budget, {
-        ...hyper,
-        maxMemoryMb: handle.modelConfig?.hf?.maxMemoryMb ?? hyper.maxMemoryMb,
-        maxSeqLen: handle.modelConfig?.maxSeqLen ?? hyper.maxSeqLen,
-      }),
-    };
-    const { payload } = await runOp('evaluate', spec, {
-      outDir: dir, timeoutMs: ((budget.maxSeconds ?? 600) + 120) * 1000, signal,
-    });
-    return {
-      loss: payload.loss,
-      perplexity: payload.perplexity,
-      tokens: payload.tokens,
-      examples: payload.examples,
-      adapterLoaded: payload.adapterLoaded,
-      device: payload.device,
-      backend: backend.id,
-      limits: payload.limits,
-    };
   },
 
   // One offline model load scores both loss splits and generates the holdout
@@ -688,38 +738,41 @@ const backend = {
     if (!handle?.modelId || !Array.isArray(holdoutExamples) || !holdoutExamples.length) {
       throw new Error('hf-peft evaluateSplitSet needs a model and non-empty holdout examples');
     }
-    const dir = outDir ?? path.join(process.cwd(), '.tmf-run', 'hf-peft-eval-bundle');
-    await ensureDir(dir);
-    const holdoutFile = path.join(dir, 'holdout-examples.jsonl');
-    const validationFile = path.join(dir, 'validation-examples.jsonl');
-    const promptsFile = path.join(dir, 'prompts.jsonl');
-    await writeFileAtomic(holdoutFile, `${holdoutExamples.map((e) => JSON.stringify(e)).join('\n')}\n`);
-    await writeFileAtomic(validationFile, `${validationExamples.map((e) => JSON.stringify(e)).join('\n')}${validationExamples.length ? '\n' : ''}`);
-    await writeFileAtomic(promptsFile, `${prompts.map((prompt) => JSON.stringify({ prompt })).join('\n')}${prompts.length ? '\n' : ''}`);
-    const hf = handle.modelConfig?.hf ?? {};
-    const spec = {
-      modelId: handle.modelId, adapterDir: handle.adapterDir ?? handle.dir ?? null,
-      mode: handle.mode ?? 'lora', hf, holdoutFile, validationFile, promptsFile, maxNewTokens,
-      ...limitsFrom(budget, {
-        maxMemoryMb: hf.maxMemoryMb,
-        maxSeqLen: handle.modelConfig?.maxSeqLen,
-      }),
-    };
-    const maxSeconds = budget.maxSeconds ?? hf.evalMaxSeconds ?? 1800;
-    const { payload } = await runOp('evaluate_bundle', spec, {
-      outDir: dir, timeoutMs: (maxSeconds + 120) * 1000, signal,
-    });
-    if (!Array.isArray(payload.texts) || payload.texts.length !== prompts.length) {
-      throw new Error(`hf-peft evaluate_bundle returned ${payload.texts?.length ?? 'invalid'} predictions for ${prompts.length} prompts`);
+    const { dir, done } = await scratchDir(outDir, 'eval-bundle');
+    try {
+      const holdoutFile = path.join(dir, 'holdout-examples.jsonl');
+      const validationFile = path.join(dir, 'validation-examples.jsonl');
+      const promptsFile = path.join(dir, 'prompts.jsonl');
+      await writeFileAtomic(holdoutFile, `${holdoutExamples.map((e) => JSON.stringify(e)).join('\n')}\n`);
+      await writeFileAtomic(validationFile, `${validationExamples.map((e) => JSON.stringify(e)).join('\n')}${validationExamples.length ? '\n' : ''}`);
+      await writeFileAtomic(promptsFile, `${prompts.map((prompt) => JSON.stringify({ prompt })).join('\n')}${prompts.length ? '\n' : ''}`);
+      const hf = handle.modelConfig?.hf ?? {};
+      const spec = {
+        modelId: handle.modelId, adapterDir: handle.adapterDir ?? handle.dir ?? null,
+        mode: handle.mode ?? 'lora', hf, holdoutFile, validationFile, promptsFile, maxNewTokens,
+        ...limitsFrom(budget, {
+          maxMemoryMb: hf.maxMemoryMb,
+          maxSeqLen: handle.modelConfig?.maxSeqLen,
+        }),
+      };
+      const maxSeconds = budget.maxSeconds ?? hf.evalMaxSeconds ?? 1800;
+      const { payload } = await runOp('evaluate_bundle', spec, {
+        outDir: dir, timeoutMs: (maxSeconds + 120) * 1000, signal,
+      });
+      if (!Array.isArray(payload.texts) || payload.texts.length !== prompts.length) {
+        throw new Error(`hf-peft evaluate_bundle returned ${payload.texts?.length ?? 'invalid'} predictions for ${prompts.length} prompts`);
+      }
+      const metrics = (part) => part && ({
+        loss: part.loss, perplexity: part.perplexity, tokens: part.tokens,
+        examples: part.examples, adapterLoaded: payload.adapterLoaded,
+        device: payload.device, backend: backend.id, limits: payload.limits,
+        wallClockSeconds: payload.wallClockSeconds, peakRssMb: payload.peakRssMb,
+        peakCudaAllocatedMb: payload.peakCudaAllocatedMb,
+      });
+      return { holdout: metrics(payload.holdout), validation: metrics(payload.validation), texts: payload.texts };
+    } finally {
+      await done();
     }
-    const metrics = (part) => part && ({
-      loss: part.loss, perplexity: part.perplexity, tokens: part.tokens,
-      examples: part.examples, adapterLoaded: payload.adapterLoaded,
-      device: payload.device, backend: backend.id, limits: payload.limits,
-      wallClockSeconds: payload.wallClockSeconds, peakRssMb: payload.peakRssMb,
-      peakCudaAllocatedMb: payload.peakCudaAllocatedMb,
-    });
-    return { holdout: metrics(payload.holdout), validation: metrics(payload.validation), texts: payload.texts };
   },
 
   async generate({
@@ -729,23 +782,27 @@ const backend = {
     const probe = await backend.probe();
     if (!probe.available) throw unavailable('generate', probe);
     if (!handle?.modelId) throw new Error('hf-peft generate() requires a handle with modelId');
-    const dir = outDir ?? path.join(process.cwd(), '.tmf-run', 'hf-peft-gen');
-    const spec = {
-      modelId: handle.modelId,
-      adapterDir: handle.adapterDir ?? handle.dir ?? null,
-      mode: handle.mode ?? 'lora',
-      hf: handle.modelConfig?.hf ?? {},
-      prompt: prompt ?? '',
-      maxNewTokens,
-      temperature,
-      seed,
-      ...limitsFrom(budget, hyper),
-    };
-    const { payload } = await runOp('generate', spec, {
-      outDir: dir, timeoutMs: ((budget.maxSeconds ?? 300) + 120) * 1000, signal,
-    });
-    // Same shape as the builtin backend: callers get the decoded continuation.
-    return payload.text;
+    const { dir, done } = await scratchDir(outDir, 'gen');
+    try {
+      const spec = {
+        modelId: handle.modelId,
+        adapterDir: handle.adapterDir ?? handle.dir ?? null,
+        mode: handle.mode ?? 'lora',
+        hf: handle.modelConfig?.hf ?? {},
+        prompt: prompt ?? '',
+        maxNewTokens,
+        temperature,
+        seed,
+        ...limitsFrom(budget, hyper),
+      };
+      const { payload } = await runOp('generate', spec, {
+        outDir: dir, timeoutMs: ((budget.maxSeconds ?? 300) + 120) * 1000, signal,
+      });
+      // Same shape as the builtin backend: callers get the decoded continuation.
+      return payload.text;
+    } finally {
+      await done();
+    }
   },
 
   async generateBatch({
@@ -758,28 +815,31 @@ const backend = {
     if (!Array.isArray(prompts) || prompts.length === 0 || prompts.some((prompt) => typeof prompt !== 'string')) {
       throw new Error('hf-peft generateBatch() requires a non-empty array of string prompts');
     }
-    const dir = outDir ?? path.join(process.cwd(), '.tmf-run', 'hf-peft-gen-batch');
-    await ensureDir(dir);
-    const promptsFile = path.join(dir, 'prompts.jsonl');
-    await writeFileAtomic(promptsFile, `${prompts.map((prompt) => JSON.stringify({ prompt })).join('\n')}\n`);
-    const spec = {
-      modelId: handle.modelId,
-      adapterDir: handle.adapterDir ?? handle.dir ?? null,
-      mode: handle.mode ?? 'lora',
-      hf: handle.modelConfig?.hf ?? {},
-      promptsFile,
-      maxNewTokens,
-      temperature,
-      seed,
-      ...limitsFrom(budget, hyper),
-    };
-    const { payload } = await runOp('generate_batch', spec, {
-      outDir: dir, timeoutMs: ((budget.maxSeconds ?? 600) + 120) * 1000, signal,
-    });
-    if (!Array.isArray(payload.texts) || payload.texts.length !== prompts.length) {
-      throw new Error(`hf-peft generateBatch returned ${payload.texts?.length ?? 'invalid'} result(s) for ${prompts.length} prompt(s)`);
+    const { dir, done } = await scratchDir(outDir, 'gen-batch');
+    try {
+      const promptsFile = path.join(dir, 'prompts.jsonl');
+      await writeFileAtomic(promptsFile, `${prompts.map((prompt) => JSON.stringify({ prompt })).join('\n')}\n`);
+      const spec = {
+        modelId: handle.modelId,
+        adapterDir: handle.adapterDir ?? handle.dir ?? null,
+        mode: handle.mode ?? 'lora',
+        hf: handle.modelConfig?.hf ?? {},
+        promptsFile,
+        maxNewTokens,
+        temperature,
+        seed,
+        ...limitsFrom(budget, hyper),
+      };
+      const { payload } = await runOp('generate_batch', spec, {
+        outDir: dir, timeoutMs: ((budget.maxSeconds ?? 600) + 120) * 1000, signal,
+      });
+      if (!Array.isArray(payload.texts) || payload.texts.length !== prompts.length) {
+        throw new Error(`hf-peft generateBatch returned ${payload.texts?.length ?? 'invalid'} result(s) for ${prompts.length} prompt(s)`);
+      }
+      return payload.texts;
+    } finally {
+      await done();
     }
-    return payload.texts;
   },
 };
 

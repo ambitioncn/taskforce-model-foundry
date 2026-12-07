@@ -114,7 +114,9 @@ holdout loss 3.9% better).
 Long jobs can use `tmf train --background --job <id>` and
 `tmf evaluate --background --job <id>`; each returns a request ID for
 `train-status` / `evaluate-status`. Training also supports `train-cancel` and
-explicit `--retry` after failure/interruption; `--resume-cancelled` resumes a
+explicit `--retry` after an interruption or a worker that failed to launch (a
+job the runner recorded as `failed` or `budget_exceeded` is terminal: `--retry`
+exits 2 with `JOB_TERMINAL`, use a new job ID); `--resume-cancelled` resumes a
 cancelled request as a new attempt. A job ID is bound to one training request:
 changed config/device needs a new job ID. On Linux a user systemd unit
 keeps the worker outside the calling CLI or Gateway process; a direct detached

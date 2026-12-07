@@ -225,6 +225,8 @@ async function cmdTrain(opts, baseDir) {
   if (opts.retry) throw new UsageError('--retry requires --background');
   const controller = new AbortController();
   const disarm = installCancelHandlers(controller);
+  const jobId = opts.job ?? `train-${config.project}`;
+  const callStartedAt = new Date().toISOString();
   let job; let artifacts;
   try {
     ({ job, artifacts } = await train({
@@ -232,19 +234,28 @@ async function cmdTrain(opts, baseDir) {
       signal: controller.signal,
     }));
   } catch (err) {
-    // The runner persists `cancelled` and then rethrows, so a cancellation
-    // arrives here as an exception even though the job record is intact. A
-    // stack trace would read like a crash; report the durable state instead.
-    if (err?.name !== 'JobCancelledError' && err?.code !== 'JOB_CANCELLED') throw err;
-    const jobId = opts.job ?? `train-${config.project}`;
-    const record = await status({ config, baseDir, jobId });
-    out(opts, { configFile: file, job: record.state, cancelled: true }, [
-      `job ${jobId}: ${record.state?.state ?? 'cancelled'}`,
-      `steps: ${stepNames(record.state?.completedSteps).join(' -> ') || '(none)'}`,
-      `cancelled: ${err.message}`,
-      `resume with: tmf train --config ${file} --job ${jobId} --resume-cancelled`,
-    ]);
-    return 130;
+    // The runner persists the terminal state (cancelled, failed,
+    // budget_exceeded) and then rethrows, so these arrive here as exceptions
+    // even though the job record is intact. A stack trace would read like a
+    // crash; report the durable state instead, as a replay of the job would.
+    const cancelledRun = err?.name === 'JobCancelledError' || err?.code === 'JOB_CANCELLED';
+    const record = await status({ config, baseDir, jobId }).catch(() => null);
+    if (!cancelledRun) {
+      // Only a state this call persisted: an older terminal record must not
+      // mask a refusal such as JOB_EXISTS or a changed-input digest mismatch.
+      const persistedNow = record?.found && ['failed', 'budget_exceeded'].includes(record.state?.state)
+        && record.state.updatedAt >= callStartedAt;
+      if (!persistedNow) throw err;
+      job = record.state;
+    } else {
+      out(opts, { configFile: file, job: record?.state ?? null, cancelled: true }, [
+        `job ${jobId}: ${record?.state?.state ?? 'cancelled'}`,
+        `steps: ${stepNames(record?.state?.completedSteps).join(' -> ') || '(none)'}`,
+        `cancelled: ${err.message}`,
+        `resume with: tmf train --config ${file} --job ${jobId} --resume-cancelled`,
+      ]);
+      return 130;
+    }
   } finally {
     disarm();
   }
@@ -470,7 +481,7 @@ main(process.argv.slice(2)).then((code) => process.exit(code), (err) => {
   // exit code instead of a stack trace: reusing a job id or exporting into a
   // foreign directory is a usage problem (2); a job held by another runner is
   // an operational one (1).
-  const KNOWN = { JOB_EXISTS: 2, EXPORT_TARGET_NOT_EMPTY: 2, JOB_LOCKED: 1 };
+  const KNOWN = { JOB_EXISTS: 2, EXPORT_TARGET_NOT_EMPTY: 2, JOB_TERMINAL: 2, JOB_LOCKED: 1 };
   if (Object.hasOwn(KNOWN, err?.code ?? '')) {
     if (process.argv.includes('--json')) console.log(JSON.stringify({ ok: false, code: err.code, message: err.message }));
     else console.error(err.message);

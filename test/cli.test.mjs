@@ -204,6 +204,29 @@ test('tmf init then doctor then train is a working first run', async () => {
   assert.equal(missing.code, 1);
 });
 
+test('tmf train --json reports a first-run budget overrun as JSON, like a replay', async () => {
+  const dir = await tmpdir('budget');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '80'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.budget = { ...(config.budget ?? {}), maxTokens: 50 };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  for (const attempt of ['first run', 'replay']) {
+    const train = await tmf(['train', '-C', dir, '--job', 'over', '--json']);
+    assert.equal(train.code, 1, attempt);
+    assert.equal(JSON.parse(train.stdout).job.state, 'budget_exceeded', `${attempt}: ${train.stdout}${train.stderr}`);
+  }
+  // An older terminal record must not mask a refusal of this call.
+  const fresh = await tmf(['train', '-C', dir, '--job', 'over', '--no-resume', '--json']);
+  assert.equal(fresh.code, 2, fresh.stdout + fresh.stderr);
+  assert.equal(JSON.parse(fresh.stdout).code, 'JOB_EXISTS');
+  config.hyper = { ...(config.hyper ?? {}), steps: 3 };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  const changed = await tmf(['train', '-C', dir, '--job', 'over', '--json']);
+  assert.notEqual(changed.code, 0);
+  assert.match(changed.stdout + changed.stderr, /new jobId/);
+});
+
 test('package manifest points at files that exist', async () => {
   const pkg = JSON.parse(await fs.readFile(path.join(repo, 'package.json'), 'utf8'));
   const targets = [pkg.main, pkg.bin.tmf, ...Object.values(pkg.exports)];

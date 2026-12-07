@@ -2,6 +2,7 @@
 // e.g. hf-peft adapters). Evaluation records a digest of exactly the files an
 // export would embed, so export can prove it ships the evaluated weights.
 import path from 'node:path';
+import { statSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { sha256File, sha256Json } from './hash.mjs';
 
@@ -39,6 +40,21 @@ export async function weightTreeDigest(dir) {
   return weightEntriesDigest(entries);
 }
 
+/**
+ * The weights an export bundle embeds for `weights/<role>.json`: the sibling
+ * `weights/<role>-weights`, honoured only inside a bundle (its root has a
+ * manifest.json). A pointer copied into a bundle still names the original
+ * run's absolute directory, which the bundle's checksums do not cover. In a
+ * run directory the pointer's own path is authoritative, so a stray sibling
+ * can never be served in place of the weights evaluation digested.
+ */
+export function bundledWeightDir(pointerFile) {
+  const dir = path.join(path.dirname(pointerFile), `${path.basename(pointerFile, '.json')}-weights`);
+  const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
+  const isFile = (p) => { try { return statSync(p).isFile(); } catch { return false; } };
+  return isDir(dir) && isFile(path.join(path.dirname(path.dirname(pointerFile)), 'manifest.json')) ? path.resolve(dir) : null;
+}
+
 /** The weight directory a pointer checkpoint references, or null for self-contained checkpoints. */
 export async function pointerWeightDir(file) {
   let payload;
@@ -48,5 +64,5 @@ export async function pointerWeightDir(file) {
     return null;
   }
   if (payload?.format !== 'tmf-checkpoint-v1') return null;
-  return payload.adapterDir ?? payload.dir ?? null;
+  return bundledWeightDir(file) ?? payload.adapterDir ?? payload.dir ?? null;
 }

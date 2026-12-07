@@ -304,8 +304,12 @@ function validateTrainBudget(errors, at, raw) {
       out[key] = null;
       continue;
     }
-    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-      errors.add(`${at}.${key}`, 'must be a finite number greater than 0, or null');
+    // checkpointEvery: 0 is hf-peft's default and means "no checkpoints".
+    const min = key === 'checkpointEvery' ? 0 : Number.MIN_VALUE;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < min) {
+      errors.add(`${at}.${key}`, key === 'checkpointEvery'
+        ? 'must be a non-negative integer (0 disables checkpoints), or null'
+        : 'must be a finite number greater than 0, or null');
       continue;
     }
     if (TRAIN_BUDGET_INT_KEYS.includes(key) && !Number.isInteger(value)) {

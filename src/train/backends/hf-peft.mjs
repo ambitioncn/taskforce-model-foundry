@@ -283,6 +283,15 @@ async function scratchDir(outDir, op) {
   return { dir, done: () => rm(dir, { recursive: true, force: true }) };
 }
 
+function embeddedWeightDir(pointerFile) {
+  const dir = path.join(path.dirname(pointerFile), `${path.basename(pointerFile, '.json')}-weights`);
+  try {
+    return fs.statSync(dir).isDirectory() ? path.resolve(dir) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function writeSpec(spec, { outDir, op }) {
   await ensureDir(outDir);
   const file = path.join(outDir, `hf-peft-${op}-spec.json`);
@@ -481,6 +490,11 @@ const backend = {
   // base checkpoint and attaches the adapter checkpoint so baseline and tuned
   // are two separate handles over the same base. Without honouring it here the
   // "tuned" handle would silently be the untouched base model.
+  // A pointer copied into an export bundle (weights/<role>.json) still names
+  // the absolute weight directory of the run that produced it; the bundle
+  // carries those weights next to it in weights/<role>-weights. Prefer the
+  // embedded copy, so a bundle serves the weights its checksums cover rather
+  // than whatever is (or is no longer) at the original path.
   async loadModel({ file, attachAdapter = null } = {}) {
     const probe = await backend.probe();
     if (!probe.available) throw unavailable('load a checkpoint', probe);
@@ -494,8 +508,12 @@ const backend = {
       if (adapter.modelId !== payload.modelId) {
         throw new Error(`adapter base "${adapter.modelId}" does not match checkpoint base "${payload.modelId}"`);
       }
-      const adapterDir = adapter.adapterDir ?? adapter.dir ?? null;
+      const adapterDir = embeddedWeightDir(attachAdapter) ?? adapter.adapterDir ?? adapter.dir ?? null;
       if (!adapterDir) throw new Error('adapter checkpoint has no adapter directory to attach');
+      // Without the directory the runner would silently serve the base model.
+      if (!fs.existsSync(adapterDir)) {
+        throw new Error(`adapter directory ${adapterDir} named by ${attachAdapter} does not exist`);
+      }
       return {
         backend: backend.id,
         kind: 'adapter',
@@ -508,12 +526,13 @@ const backend = {
         file: attachAdapter,
       };
     }
+    const embedded = embeddedWeightDir(file);
     return {
       backend: backend.id,
       kind: payload.kind,
       modelId: payload.modelId,
-      dir: payload.dir,
-      adapterDir: payload.adapterDir ?? payload.dir ?? null,
+      dir: embedded ?? payload.dir,
+      adapterDir: embedded ?? payload.adapterDir ?? payload.dir ?? null,
       mode: payload.mode ?? 'lora',
       modelConfig: payload.modelConfig ?? {},
       meta: payload.meta ?? {},

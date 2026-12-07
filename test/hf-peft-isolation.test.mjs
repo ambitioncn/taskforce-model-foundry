@@ -74,3 +74,32 @@ test('the hf-peft worker exits when the Node process that started it dies', { sk
   if (orphaned) process.kill(pid, 'SIGKILL');
   assert.equal(orphaned, false, 'worker outlived its parent');
 });
+
+test('a bundled hf-peft adapter loads from the bundle, not the original run directory', { skip: process.platform === 'win32' }, async (t) => {
+  const { mkdir, cp, rm } = await import('node:fs/promises');
+  const dir = await mkdtemp(join(tmpdir(), 'tmf-hf-bundle-'));
+  const python = join(dir, 'python');
+  await writeFile(python, FAKE_PYTHON, { mode: 0o755 });
+  const saved = process.env.TMF_PYTHON;
+  process.env.TMF_PYTHON = python;
+  t.after(() => { if (saved === undefined) delete process.env.TMF_PYTHON; else process.env.TMF_PYTHON = saved; });
+  const { default: backend } = await import('../src/train/backends/hf-peft.mjs');
+  const runAdapter = join(dir, 'run/model/adapter');
+  await mkdir(runAdapter, { recursive: true });
+  await writeFile(join(runAdapter, 'adapter_model.safetensors'), 'w');
+  await backend.saveModel({ handle: { modelId: '/models/base', mode: 'lora' }, file: join(dir, 'run/model/base.json'), kind: 'base' });
+  await backend.saveModel({ handle: { modelId: '/models/base', mode: 'lora', adapterDir: runAdapter, dir: runAdapter },
+    file: join(dir, 'run/model/adapter.json'), kind: 'adapter' });
+  // What exportModel produces: the pointers copied verbatim, the weights embedded next to them.
+  const weights = join(dir, 'bundle/weights');
+  await mkdir(join(weights, 'adapter-weights'), { recursive: true });
+  await cp(join(dir, 'run/model/base.json'), join(weights, 'base.json'));
+  await cp(join(dir, 'run/model/adapter.json'), join(weights, 'adapter.json'));
+  await cp(join(runAdapter, 'adapter_model.safetensors'), join(weights, 'adapter-weights/adapter_model.safetensors'));
+  await rm(join(dir, 'run'), { recursive: true });
+  const handle = await backend.loadModel({ file: join(weights, 'base.json'), attachAdapter: join(weights, 'adapter.json') });
+  assert.equal(handle.adapterDir, join(weights, 'adapter-weights'));
+  // A pointer whose directory is gone (and not embedded) is an error, not a silent base model.
+  await rm(join(weights, 'adapter-weights'), { recursive: true });
+  await assert.rejects(backend.loadModel({ file: join(weights, 'base.json'), attachAdapter: join(weights, 'adapter.json') }), /does not exist/);
+});

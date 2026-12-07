@@ -57,7 +57,8 @@ test('the hf-peft worker exits when the Node process that started it dies', { sk
   const worker = `import sys, time; sys.path.insert(0, ${JSON.stringify(runnerDir)}); import hf_peft_runner as r; r.exit_with_parent(); time.sleep(60)`;
   // An intermediate Node parent starts the worker, reports its pid, then is SIGKILLed.
   const parent = spawn(process.execPath, ['-e', `
-    const c = require('child_process').spawn(${JSON.stringify(python)}, ['-c', ${JSON.stringify(worker)}], { stdio: 'ignore' });
+    const c = require('child_process').spawn(${JSON.stringify(python)}, ['-c', ${JSON.stringify(worker)}],
+      { stdio: 'ignore', env: { ...process.env, TMF_PARENT_PID: String(process.pid) } });
     console.log(c.pid); setInterval(() => {}, 1000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
   let pid;
   const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -96,8 +97,16 @@ test('a bundled hf-peft adapter loads from the bundle, not the original run dire
   await cp(join(dir, 'run/model/base.json'), join(weights, 'base.json'));
   await cp(join(dir, 'run/model/adapter.json'), join(weights, 'adapter.json'));
   await cp(join(runAdapter, 'adapter_model.safetensors'), join(weights, 'adapter-weights/adapter_model.safetensors'));
+  await writeFile(join(dir, 'bundle/manifest.json'), '{}');
+  // In a run directory a stray <role>-weights sibling is ignored: the pointer's own path is what evaluation digested.
+  await mkdir(join(dir, 'run/model/adapter-weights'), { recursive: true });
+  const inRun = await backend.loadModel({ file: join(dir, 'run/model/base.json'), attachAdapter: join(dir, 'run/model/adapter.json') });
+  assert.equal(inRun.adapterDir, runAdapter);
+  const { pointerWeightDir } = await import('../src/core/weights.mjs');
+  assert.equal(await pointerWeightDir(join(dir, 'run/model/adapter.json')), runAdapter);
   await rm(join(dir, 'run'), { recursive: true });
   const handle = await backend.loadModel({ file: join(weights, 'base.json'), attachAdapter: join(weights, 'adapter.json') });
+  assert.equal(await pointerWeightDir(join(weights, 'adapter.json')), join(weights, 'adapter-weights'));
   assert.equal(handle.adapterDir, join(weights, 'adapter-weights'));
   // A pointer whose directory is gone (and not embedded) is an error, not a silent base model.
   await rm(join(weights, 'adapter-weights'), { recursive: true });
@@ -118,4 +127,27 @@ test('the probe does not import modules from the working directory', { skip: pro
     `const { default: b } = await import(${JSON.stringify(backendFile)}); await b.probe();`], { cwd: dir, encoding: 'utf8' });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(existsSync(marker), false, 'the probe imported json.py from the working directory');
+});
+
+test('the worker guard covers a parent that died first, and leaves hand-started workers alone', { skip: process.platform === 'win32' }, async () => {
+  const { spawn, spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const python = process.env.TMF_PYTHON || 'python3';
+  if (spawnSync(python, ['-c', 'pass']).status !== 0) return;
+  const runnerDir = fileURLToPath(new URL('../src/train/backends/', import.meta.url));
+  const worker = `import sys, time; sys.path.insert(0, ${JSON.stringify(runnerDir)}); import hf_peft_runner as r; r.exit_with_parent(); print('armed', flush=True); time.sleep(3)`;
+  // A Node parent that is already gone: the worker must not start working.
+  const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
+  const orphan = spawnSync(python, ['-c', worker], { encoding: 'utf8', timeout: 10_000,
+    env: { ...process.env, TMF_PARENT_PID: dead.stdout.trim() } });
+  assert.equal(orphan.status, 137);
+  assert.doesNotMatch(orphan.stdout, /armed/);
+  // Without TMF_PARENT_PID (hf-peft-train.sh run by hand) the guard is off.
+  const env = { ...process.env };
+  delete env.TMF_PARENT_PID;
+  const manual = spawn(python, ['-c', worker], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+  const armed = await new Promise((resolve) => manual.stdout.once('data', (d) => resolve(String(d))));
+  assert.match(armed, /armed/);
+  const code = await new Promise((resolve) => manual.on('exit', resolve));
+  assert.equal(code, 0);
 });

@@ -746,20 +746,38 @@ def exit_with_parent():
     Node can die without killing its child (SIGKILL, OOM, a wrapper's
     timeout). An orphaned worker would keep training and writing checkpoints
     while the lease is taken over and a resume starts a second worker in the
-    same directory, and the tokens it spends would never be charged. On Linux
-    the kernel kills the worker with its parent (PR_SET_PDEATHSIG); a watchdog
-    thread covers other platforms and a parent that died before the call.
-    Progress up to the last checkpoint is kept, as with a cancellation.
+    same directory, and the tokens it spends would never be charged. Node
+    passes its pid in TMF_PARENT_PID; a worker started by hand (the rendered
+    hf-peft-train.sh, nohup) has none and is left alone. On Linux the kernel
+    also kills the worker with its direct parent (PR_SET_PDEATHSIG); a
+    watchdog thread checks the Node pid on every platform, which covers a
+    parent that died before this call and wrapper interpreters that do not
+    exec. Progress up to the last checkpoint is kept, as with a cancellation.
     """
-    parent = os.getppid()
-    if sys.platform.startswith("linux"):
+    try:
+        node_pid = int(os.environ.get("TMF_PARENT_PID", ""))
+    except ValueError:
+        return
+    if node_pid <= 1:
+        return
+
+    def node_alive():
+        try:
+            os.kill(node_pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    if sys.platform.startswith("linux") and os.getppid() == node_pid:
         try:
             import ctypes
             import signal
             ctypes.CDLL(None, use_errno=True).prctl(1, int(signal.SIGKILL))  # PR_SET_PDEATHSIG
         except Exception:  # noqa: BLE001 - the watchdog below still applies
             pass
-    if os.getppid() != parent:
+    if not node_alive():
         os._exit(137)
 
     import threading
@@ -767,7 +785,7 @@ def exit_with_parent():
     def watch():
         while True:
             time.sleep(1)
-            if os.getppid() != parent:
+            if not node_alive():
                 os._exit(137)
 
     threading.Thread(target=watch, name="tmf-parent-watch", daemon=True).start()

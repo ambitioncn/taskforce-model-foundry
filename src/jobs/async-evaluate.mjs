@@ -74,6 +74,19 @@ export async function reconcileQueued(status, launch, statusFile, now = Date.now
   return interrupted;
 }
 
+async function unitRunning(unit) {
+  try {
+    const { stdout } = await execFileAsync('systemctl', ['--user', 'is-active', unit], { timeout: 5000 });
+    return ['active', 'activating', 'reloading'].includes(stdout.trim());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Start a detached worker. A rejection means no worker is running for this
+ * launch, so callers may discard the attempt they prepared for it.
+ */
 export async function launchBackgroundWorker(workerPath, requestFile, statusFile, unit, logFile) {
   const launcher = process.env.TMF_BACKGROUND_LAUNCHER ?? process.env.TMF_EVAL_LAUNCHER;
   // Validated before a launcher is chosen: a bad value fails the start instead
@@ -95,6 +108,10 @@ export async function launchBackgroundWorker(workerPath, requestFile, statusFile
         process.execPath, workerPath, requestFile, statusFile], { timeout: 10000 });
       return { launcher: 'systemd', unit, restartDurable: true };
     } catch (err) {
+      // systemd-run can fail or time out after the unit was created. Starting
+      // a direct worker then (or letting the caller retry) would run a second
+      // worker on the same request, so a unit that is running is the launch.
+      if (await unitRunning(unit)) return { launcher: 'systemd', unit, restartDurable: true };
       if (launcher === 'systemd') throw err;
     }
   }

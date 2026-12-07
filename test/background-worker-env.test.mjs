@@ -61,3 +61,20 @@ test('the swap cap accepts every systemd size form and rejects others', async ()
     Object.assign(process.env, saved);
   }
 });
+
+test('a unit systemd-run created before failing counts as the launch', linuxOnly, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tmf-worker-unit-'));
+  await writeFile(join(dir, 'systemd-run'), '#!/bin/sh\necho "timed out" >&2\nexit 1\n', { mode: 0o755 });
+  await writeFile(join(dir, 'systemctl'), '#!/bin/sh\necho active\n', { mode: 0o755 });
+  const code = `import { launchBackgroundWorker } from ${JSON.stringify(resolve('src/jobs/async-evaluate.mjs'))};
+    console.log(JSON.stringify(await launchBackgroundWorker('/nonexistent-worker.mjs','/tmp/request.json','/tmp/result.json','tmf-test-unit','/nonexistent/dir/worker.log')));`;
+  for (const launcher of [undefined, 'systemd']) {
+    const env = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
+    delete env.TMF_EVAL_LAUNCHER;
+    if (launcher) env.TMF_BACKGROUND_LAUNCHER = launcher; else delete env.TMF_BACKGROUND_LAUNCHER;
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env });
+    assert.equal(run.status, 0, run.stderr);
+    // No direct fallback worker (its log directory does not even exist).
+    assert.deepEqual(JSON.parse(run.stdout), { launcher: 'systemd', unit: 'tmf-test-unit', restartDurable: true });
+  }
+});

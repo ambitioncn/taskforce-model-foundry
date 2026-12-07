@@ -24,7 +24,7 @@ case "$*" in
   *list-units*) [ -f "$MOCK_DIR/jobs" ] && grep '^tmf-' "$MOCK_DIR/jobs"; exit 0 ;;
   *is-active*) [ "$(cat "$MOCK_DIR/gateway")" = active ]; exit $? ;;
   *stop*) echo stop >> "$MOCK_DIR/actions"; echo inactive > "$MOCK_DIR/gateway"; exit 0 ;;
-  *start*) echo start >> "$MOCK_DIR/actions"; echo active > "$MOCK_DIR/gateway"; exit 0 ;;
+  *start*) [ -f "$MOCK_DIR/slowstart" ] && sleep 2; echo start >> "$MOCK_DIR/actions"; echo active > "$MOCK_DIR/gateway"; exit 0 ;;
 esac
 exit 2
 `, { mode: 0o755 });
@@ -136,5 +136,26 @@ test('a worker stopped mid-update records failure, not success', linuxOnly, asyn
   const { code } = await exited;
   assert.notEqual(code, 0);
   assert.doesNotMatch(await readFile(join(f.dir, 'result'), 'utf8'), /exit_code=0\b/);
+  assert.equal((await readFile(join(f.dir, 'gateway'), 'utf8')).trim(), 'active');
+});
+
+test('a second signal during the restart still leaves a failed result', linuxOnly, async () => {
+  const f = await fixture();
+  await writeFile(join(f.dir, 'hang'), '1');
+  await writeFile(join(f.dir, 'slowstart'), '1');
+  const child = spawn('/bin/bash', [script, '--worker', '0.5.0', f.dir], {
+    env: { ...process.env, PATH: `${f.bin}:${process.env.PATH}`, MOCK_DIR: f.dir }, detached: true, stdio: 'ignore',
+  });
+  const exited = new Promise((done) => child.on('exit', (code) => done(code)));
+  const deadline = Date.now() + 10_000;
+  while (!(await readFile(join(f.dir, 'actions'), 'utf8')).includes('update')) {
+    assert.ok(Date.now() < deadline, 'update never started');
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  process.kill(-child.pid, 'SIGTERM');
+  await new Promise((r) => setTimeout(r, 500)); // restore() is now restarting the Gateway (slow start)
+  process.kill(child.pid, 'SIGTERM');
+  assert.notEqual(await exited, 0);
+  assert.match(await readFile(join(f.dir, 'result'), 'utf8'), /exit_code=[1-9]/);
   assert.equal((await readFile(join(f.dir, 'gateway'), 'utf8')).trim(), 'active');
 });

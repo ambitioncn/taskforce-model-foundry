@@ -94,6 +94,8 @@ worker() {
   upgrade_verified=0
   restore() {
     local exit_code=$?
+    # A second signal must not interrupt the restart or lose the result file.
+    trap '' TERM HUP INT
     trap - EXIT
     if [[ "$upgrade_gateway_touched" == 1 && "$upgrade_verified" != 1 && "$exit_code" == 0 ]]; then
       exit_code=1

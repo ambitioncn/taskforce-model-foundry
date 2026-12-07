@@ -92,9 +92,10 @@ export async function startCampaign({ planFile, resumeCancelled = false } = {}) 
       launch = await launchBackgroundWorker(workerFile, requestFile, statusFile,
         `tmf-campaign-${requestId}-${attempt}`, path.join(attemptDir, 'worker.log'));
     } catch (err) {
-      // Nothing was started for this attempt and no launch record points at
-      // it, so remove it: the next start reuses the attempt number instead of
-      // failing on the leftover directory forever.
+      // A rejected launch left no worker running (a unit that systemd-run
+      // created before failing counts as launched), and no launch record
+      // points at this attempt, so remove it: the next start reuses the
+      // attempt number instead of failing on the leftover directory forever.
       await rm(attemptDir, { recursive: true, force: true });
       throw err;
     }

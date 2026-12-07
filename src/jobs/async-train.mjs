@@ -77,6 +77,17 @@ export async function startBackgroundTraining({
     const prior = await backgroundTrainingStatus({ baseDir, configFile: file, jobId, requestId });
     const canResumeCancelled = prior.state === 'cancelled' && resumeCancelled;
     if (!canResumeCancelled && (!retry || !['failed', 'interrupted'].includes(prior.state))) return prior;
+    // A failure the runner recorded (a step error, an exhausted budget) is a
+    // terminal job state: a new worker would only replay it. Only a launch
+    // that never reached the runner, or an interruption, can be retried.
+    if (prior.state === 'failed') {
+      const durable = await trainingStatus({ baseDir, configFile: file, jobId });
+      if (durable.found && ['failed', 'budget_exceeded'].includes(durable.state?.state)) {
+        const err = new Error(`training job ${jobId} ended ${durable.state.state}; its durable state cannot be retried, use a new jobId`);
+        err.code = 'JOB_TERMINAL';
+        throw err;
+      }
+    }
     // A system stop leaves the durable job `cancelled`; retrying that
     // interruption continues it like an explicit --resume-cancelled.
     if (prior.state === 'interrupted') request.resumeCancelled = true;

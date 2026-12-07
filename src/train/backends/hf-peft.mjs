@@ -100,12 +100,14 @@ function runPython(args, { timeoutMs = 600000, cwd, signal } = {}) {
   });
 }
 
-// Run with python -c, which puts the working directory first on sys.path:
-// drop it before any import, or a json.py/torch.py in the directory the CLI
-// was started from would be imported (and executed) by the probe.
+// Run with python -c, which puts the working directory first on sys.path (an
+// empty PYTHONPATH entry adds it again as an absolute path): drop it before any
+// other import, or a json.py/torch.py in the directory the CLI was started
+// from would be imported (and executed) by the probe.
 const PROBE_SCRIPT = `
-import sys
-sys.path = [p for p in sys.path if p not in ('', '.')]
+import os, sys
+_cwd = os.getcwd()
+sys.path = [p for p in sys.path if p not in ('', '.') and os.path.abspath(p) != _cwd]
 import json, importlib
 report = {}
 for name in ${JSON.stringify(REQUIRED_PYTHON_PACKAGES)}:

@@ -770,7 +770,11 @@ def exit_with_parent():
             return True
         return True
 
-    if sys.platform.startswith("linux") and os.getppid() == node_pid:
+    # When Node is the direct parent, a change of parent also means it died:
+    # this catches a killed Node that is still a zombie (os.kill(pid, 0)
+    # succeeds on a zombie) where PR_SET_PDEATHSIG is unavailable.
+    direct_parent = os.getppid() == node_pid
+    if sys.platform.startswith("linux") and direct_parent:
         try:
             import ctypes
             import signal
@@ -785,7 +789,7 @@ def exit_with_parent():
     def watch():
         while True:
             time.sleep(1)
-            if not node_alive():
+            if not node_alive() or (direct_parent and os.getppid() != node_pid):
                 os._exit(137)
 
     threading.Thread(target=watch, name="tmf-parent-watch", daemon=True).start()

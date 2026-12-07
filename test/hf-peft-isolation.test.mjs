@@ -123,10 +123,15 @@ test('the probe does not import modules from the working directory', { skip: pro
   const marker = join(dir, 'IMPORTED');
   await writeFile(join(dir, 'json.py'), `open(${JSON.stringify(marker)}, 'w').write('x')\n`);
   const backendFile = fileURLToPath(new URL('../src/train/backends/hf-peft.mjs', import.meta.url));
-  const run = spawnSync(process.execPath, ['--input-type=module', '-e',
-    `const { default: b } = await import(${JSON.stringify(backendFile)}); await b.probe();`], { cwd: dir, encoding: 'utf8' });
-  assert.equal(run.status, 0, run.stderr);
-  assert.equal(existsSync(marker), false, 'the probe imported json.py from the working directory');
+  // Also with an empty PYTHONPATH entry, which adds the working directory as an absolute path.
+  for (const pythonPath of [undefined, ':/nonexistent']) {
+    const env = { ...process.env };
+    if (pythonPath === undefined) delete env.PYTHONPATH; else env.PYTHONPATH = pythonPath;
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e',
+      `const { default: b } = await import(${JSON.stringify(backendFile)}); await b.probe();`], { cwd: dir, encoding: 'utf8', env });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(existsSync(marker), false, `the probe imported json.py from the working directory (PYTHONPATH=${pythonPath})`);
+  }
 });
 
 test('the worker guard covers a parent that died first, and leaves hand-started workers alone', { skip: process.platform === 'win32' }, async () => {
@@ -150,4 +155,42 @@ test('the worker guard covers a parent that died first, and leaves hand-started 
   assert.match(armed, /armed/);
   const code = await new Promise((resolve) => manual.on('exit', resolve));
   assert.equal(code, 0);
+});
+
+test('the worker exits when its Node parent dies but is not yet reaped', { skip: process.platform !== 'linux' }, async () => {
+  const { spawn, spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const python = process.env.TMF_PYTHON || 'python3';
+  if (spawnSync(python, ['-c', 'pass']).status !== 0) return;
+  const runnerDir = fileURLToPath(new URL('../src/train/backends/', import.meta.url));
+  // prctl unavailable (as on macOS), so only the watchdog can notice.
+  const worker = `import ctypes, sys, time
+def _no_libc(*a, **k): raise OSError("no prctl")
+ctypes.CDLL = _no_libc
+sys.path.insert(0, ${JSON.stringify(runnerDir)})
+import hf_peft_runner as r
+r.exit_with_parent()
+time.sleep(60)`;
+  const nodeScript = `const c = require('child_process').spawn(${JSON.stringify(python)}, ['-c', ${JSON.stringify(worker)}],
+    { stdio: 'ignore', env: { ...process.env, TMF_PARENT_PID: String(process.pid) } });
+    console.log(process.pid + ' ' + c.pid); setInterval(() => {}, 1000);`;
+  // A grandparent that never reaps Node, so the killed Node stays a zombie.
+  const grand = spawn(python, ['-c', `import subprocess, sys, time
+p = subprocess.Popen([${JSON.stringify(process.execPath)}, '-e', sys.argv[1]], stdout=subprocess.PIPE)
+print(p.stdout.readline().decode().strip(), flush=True)
+time.sleep(30)`, nodeScript], { stdio: ['ignore', 'pipe', 'inherit'] });
+  try {
+    const [nodePid, workerPid] = String(await new Promise((resolve) => grand.stdout.once('data', resolve))).trim().split(' ').map(Number);
+    const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.ok(alive(workerPid), 'worker started');
+    process.kill(nodePid, 'SIGKILL');
+    const deadline = Date.now() + 5000;
+    while (alive(workerPid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+    const orphaned = alive(workerPid);
+    if (orphaned) process.kill(workerPid, 'SIGKILL');
+    assert.equal(orphaned, false, 'worker outlived its zombie parent');
+  } finally {
+    grand.kill('SIGKILL');
+  }
 });

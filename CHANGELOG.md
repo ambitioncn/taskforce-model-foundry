@@ -3,6 +3,69 @@
 All notable changes to this project are recorded here. Releases before
 0.5.0 are described in their [GitHub releases](https://github.com/ambitioncn/taskforce-model-foundry/releases).
 
+## 0.5.1 - 2026-12-07
+
+A maintenance release: safer OpenClaw plugin upgrades, systemd worker
+settings, and fixes from a full review of 0.5.0. Two checks are stricter, so
+read **Behaviour changes** before upgrading.
+
+### New
+
+- **Safe OpenClaw plugin upgrades (#26).** `scripts/openclaw-safe-upgrade.sh`
+  (shipped in the package) upgrades the plugin from a detached user-systemd
+  unit instead of from the agent session the Gateway serves. It refuses while
+  a Foundry job or worker is running, always restarts the Gateway, and records
+  success only after the requested version is verified loaded; a unit stopped
+  mid-update records a failure. See `docs/integration.md`.
+- **Runtime settings reach systemd workers (#27, #30).** A transient unit does
+  not inherit the caller's environment: `TMF_DEVICE`, `TMF_PYTHON`,
+  `TMF_HF_MAX_MEMORY_MB` and `TMF_CUDA_MEMORY_FRACTION` are passed to it, and
+  nothing else. `TMF_BACKGROUND_MEMORY_SWAP_MAX` (a systemd size such as `0`,
+  `2G`, `50%` or `infinity`) sets the unit's `MemorySwapMax`.
+- **Durable OpenClaw outer continuation example (#28).**
+  `examples/openclaw/outer-continuation-gate.mjs` renders a read-only
+  condition-trigger body that fires on due, changed or stalled controller
+  state. Its tests run in CI and in release verification.
+
+### Fixes
+
+- **hf-peft evaluations no longer share scratch space.** Two overlapping
+  evaluations (two tools in one Gateway, two CLIs in one directory) could run
+  with each other's model and prompts and record the wrong metrics. Each call
+  now uses its own temporary directory. `doctor`/`backends` no longer write
+  probe files into the working directory, and the probe never imports modules
+  from it.
+- **An orphaned hf-peft worker stops.** If Node dies (SIGKILL, OOM, a wrapper
+  timeout), the Python worker exits instead of training on while a resume
+  starts a second worker in the same directory with uncharged tokens.
+- **An exported hf-peft bundle serves its own adapter.** The inference recipe
+  loaded the original run's adapter directory, which the checksums do not
+  cover, or silently served the base model once it was gone. Inside a bundle
+  the embedded `weights/<role>-weights` is used, and a missing adapter
+  directory is an error.
+- **Background launches are not duplicated or lost.** If `systemd-run` fails
+  after creating the unit, that unit is the launch (no second, direct worker).
+  A failed campaign launch no longer blocks every later `campaign start` with
+  `EEXIST`.
+- `tmf train --json` reports a step failure or budget overrun as JSON on the
+  first run, as a replay does, instead of a stack trace.
+
+### Behaviour changes
+
+| Change | What to do |
+| --- | --- |
+| `--retry` on a background training job the runner recorded as `failed` or `budget_exceeded` exits 2 (`JOB_TERMINAL`) instead of replaying the failure | Use a new `--job` id; interrupted jobs and failed launches are still retried |
+| An invalid `TMF_BACKGROUND_MEMORY_SWAP_MAX` fails the background start | Use a systemd size (`0`, `512M`, `2G`, `50%`, `infinity`) or unset it |
+
+The release workflow now uses `actions/checkout@v6` and `actions/setup-node@v6`
+(#29).
+
+### Verification
+
+The full suite with the HF/PEFT Python stack installed passes on the release
+commit (TESTCOUNT tests, none skipped). CUDA and reduced precision remain
+unverified.
+
 ## 0.5.0 - 2026-12-03
 
 This release adds quality-feedback campaigns and closes the findings of three

@@ -2,7 +2,7 @@
   "id": "taskforce-model-foundry",
   "name": "Taskforce Model Foundry",
   "description": "Taskforce Model Foundry tools (contract v1).",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "configSchema": {
     "type": "object",
     "properties": {

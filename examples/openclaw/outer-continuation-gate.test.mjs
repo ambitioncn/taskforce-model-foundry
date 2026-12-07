@@ -27,7 +27,7 @@ const now = Date.parse("2026-12-07T06:30:00Z");
 const due = "2026-12-07T06:25:00Z"; // already due
 const notDue = "2026-12-07T06:45:00Z";
 const active = (over = {}) =>
-  JSON.stringify({ revision: 6, status: "active", phase: "attention-only-preflight", nextDueAt: due, ...over });
+  JSON.stringify({ revision: 6, status: "active", phase: "preflight", nextDueAt: due, ...over });
 
 const cases = [];
 function check(name, fn) {
@@ -38,7 +38,7 @@ check("fires on first evaluation when active and due (no previous state)", async
   const r = await evaluate({ stateFile: active(), previous: undefined, nowMs: now });
   assert(r.fire === true, "expected fire");
   assert(r.state.revision === 6 && r.state.firedAtMs === now, "state must record revision+firedAtMs");
-  assert(/phase=attention-only-preflight revision=6/.test(r.message), "message names phase/revision");
+  assert(/phase=preflight revision=6/.test(r.message), "message names phase/revision");
 });
 
 check("fires when revision advanced since last fire", async () => {

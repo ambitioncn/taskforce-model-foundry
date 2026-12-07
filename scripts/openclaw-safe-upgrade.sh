@@ -35,7 +35,7 @@ preflight() {
   fi
   if command -v pgrep >/dev/null; then
     local workers
-    workers="$(pgrep -u "$(id -u)" -af '[h]f_peft_runner.py|[a]sync-(train|evaluate)-worker.mjs' || true)"
+    workers="$(pgrep -u "$(id -u)" -af '[h]f_peft_runner.py|[a]sync-(train|evaluate)-worker.mjs|[c]ampaign-worker.mjs' || true)"
     if [[ -n "$workers" ]]; then
       printf 'Active Foundry workers; upgrade deferred:\n%s\n' "$workers" >&2
       return 1
@@ -76,6 +76,11 @@ worker() {
   upgrade_result_dir="$2"
   exec >"$upgrade_result_dir/upgrade.log" 2>&1
   echo "started=$(date -Is) version=$version"
+  command -v flock >/dev/null || {
+    echo 'flock is required'
+    printf 'exit_code=1 finished=%s\n' "$(date -Is)" >"$upgrade_result_dir/result"
+    return 1
+  }
   exec 9>"$(dirname "$upgrade_result_dir")/upgrade.lock"
   if ! flock -n 9; then
     echo 'another Foundry plugin upgrade is in progress'
@@ -83,10 +88,18 @@ worker() {
     return 1
   fi
   # The EXIT trap is deliberately installed before the first disruptive action.
+  # Success is only recorded once the requested version is verified loaded: a
+  # unit stopped mid-update (SIGTERM) would otherwise reach the trap with $?=0.
   upgrade_gateway_touched=0
+  upgrade_verified=0
   restore() {
     local exit_code=$?
+    # A second signal must not interrupt the restart or lose the result file.
+    trap '' TERM HUP INT
     trap - EXIT
+    if [[ "$upgrade_gateway_touched" == 1 && "$upgrade_verified" != 1 && "$exit_code" == 0 ]]; then
+      exit_code=1
+    fi
     if [[ "$upgrade_gateway_touched" == 1 ]] &&
        ! systemctl --user start openclaw-gateway.service; then exit_code=1; fi
     if ! systemctl --user is-active --quiet openclaw-gateway.service; then exit_code=1; fi
@@ -95,6 +108,9 @@ worker() {
     exit "$exit_code"
   }
   trap restore EXIT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
   preflight
   if verify_plugin "$version" >/dev/null 2>&1; then
     echo 'already_loaded=true; no Gateway restart needed'
@@ -112,6 +128,7 @@ worker() {
   done
   verify_gateway
   verify_plugin "$version"
+  upgrade_verified=1
   echo 'plugin_loaded=true gateway_rpc_healthy=true'
 }
 

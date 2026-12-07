@@ -74,8 +74,34 @@ export async function reconcileQueued(status, launch, statusFile, now = Date.now
   return interrupted;
 }
 
+// Whether systemd has this unit: loaded and running or starting, or with a
+// start job still queued. (`is-active` exits non-zero for `activating`, which
+// is exactly the state a unit is in when systemd-run times out on it.)
+async function unitRunning(unit) {
+  let stdout = '';
+  try {
+    ({ stdout } = await execFileAsync('systemctl', ['--user', 'show', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'Job', unit], { timeout: 5000 }));
+  } catch (err) {
+    stdout = err.stdout ?? '';
+  }
+  const props = Object.fromEntries(String(stdout).split('\n').map((line) => line.split('=')).filter((kv) => kv.length >= 2)
+    .map(([key, ...value]) => [key.trim(), value.join('=').trim()]));
+  if (props.LoadState !== 'loaded') return false;
+  return ['active', 'activating', 'reloading'].includes(props.ActiveState) || Boolean(props.Job);
+}
+
+/**
+ * Start a detached worker. A rejection means no worker is running for this
+ * launch, so callers may discard the attempt they prepared for it.
+ */
 export async function launchBackgroundWorker(workerPath, requestFile, statusFile, unit, logFile) {
   const launcher = process.env.TMF_BACKGROUND_LAUNCHER ?? process.env.TMF_EVAL_LAUNCHER;
+  // Validated before a launcher is chosen: a bad value fails the start instead
+  // of being swallowed by the fallback to a direct launch (which has no cap).
+  const swapMax = process.env.TMF_BACKGROUND_MEMORY_SWAP_MAX;
+  if (swapMax && !/^(?:\d+(?:\.\d+)?[KMGT]?|\d+(?:\.\d+)?%|infinity)$/.test(swapMax)) {
+    throw new Error('TMF_BACKGROUND_MEMORY_SWAP_MAX must be a systemd size such as 0, 512M, 2G, 50% or infinity');
+  }
   if (launcher !== 'direct' && process.platform === 'linux') {
     try {
       // Transient user units do not inherit the initiating process environment.
@@ -84,13 +110,15 @@ export async function launchBackgroundWorker(workerPath, requestFile, statusFile
       const selectors = ['TMF_DEVICE', 'TMF_PYTHON', 'TMF_HF_MAX_MEMORY_MB', 'TMF_CUDA_MEMORY_FRACTION'];
       const envArgs = selectors.filter((key) => process.env[key] !== undefined)
         .map((key) => `--setenv=${key}=${process.env[key]}`);
-      const swapMax = process.env.TMF_BACKGROUND_MEMORY_SWAP_MAX;
-      if (swapMax && !/^\d+[KMG]?$/.test(swapMax)) throw new Error('TMF_BACKGROUND_MEMORY_SWAP_MAX must be a systemd size');
       await execFileAsync('systemd-run', ['--user', '--collect', '--unit=' + unit,
         ...(swapMax ? [`--property=MemorySwapMax=${swapMax}`] : []), ...envArgs,
         process.execPath, workerPath, requestFile, statusFile], { timeout: 10000 });
       return { launcher: 'systemd', unit, restartDurable: true };
     } catch (err) {
+      // systemd-run can fail or time out after the unit was created. Starting
+      // a direct worker then (or letting the caller retry) would run a second
+      // worker on the same request, so a unit that is running is the launch.
+      if (await unitRunning(unit)) return { launcher: 'systemd', unit, restartDurable: true };
       if (launcher === 'systemd') throw err;
     }
   }

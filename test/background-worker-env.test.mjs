@@ -65,7 +65,8 @@ test('the swap cap accepts every systemd size form and rejects others', async ()
 test('a unit systemd-run created before failing counts as the launch', linuxOnly, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tmf-worker-unit-'));
   await writeFile(join(dir, 'systemd-run'), '#!/bin/sh\necho "timed out" >&2\nexit 1\n', { mode: 0o755 });
-  await writeFile(join(dir, 'systemctl'), '#!/bin/sh\necho active\n', { mode: 0o755 });
+  // What real systemd reports right after systemd-run timed out on the unit.
+  await writeFile(join(dir, 'systemctl'), '#!/bin/sh\nprintf "LoadState=loaded\\nActiveState=activating\\nJob=42\\n"\n', { mode: 0o755 });
   const code = `import { launchBackgroundWorker } from ${JSON.stringify(resolve('src/jobs/async-evaluate.mjs'))};
     console.log(JSON.stringify(await launchBackgroundWorker('/nonexistent-worker.mjs','/tmp/request.json','/tmp/result.json','tmf-test-unit','/nonexistent/dir/worker.log')));`;
   for (const launcher of [undefined, 'systemd']) {
@@ -77,4 +78,15 @@ test('a unit systemd-run created before failing counts as the launch', linuxOnly
     // No direct fallback worker (its log directory does not even exist).
     assert.deepEqual(JSON.parse(run.stdout), { launcher: 'systemd', unit: 'tmf-test-unit', restartDurable: true });
   }
+});
+
+test('a unit systemd does not know is not mistaken for a launch', linuxOnly, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tmf-worker-nounit-'));
+  await writeFile(join(dir, 'systemd-run'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  await writeFile(join(dir, 'systemctl'), '#!/bin/sh\nprintf "LoadState=not-found\\nActiveState=inactive\\nJob=\\n"\n', { mode: 0o755 });
+  const code = `import { launchBackgroundWorker } from ${JSON.stringify(resolve('src/jobs/async-evaluate.mjs'))};
+    await launchBackgroundWorker('/nonexistent-worker.mjs','/tmp/request.json','/tmp/result.json','tmf-test-unit','/tmp/x.log');`;
+  const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, TMF_BACKGROUND_LAUNCHER: 'systemd' };
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env });
+  assert.notEqual(run.status, 0);
 });

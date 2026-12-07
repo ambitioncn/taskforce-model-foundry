@@ -74,13 +74,20 @@ export async function reconcileQueued(status, launch, statusFile, now = Date.now
   return interrupted;
 }
 
+// Whether systemd has this unit: loaded and running or starting, or with a
+// start job still queued. (`is-active` exits non-zero for `activating`, which
+// is exactly the state a unit is in when systemd-run times out on it.)
 async function unitRunning(unit) {
+  let stdout = '';
   try {
-    const { stdout } = await execFileAsync('systemctl', ['--user', 'is-active', unit], { timeout: 5000 });
-    return ['active', 'activating', 'reloading'].includes(stdout.trim());
-  } catch {
-    return false;
+    ({ stdout } = await execFileAsync('systemctl', ['--user', 'show', '-p', 'LoadState', '-p', 'ActiveState', '-p', 'Job', unit], { timeout: 5000 }));
+  } catch (err) {
+    stdout = err.stdout ?? '';
   }
+  const props = Object.fromEntries(String(stdout).split('\n').map((line) => line.split('=')).filter((kv) => kv.length >= 2)
+    .map(([key, ...value]) => [key.trim(), value.join('=').trim()]));
+  if (props.LoadState !== 'loaded') return false;
+  return ['active', 'activating', 'reloading'].includes(props.ActiveState) || Boolean(props.Job);
 }
 
 /**

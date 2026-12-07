@@ -76,6 +76,12 @@ export async function reconcileQueued(status, launch, statusFile, now = Date.now
 
 export async function launchBackgroundWorker(workerPath, requestFile, statusFile, unit, logFile) {
   const launcher = process.env.TMF_BACKGROUND_LAUNCHER ?? process.env.TMF_EVAL_LAUNCHER;
+  // Validated before a launcher is chosen: a bad value fails the start instead
+  // of being swallowed by the fallback to a direct launch (which has no cap).
+  const swapMax = process.env.TMF_BACKGROUND_MEMORY_SWAP_MAX;
+  if (swapMax && !/^\d+[KMG]?$/.test(swapMax)) {
+    throw new Error('TMF_BACKGROUND_MEMORY_SWAP_MAX must be a systemd size such as 0, 512M or 2G');
+  }
   if (launcher !== 'direct' && process.platform === 'linux') {
     try {
       // Transient user units do not inherit the initiating process environment.
@@ -84,8 +90,6 @@ export async function launchBackgroundWorker(workerPath, requestFile, statusFile
       const selectors = ['TMF_DEVICE', 'TMF_PYTHON', 'TMF_HF_MAX_MEMORY_MB', 'TMF_CUDA_MEMORY_FRACTION'];
       const envArgs = selectors.filter((key) => process.env[key] !== undefined)
         .map((key) => `--setenv=${key}=${process.env[key]}`);
-      const swapMax = process.env.TMF_BACKGROUND_MEMORY_SWAP_MAX;
-      if (swapMax && !/^\d+[KMG]?$/.test(swapMax)) throw new Error('TMF_BACKGROUND_MEMORY_SWAP_MAX must be a systemd size');
       await execFileAsync('systemd-run', ['--user', '--collect', '--unit=' + unit,
         ...(swapMax ? [`--property=MemorySwapMax=${swapMax}`] : []), ...envArgs,
         process.execPath, workerPath, requestFile, statusFile], { timeout: 10000 });

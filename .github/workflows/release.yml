@@ -86,6 +86,8 @@ jobs:
         run: npm test
       - name: OpenClaw example tests
         run: python3 -m unittest discover -s examples/openclaw -p "test_*.py"
+      - name: OpenClaw continuation gate tests
+        run: node examples/openclaw/outer-continuation-gate.test.mjs
       - name: Hermes plugin tests
         run: python3 -m unittest discover -s integrations/hermes-plugin/tests -p "test_*.py"
       - name: Package contents

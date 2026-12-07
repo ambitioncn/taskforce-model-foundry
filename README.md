@@ -118,7 +118,13 @@ explicit `--retry` after failure/interruption; `--resume-cancelled` resumes a
 cancelled request as a new attempt. A job ID is bound to one training request:
 changed config/device needs a new job ID. On Linux a user systemd unit
 keeps the worker outside the calling CLI or Gateway process; a direct detached
-fallback is reported as `restartDurable: false`. HF evaluation scores holdout,
+fallback is reported as `restartDurable: false`. `TMF_BACKGROUND_LAUNCHER`
+selects `systemd` (fail if it cannot start) or `direct`. A systemd unit does
+not inherit the caller's environment: only `TMF_DEVICE`, `TMF_PYTHON`,
+`TMF_HF_MAX_MEMORY_MB` and `TMF_CUDA_MEMORY_FRACTION` are passed to it, and
+`TMF_BACKGROUND_MEMORY_SWAP_MAX` (a systemd size such as `0`, `512M` or `2G`)
+sets the unit's `MemorySwapMax`. The direct fallback inherits the full
+environment and ignores the swap cap; an invalid cap fails the start. HF evaluation scores holdout,
 generates predictions and scores validation in one model load per side.
 For HF/PEFT training, `tmf train-status <job> <requestId> --json` includes
 `progress.step`, `progress.maxSteps`, `progress.checkpointStep`, and

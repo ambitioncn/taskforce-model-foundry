@@ -223,8 +223,10 @@ test('tmf train --json reports a first-run budget overrun as JSON, like a replay
   config.hyper = { ...(config.hyper ?? {}), steps: 3 };
   await fs.writeFile(configFile, JSON.stringify(config));
   const changed = await tmf(['train', '-C', dir, '--job', 'over', '--json']);
-  assert.notEqual(changed.code, 0);
-  assert.match(changed.stdout + changed.stderr, /new jobId/);
+  // A changed config on an existing job id is a clean refusal, not a stack trace.
+  assert.equal(changed.code, 2, changed.stdout + changed.stderr);
+  assert.equal(JSON.parse(changed.stdout).code, 'JOB_INPUT_CHANGED');
+  assert.match(changed.stdout, /new jobId/);
 });
 
 test('package manifest points at files that exist', async () => {
@@ -376,4 +378,93 @@ test('JOB_LOCKED and a refused export target get clean messages and stable exit 
     lineage: { jobId: 'j', gateDefinitionsDigest: sha256Json(DEFAULT_GATES) }, inputs: { baseCheckpoint: { sha256: 'x' } } };
   await assert.rejects(() => exportModel({ outDir: path.join(dir, 'mine'), artifacts: { baseCheckpoint: 'x', jobId: 'j' }, evalReport }),
     (err) => err.code === 'EXPORT_TARGET_NOT_EMPTY');
+});
+
+test('config validation covers trainBudget, model keys and optimizer ranges', async () => {
+  const dir = await tmpdir('strict');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '40'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  const cases = [
+    [{ trainBudget: { maxSteps: '5' } }, /trainBudget\.maxSteps/],
+    [{ trainBudget: { maxStep: 5 } }, /trainBudget\.maxStep/],
+    [{ trainBudget: { targetLoss: 'low' } }, /trainBudget\.targetLoss/],
+    [{ model: { ...config.model, dmodel: 32 } }, /model\.dmodel/],
+    [{ model: { ...config.model, nHeads: 0 } }, /model\.nHeads/],
+    [{ model: { ...config.model, dModel: 10, nHeads: 4 } }, /model\.nHeads/],
+    [{ hyper: { ...config.hyper, beta1: 1 } }, /hyper\.beta1/],
+    [{ hyper: { ...config.hyper, warmupRatio: 5 } }, /hyper\.warmupRatio/],
+    [{ model: { ...config.model, nHeads: 3 } }, /model\.nHeads/],
+    [{ trainBudget: { maxSteps: null, targetLoss: 0.01 } }, /trainBudget\.maxSteps/],
+    [{ backend: 'hf-peft', model: { ...config.model, modelId: '/models/m' }, trainBudget: { maxSteps: null, maxSeconds: 60 } }, /not supported by the hf-peft backend/],
+  ];
+  for (const [patch, expected] of cases) {
+    await fs.writeFile(configFile, JSON.stringify({ ...config, ...patch }));
+    const validate = await tmf(['config', 'validate', '-C', dir]);
+    assert.notEqual(validate.code, 0, JSON.stringify(patch));
+    assert.match(validate.stdout + validate.stderr, expected, JSON.stringify(patch));
+  }
+  // hf-peft's checkpoint cadence and worker bounds live in trainBudget and stay valid.
+  for (const [checkpointEvery, maxMemoryMb, maxCpuSeconds, threads] of [[10, 8192, 600, 2], [0, 0, 0, 0]]) {
+    await fs.writeFile(configFile, JSON.stringify({ ...config,
+      trainBudget: { maxSteps: 40, checkpointEvery, maxMemoryMb, maxCpuSeconds, threads } }));
+    const accepted = await tmf(['config', 'validate', '-C', dir]);
+    assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
+  }
+});
+
+test('builtin-js has no hidden time cap and refuses a token cap below one batch', async () => {
+  const { DEFAULT_BUDGET, default: backend } = await import('../src/train/backends/builtin-js.mjs');
+  // hyper.steps is honoured; only the job's maxWallClockMs bounds time.
+  assert.equal(DEFAULT_BUDGET.maxSeconds, null);
+  const { buildTokenizer, encodeRecord } = await import('../src/train/dataset.mjs');
+  const records = Array.from({ length: 8 }, (_, i) => ({ prompt: `ticket ${i}: `, completion: 'route to billing' }));
+  const tokenizer = buildTokenizer(records, { maxVocab: 64 });
+  const examples = records.map((record) => encodeRecord(record, tokenizer, { maxSeqLen: 32 }));
+  const handle = await backend.createModel({ modelConfig: { dModel: 16, nHeads: 2, nLayers: 1, dFF: 32, maxSeqLen: 32 }, tokenizer, seed: 1 });
+  await assert.rejects(backend.train({ handle, examples, mode: 'lora', hyper: { batchSize: 4 }, budget: { maxSteps: 5, maxTokens: 1 } }),
+    /smaller than the first batch/);
+});
+
+test('an exported bundle runs its own inference.md recipe and describes its data honestly', async () => {
+  const dir = await tmpdir('recipe');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '80'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.hyper = { ...(config.hyper ?? {}), steps: 6 };
+  // Lenient project gates so a tiny run is exportable; the recipe is what is under test.
+  config.eval = { ...(config.eval ?? {}), gates: [
+    { id: 'loss_finite', metric: 'tuned.holdout.loss', comparator: 'lte', threshold: 1000 },
+  ] };
+  for (const dataset of config.data.datasets) { dataset.source = 'customer-export'; dataset.license = 'proprietary'; }
+  await fs.writeFile(configFile, JSON.stringify(config));
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'r1', '--json'])).code, 0);
+  const evaluate = await tmf(['evaluate', '-C', dir, '--job', 'r1', '--json']);
+  assert.equal(evaluate.code, 0, evaluate.stdout + evaluate.stderr);
+  const out = path.join(dir, 'bundle');
+  const exported = await tmf(['export', '-C', dir, '--job', 'r1', '--out', out, '--json']);
+  assert.equal(exported.code, 0, exported.stdout + exported.stderr);
+
+  const recipe = await fs.readFile(path.join(out, 'inference.md'), 'utf8');
+  const code = recipe.match(/```js\n([\s\S]*?)```/)[1]
+    .replace("from 'taskforce-model-foundry'", `from ${JSON.stringify(path.join(repo, 'src', 'index.mjs'))}`)
+    .replace("'<your prompt>'", "'hello'") + '\nconsole.log(JSON.stringify({ ok: typeof out === "string" }));';
+  assert.match(code, /maxNewTokens: 48/);
+  const ran = await run(process.execPath, ['--input-type=module', '-e', code], { cwd: out });
+  assert.equal(JSON.parse(ran.stdout.trim().split('\n').pop()).ok, true);
+
+  const card = await fs.readFile(path.join(out, 'model-card.md'), 'utf8');
+  assert.doesNotMatch(card, /Synthetic, generated locally/);
+  assert.match(card, /license: proprietary/);
+  assert.match(card, /independence: `verified`/);
+});
+
+test('tmf export --report with malformed JSON is a usage error, not a stack trace', async () => {
+  const dir = await tmpdir('badreport');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '40'])).code, 0);
+  await fs.writeFile(path.join(dir, 'report.json'), '{ not json');
+  const exported = await tmf(['export', '-C', dir, '--job', 'x', '--report', 'report.json']);
+  assert.equal(exported.code, 2, exported.stdout + exported.stderr);
+  assert.match(exported.stderr, /not valid JSON/);
+  assert.doesNotMatch(exported.stderr, /\n\s+at /);
 });

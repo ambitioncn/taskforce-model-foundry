@@ -6,6 +6,21 @@ const CONTROL_CHARS = new RegExp('[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\
 const NON_PRINTABLE = new RegExp('[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]');
 const ZERO_WIDTH = new RegExp('[\\u200b-\\u200f\\u2028\\u2029\\u2060\\ufeff]', 'g');
 
+
+// A placeholder as a whole word: a run of one repeated character ("xxxxx")
+// also matches longer runs, words of a phrase may be separated by any
+// whitespace, and a plural "s" is allowed ("TODOs"). Words are bounded by
+// alphabetic scripts (accented Latin included: "métodos" is not "todo"), so
+// a placeholder written next to CJK text still matches.
+function containsWord(text, phrase) {
+  const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const body = /^(.)\1+$/u.test(phrase)
+    ? `${escape(phrase[0])}{${phrase.length},}`
+    : phrase.split(/\s+/).map(escape).join('\\s+');
+  const word = '[\\p{Script=Latin}\\p{Script=Greek}\\p{Script=Cyrillic}\\p{N}]';
+  return new RegExp(`(?<!${word})${body}s?(?!${word})`, 'u').test(text);
+}
+
 export const DEFAULT_CLEAN_CONFIG = {
   normalizeUnicode: 'NFKC',
   collapseWhitespace: true,
@@ -99,13 +114,16 @@ export function qualityReport(text, config = {}) {
       counts.set(gram, (counts.get(gram) ?? 0) + 1);
     }
     const total = chars.length - 3;
-    const max = Math.max(...counts.values());
+    let max = 0;
+    for (const count of counts.values()) if (count > max) max = count;
     repeatRatio = max / total;
     if (repeatRatio > cfg.maxRepeatRatio) reasons.push(`repetitive(${repeatRatio.toFixed(2)}>${cfg.maxRepeatRatio})`);
   }
 
   const lower = value.toLowerCase();
-  const placeholder = cfg.rejectPlaceholders.find((p) => lower.includes(p));
+  // Whole words only: a substring test dropped ordinary text ("mastodon"
+  // contains "todo", "outbound" contains "tbd" would not, but "mtbd" would).
+  const placeholder = cfg.rejectPlaceholders.find((p) => containsWord(lower, p));
   if (placeholder) reasons.push(`placeholder(${placeholder})`);
 
   const score = Number(

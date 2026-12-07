@@ -267,9 +267,99 @@ function validateHyper(errors, at, raw) {
       errors.add(`${at}.${key}`, 'must be an integer');
       continue;
     }
+    // Adam's moment decays must stay below 1 (1 divides by zero in the bias
+    // correction: NaN from the second step); ratios are fractions of a run.
+    if ((key === 'beta1' || key === 'beta2') && value >= 1) {
+      errors.add(`${at}.${key}`, 'must be less than 1');
+      continue;
+    }
+    if ((key === 'warmupRatio' || key === 'minLrRatio') && value > 1) {
+      errors.add(`${at}.${key}`, 'must be at most 1');
+      continue;
+    }
     out[key] = value;
   }
   return out;
+}
+
+// The run budget handed to the backend: stop conditions for every backend,
+// plus hf-peft's checkpoint cadence and worker resource bounds (the only
+// config path for them in a training job).
+const TRAIN_BUDGET_KEYS = ['maxSteps', 'maxSeconds', 'maxTokens', 'targetLoss',
+  'checkpointEvery', 'maxMemoryMb', 'maxCpuSeconds', 'threads'];
+const TRAIN_BUDGET_INT_KEYS = ['maxSteps', 'maxTokens', 'checkpointEvery', 'maxMemoryMb', 'maxCpuSeconds', 'threads'];
+
+// The per-run training budget is passed straight to the backend, so a typo or
+// a string here used to pass validation and fail the job at its train step,
+// after the data and base steps had already run.
+function validateTrainBudget(errors, at, raw) {
+  const budget = requireObject(errors, at, raw, {});
+  const out = {};
+  for (const [key, value] of Object.entries(budget)) {
+    if (!TRAIN_BUDGET_KEYS.includes(key)) {
+      errors.add(`${at}.${key}`, `unknown trainBudget key (allowed: ${TRAIN_BUDGET_KEYS.join(', ')})`);
+      continue;
+    }
+    if (value === null) {
+      out[key] = null;
+      continue;
+    }
+    // hf-peft gives 0 a meaning for its own keys: checkpointEvery 0 = no
+    // checkpoints (its default), maxMemoryMb/maxCpuSeconds 0 = no limit,
+    // threads 0 = one thread. Stop conditions must be positive.
+    const zeroAllowed = ['checkpointEvery', 'maxMemoryMb', 'maxCpuSeconds', 'threads'].includes(key);
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || (value === 0 && !zeroAllowed)) {
+      errors.add(`${at}.${key}`, zeroAllowed
+        ? 'must be a non-negative integer, or null'
+        : 'must be a finite number greater than 0, or null');
+      continue;
+    }
+    if (TRAIN_BUDGET_INT_KEYS.includes(key) && !Number.isInteger(value)) {
+      errors.add(`${at}.${key}`, 'must be an integer');
+      continue;
+    }
+    out[key] = value;
+  }
+  // An explicit maxSteps: null removes the step cap; without another stop
+  // condition the run would only fail at its train step.
+  if (out.maxSteps === null && out.maxSeconds == null && out.maxTokens == null) {
+    errors.add(`${at}.maxSteps`, 'null (no step cap) needs trainBudget.maxSeconds or trainBudget.maxTokens');
+  }
+  return out;
+}
+
+const MODEL_INT_KEYS = ['dModel', 'nLayers', 'nHeads', 'dFF', 'maxVocab', 'maxSeqLen'];
+const MODEL_STRING_KEYS = ['modelId', 'baseModel'];
+const MODEL_KEYS = [...MODEL_INT_KEYS, 'initStd', ...MODEL_STRING_KEYS, 'hf'];
+
+function validateModel(errors, raw) {
+  const modelRaw = requireObject(errors, 'model', raw, {});
+  const model = {};
+  for (const [key, value] of Object.entries(modelRaw)) {
+    if (!MODEL_KEYS.includes(key)) {
+      errors.add(`model.${key}`, `unknown model key (allowed: ${MODEL_KEYS.join(', ')})`);
+    } else if (MODEL_INT_KEYS.includes(key)) {
+      const checked = requirePositiveInt(errors, `model.${key}`, value, undefined);
+      if (checked !== undefined) model[key] = checked;
+    } else if (key === 'initStd') {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) errors.add('model.initStd', 'must be a finite number greater than 0');
+      else model.initStd = value;
+    } else if (MODEL_STRING_KEYS.includes(key)) {
+      const checked = requireString(errors, `model.${key}`, value, null);
+      if (checked) model[key] = checked;
+    } else if (key === 'hf') {
+      model.hf = validateHfOptions(errors, value);
+    }
+  }
+  model.maxVocab ??= CONFIG_DEFAULTS.model.maxVocab;
+  model.maxSeqLen ??= CONFIG_DEFAULTS.model.maxSeqLen;
+  // Checked against the builtin defaults (dModel 64, nHeads 4) when only one
+  // of the two is set.
+  if ((model.dModel !== undefined || model.nHeads !== undefined)
+    && (model.dModel ?? 64) % (model.nHeads ?? 4) !== 0) {
+    errors.add('model.nHeads', `must divide model.dModel (${model.dModel ?? 64})`);
+  }
+  return model;
 }
 
 const HF_OPTIONS = new Set([
@@ -325,13 +415,7 @@ export function validateConfig(raw, { baseDir = process.cwd() } = {}) {
   const mode = requireString(errors, 'mode', raw.mode, CONFIG_DEFAULTS.mode);
   if (!MODES.has(mode)) errors.add('mode', `must be one of ${[...MODES].join(', ')}`);
 
-  const modelRaw = requireObject(errors, 'model', raw.model, {});
-  const model = {
-    ...modelRaw,
-    maxVocab: requirePositiveInt(errors, 'model.maxVocab', modelRaw.maxVocab, CONFIG_DEFAULTS.model.maxVocab),
-    maxSeqLen: requirePositiveInt(errors, 'model.maxSeqLen', modelRaw.maxSeqLen, CONFIG_DEFAULTS.model.maxSeqLen),
-  };
-  if (modelRaw.hf !== undefined) model.hf = validateHfOptions(errors, modelRaw.hf);
+  const model = validateModel(errors, raw.model);
 
   const dataRaw = requireObject(errors, 'data', raw.data, {});
   // Only an absent key falls back to []; an explicit null is a config error.
@@ -355,10 +439,15 @@ export function validateConfig(raw, { baseDir = process.cwd() } = {}) {
     data: { datasets, config: requireObject(errors, 'data.config', dataRaw.config, {}) },
     hyper: validateHyper(errors, 'hyper', raw.hyper),
     budget: validateBudget(errors, 'budget', raw.budget),
-    trainBudget: requireObject(errors, 'trainBudget', raw.trainBudget, {}),
+    trainBudget: validateTrainBudget(errors, 'trainBudget', raw.trainBudget),
     eval: validateEval(errors, 'eval', raw.eval),
   };
 
+  // The HF trainer always runs a fixed number of steps; an uncapped run is
+  // only meaningful for builtin-js.
+  if (config.backend !== 'builtin-js' && config.trainBudget.maxSteps === null) {
+    errors.add('trainBudget.maxSteps', `null (no step cap) is not supported by the ${config.backend} backend`);
+  }
   return { ok: errors.ok, config: errors.ok ? config : null, errors: errors.list };
 }
 

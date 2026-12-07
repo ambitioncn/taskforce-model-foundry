@@ -3,6 +3,33 @@
 All notable changes to this project are recorded here. Releases before
 0.5.0 are described in their [GitHub releases](https://github.com/ambitioncn/taskforce-model-foundry/releases).
 
+## Unreleased
+
+### Fixes
+
+- builtin-js no longer stops after a hidden 120 s with the job still reported
+  successful: a run trains `hyper.steps`, and the job's `budget.maxWallClockMs`
+  is the time limit.
+- An exported bundle's `inference.md` recipe runs as written (it loads the
+  default backends and uses the evaluation's `maxNewTokens`); the model card
+  describes non-synthetic data and the real independence result.
+- builtin-js lineage: the tuned (base+adapter) fingerprint covers the adapter,
+  and `adapterBoundToBase` checks the base the adapter recorded.
+- `tmf train` on an existing job id with a changed config exits 2
+  (`JOB_INPUT_CHANGED`) with a clean message; `tmf export --report` with
+  malformed JSON is a usage error.
+- The placeholder filter matches whole words ("Mastodon" is no longer dropped
+  for "todo"); very long texts and runs no longer overflow the stack.
+
+### Behaviour changes
+
+| Change | What to do |
+| --- | --- |
+| `trainBudget` keys and types, `model` keys (`dModel` must be divisible by `nHeads`), `beta1`/`beta2` < 1 and `warmupRatio`/`minLrRatio` ≤ 1 are validated | Fix the config; `tmf config validate` names each problem by path |
+| A `trainBudget.maxTokens` smaller than the first batch is an error | Raise it or lower `hyper.batchSize` |
+| builtin-js `lineage.tunedFingerprint` of an adapter run differs from the base fingerprint; an adapter that recorded no base digest reports `adapterBoundToBase: null` | Re-run the external quality scorer after re-evaluating a builtin LoRA job: a quality report bound to the old `tunedFingerprint` no longer matches |
+| `trainBudget: { maxSteps: null }` needs `maxSeconds` or `maxTokens` | Add one, or omit `maxSteps` |
+
 ## 0.5.1 - 2026-12-07
 
 A maintenance release: safer OpenClaw plugin upgrades, systemd worker

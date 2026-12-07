@@ -253,8 +253,13 @@ test('the campaign charges the steps a candidate actually trains, not just hyper
   await fs.writeFile(planFile, JSON.stringify(plan));
   const loaded = await loadCampaign(planFile);
   assert.equal(loaded.snapshots[0].steps, 40);
-  // An unbounded step count cannot be charged and is refused.
+  // An unbounded step count cannot be charged and is refused: with no other
+  // stop condition it is already a config error, and with a time cap it is
+  // still refused by the campaign.
   config.trainBudget = { maxSteps: null };
+  await fs.writeFile(file, JSON.stringify(config));
+  await assert.rejects(() => loadCampaign(planFile), /invalid config/);
+  config.trainBudget = { maxSteps: null, maxSeconds: 60 };
   await fs.writeFile(file, JSON.stringify(config));
   await assert.rejects(() => loadCampaign(planFile), /must be a positive integer in a campaign/);
 });

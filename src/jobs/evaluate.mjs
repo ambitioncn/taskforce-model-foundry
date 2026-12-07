@@ -99,7 +99,13 @@ export async function runEvaluationJob({
       ? await backend.loadModel({ file: baseCheckpoint, attachAdapter: adapterCheckpoint })
       : await backend.loadModel({ file: tunedCheckpoint });
     tunedFingerprint = backend.fingerprint(tunedHandle);
-    adapterBaseFingerprint = tunedHandle.meta?.baseFingerprint ?? null;
+    // The base the adapter was trained against, as recorded in the adapter
+    // checkpoint (not the base file's own meta, which would make the binding
+    // check below trivially true).
+    adapterBaseFingerprint = tunedHandle.adapterBaseFingerprint
+      ?? tunedHandle.adapterMeta?.baseFingerprint
+      ?? (adapterCheckpoint ? tunedHandle.meta?.baseFingerprint : null)
+      ?? null;
     tuned = await evaluateSplitSet(backend, tunedHandle, { encoded, records, maxNewTokens });
   }
 
@@ -116,6 +122,8 @@ export async function runEvaluationJob({
     execution: {
       device: baseline.holdout.device ?? null,
       tunedDevice: tuned?.holdout.device ?? null,
+      // Generation length used for exact match; inference.md reproduces it.
+      maxNewTokens,
     },
     inputs: {
       baseCheckpoint: baseRef,
@@ -151,8 +159,10 @@ export async function runEvaluationJob({
       // Only an adapter run can be "bound to base". A full-parameter tuned
       // checkpoint has no adapter, so reporting false there would read as a
       // broken binding instead of "not applicable".
-      adapterBoundToBase: adapterCheckpoint
-        ? (adapterBaseFingerprint ?? tunedFingerprint) === baselineFingerprint
+      // An adapter that recorded no base digest cannot be checked: null, not a
+      // comparison of digests that now differ by construction.
+      adapterBoundToBase: adapterCheckpoint && adapterBaseFingerprint
+        ? adapterBaseFingerprint === baselineFingerprint
         : null,
       gateDefinitions: gates.map((g) => ({ id: g.id, metric: g.metric, comparator: g.comparator, threshold: g.threshold })),
       gateDefinitionsDigest: sha256Json(gates),

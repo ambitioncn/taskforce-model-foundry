@@ -431,3 +431,53 @@ test('a cancelled hf-peft job attempt is charged the tokens it trained, so resum
     'job usage covers both attempts');
   assert.ok(resumed.budget.usage.tokens >= metrics.runTokensSeen, 'every token in the weights was charged');
 });
+
+test('a full-finetune result reloads and evaluates as a complete model', { skip }, async (t) => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "tmf-hf-full-"));
+  t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+  const base = await backend.createModel({ modelId, modelConfig: { mode: 'full-finetune' } });
+  const trained = await backend.train({ handle: base, examplesFile, mode: 'full-finetune', hyper: { steps: 2 },
+    budget: { maxSteps: 2, maxMemoryMb: 8192 }, outDir });
+  const saved = await backend.saveModel({ handle: trained.handle, file: path.join(outDir, 'tuned.json'), kind: 'tuned' });
+  const handle = await backend.loadModel({ file: saved.file });
+  const evaluated = await backend.evaluate({ handle, examplesFile, budget: { maxMemoryMb: 8192 } });
+  assert.ok(Number.isFinite(evaluated.loss));
+  assert.equal(evaluated.adapterLoaded, true, 'the tuned weights, not the base, were evaluated');
+  // LoRA training on top of a full model would silently become a full finetune.
+  await assert.rejects(backend.train({ handle, examplesFile, mode: 'lora', hyper: { steps: 1 },
+    budget: { maxSteps: 1, maxMemoryMb: 8192 }, outDir: path.join(outDir, 'lora') }), /holds a full model/);
+});
+
+test('hf-peft honours the optimizer hyperparameters a campaign may vary', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmf-hyper-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const examples = path.join(dir, 'train.jsonl');
+  fs.writeFileSync(examples, '{"prompt":"a","completion":"b"}\n');
+  const render = async (hyper) => JSON.parse(fs.readFileSync((await backend.renderTrainingScript({
+    handle: { modelId: 'local/tiny' }, examplesFile: examples, outDir: path.join(dir, String(Math.random())), hyper, budget: { maxSteps: 10 },
+  })).specFile, 'utf8'));
+  const plain = await render({ lr: 0.001 });
+  const varied = await render({ lr: 0.001, weightDecay: 0.1, clipNorm: 0.5, warmupRatio: 0.2, minLrRatio: 0.05 });
+  for (const key of ['weightDecay', 'clipNorm', 'warmupRatio', 'minLrRatio']) {
+    // Absent unless set, so existing run bindings (and their checkpoints) are unchanged.
+    assert.equal(Object.hasOwn(plain, key), false, `${key} absent unless set`);
+    assert.notEqual(varied[key], undefined, `${key} reaches the worker`);
+  }
+  const spec = { op: 'train', modelId: 'm', mode: 'lora', examplesFile: examples, outDir: dir, lr: 0.001, budget: { maxSteps: 10 } };
+  assert.notEqual(await runBinding({ ...spec, weightDecay: 0.1 }), await runBinding(spec));
+});
+
+test('hf-peft trains with every campaign hyperparameter and a fractional LoRA alpha', { skip }, async (t) => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmf-hf-hyper-'));
+  t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+  // model.hf options for the same knobs are overridden by the hyper keys, and reported.
+  const base = await backend.createModel({ modelId, modelConfig: { hf: { maxGradNorm: 1, warmupSteps: 1, lrScheduler: 'linear' } } });
+  const trained = await backend.train({ handle: base, examplesFile, mode: 'lora', outDir,
+    hyper: { steps: 2, weightDecay: 0.1, clipNorm: 0.5, warmupRatio: 0.5, minLrRatio: 0.1,
+      lora: { rank: 4, alpha: 0.5, targets: ['q_proj', 'v_proj'] } },
+    budget: { maxSteps: 2, maxMemoryMb: 8192 } });
+  assert.deepEqual(trained.metrics.unsupportedTrainerArgs, [], 'no mapped argument was dropped');
+  assert.deepEqual(trained.metrics.hyperOverrides.sort(), ['model.hf.lrScheduler<-hyper.minLrRatio',
+    'model.hf.maxGradNorm<-hyper.clipNorm', 'model.hf.warmupSteps<-hyper.warmupRatio']);
+  assert.ok(trained.metrics.parameterL2Delta > 0, 'a 0.5 alpha still trains (int() made it 0)');
+});

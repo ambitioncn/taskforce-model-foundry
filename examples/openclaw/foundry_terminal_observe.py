@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 
-TERMINAL = {"succeeded", "failed", "cancelled", "canceled", "interrupted"}
+TERMINAL = {"succeeded", "failed", "budget_exceeded", "cancelled", "canceled", "interrupted"}
 RECEIPT_PATTERNS = (
     ("training", "*/background-training/*/status.json"),
     ("technical_evaluation", "*/plugin-evaluations/*/status.json"),
@@ -47,7 +47,9 @@ def observe_receipts(run_root, max_age_seconds, now):
             if state not in TERMINAL:
                 continue
             items.append({
-                "key": f"{kind}:{data.get('requestId', path.parent.name)}:{state}",
+                # The attempt keeps a retried request that ends in the same
+                # state again (e.g. interrupted twice) from being deduplicated away.
+                "key": f"{kind}:{data.get('requestId', path.parent.name)}:{data.get('attempt', 1)}:{state}",
                 "kind": kind,
                 "name": str(data.get("jobId", path.parents[2].name)),
                 "state": state,

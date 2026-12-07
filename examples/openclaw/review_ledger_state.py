@@ -50,7 +50,8 @@ def main(argv=None):
     seen = set()
     for number, record in read_jsonl(args.ledger):
         index = record.get("index")
-        if not isinstance(index, int) or not 0 <= index < len(ids):
+        # bool is an int subclass: true/false must not pass as index 1/0.
+        if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(ids):
             raise SystemExit(f"{args.ledger}:{number}: index {index!r} out of range")
         if index in seen:
             raise SystemExit(f"{args.ledger}:{number}: duplicate index {index}")

@@ -109,7 +109,10 @@ export async function loadCampaign(planFile) {
       if (!(await exists(datasetFile))) throw new Error(`proposal base: missing dataset ${dataset.path}`);
       datasetDigests.push({ name: dataset.name, path: dataset.path, sha256: await sha256File(datasetFile) });
     }
-    proposalPool = buildProposalPool({ proposal: plan.proposal, baseRaw, baseDir });
+    // Candidates are resolved like the base config itself: against its own
+    // directory (as loadConfig does), not the plan's, or data paths and
+    // runRoot differ between the campaign and the trials it runs.
+    proposalPool = buildProposalPool({ proposal: plan.proposal, baseRaw, baseDir: path.dirname(baseConfigFile) });
     if (maxTrials > proposalPool.pool.length) throw new Error('campaign.budget.maxTrials exceeds proposal combinations');
     runRoot = config.runRootAbsolute;
     comparableDigest = sha256Json({ project: config.project, backend: config.backend, mode: config.mode,

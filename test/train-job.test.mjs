@@ -109,14 +109,22 @@ test('external quality contract is frozen in training input and manifest', async
 test('cancellation stops at a step boundary and the job resumes without redoing data or base', async () => {
   const base = await fixture();
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort('operator cancelled'), 200);
-  await assert.rejects(
-    () => runTrainingJob({
-      ...base, jobId: 'cancel', trainBudget: { maxSteps: 400 }, signal: controller.signal, auditEveryStep: 50,
-    }),
-    (error) => error.code === 'JOB_CANCELLED',
-  );
-  clearTimeout(timer);
+  // Cancel once training has begun (data and base are durable), not after a
+  // fixed delay: under a loaded runner 200 ms could land before base finished.
+  const timer = setInterval(async () => {
+    const state = await readJobState(WORK, 'cancel').catch(() => null);
+    if (state?.completedSteps?.some((s) => s.name === 'base')) controller.abort('operator cancelled');
+  }, 20);
+  try {
+    await assert.rejects(
+      () => runTrainingJob({
+        ...base, jobId: 'cancel', trainBudget: { maxSteps: 400 }, signal: controller.signal, auditEveryStep: 50,
+      }),
+      (error) => error.code === 'JOB_CANCELLED',
+    );
+  } finally {
+    clearInterval(timer);
+  }
 
   const cancelled = await readJobState(WORK, 'cancel');
   assert.equal(cancelled.state, 'cancelled');

@@ -84,7 +84,14 @@ class TerminalObserverTests(unittest.TestCase):
     def test_quality_root_is_optional(self):
         write_receipt(self.runs, "job", "request", "succeeded")
         observed, _ = observe("--run-root", self.runs)
-        self.assertEqual([item["key"] for item in observed], ["training:request:succeeded"])
+        self.assertEqual([item["key"] for item in observed], ["training:request:1:succeeded"])
+
+    def test_a_retried_attempt_ending_in_the_same_state_is_a_new_event(self):
+        receipt = write_receipt(self.runs, "job", "request", "interrupted")
+        first, _ = observe("--run-root", self.runs)
+        receipt.write_text(json.dumps({"jobId": "job", "requestId": "request", "state": "interrupted", "attempt": 2}))
+        second, _ = observe("--run-root", self.runs)
+        self.assertNotEqual(first[0]["key"], second[0]["key"])
 
     def test_unreadable_receipt_is_skipped_not_fatal(self):
         write_receipt(self.runs, "good", "r1", "succeeded")
@@ -145,6 +152,15 @@ class ReviewLedgerTests(unittest.TestCase):
         result = run_script(LEDGER, *self.args)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("duplicate index", result.stderr)
+
+    def test_boolean_index_is_rejected(self):
+        rows = [{"id": "a", "task_type": "group-a"}, {"id": "b", "task_type": "group-a"}]
+        self.dataset.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.ledger.write_text(json.dumps({"index": True, "id": "b"}) + "\n")
+        args = (*self.args[:-1], "2")  # two rows in the group, so index 1 is in range
+        result = run_script(LEDGER, *args)
+        self.assertIn("out of range", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
 
     def test_blank_lines_are_ignored(self):
         rows = [{"id": "a", "task_type": "group-a"}, {"id": "b", "task_type": "other"}]

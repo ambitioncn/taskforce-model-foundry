@@ -189,6 +189,11 @@ function trainSpec({ handle, examplesFile, hyper = {}, budget = {}, outDir, mode
     // An explicit hyper.seed wins; otherwise the job seed is honoured.
     seed: hyper.seed ?? numericSeed(seed),
     lora: hyper.lora ?? { rank: 8, alpha: 16, targets: ['q_proj', 'v_proj'] },
+    // The optimizer knobs a campaign may vary (docs/campaign.md). Only keys
+    // that are set are added: the run binding hashes the spec, so an added
+    // undefined key would orphan the checkpoints of existing configs.
+    ...Object.fromEntries(['weightDecay', 'clipNorm', 'warmupRatio', 'minLrRatio']
+      .filter((key) => hyper[key] !== undefined && hyper[key] !== null).map((key) => [key, hyper[key]])),
     budget: {
       maxSteps: steps.source === 'default' ? DEFAULT_HF_MAX_STEPS : steps.maxSteps,
       stepBudgetSource: steps.source === 'default' ? 'hf-peft-default' : steps.source,

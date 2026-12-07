@@ -286,3 +286,29 @@ test('reflective campaign completes in a standalone background worker', async (t
   assert.equal(final.decision.trials[1].proposal.parentId, 'p-1-1');
   assert.equal(final.decision.exported, false);
 });
+
+test('a proposal base config in a subdirectory resolves like loadConfig does', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tmf-prop-subdir-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await synthesize({ baseDir: dir, taskCount: 60, pretrainCount: 60, includeNoise: false });
+  await fs.mkdir(path.join(dir, 'configs'));
+  // Paths are relative to the config file, as loadConfig resolves them.
+  await fs.writeFile(path.join(dir, 'configs/base.json'), JSON.stringify({
+    format: 'tmf-config-v1', project: 'p', runRoot: '../.tmf-run', backend: 'builtin-js', mode: 'lora', seed: 's',
+    model: { maxVocab: 256, maxSeqLen: 96 },
+    data: { datasets: [
+      { name: 'task', path: '../data/tickets.jsonl', format: 'jsonl', license: 'synthetic' },
+      { name: 'pretrain', path: '../data/corpus.jsonl', format: 'jsonl', license: 'synthetic' }], config: {} },
+    hyper: { steps: 2, lr: 0.005, batchSize: 4 },
+    budget: { maxTokens: 200000, maxWallClockMs: 120000 },
+    eval: { gates: [{ id: 'loss-cap', metric: 'tuned.holdout.loss', comparator: 'lte', threshold: 100 }] },
+  }));
+  const planFile = path.join(dir, 'plan.json');
+  await fs.writeFile(planFile, JSON.stringify({ format: 'tmf-campaign-v1', id: 'sub',
+    proposal: { baseConfigFile: 'configs/base.json', strategy: 'best-neighbor', parameters: [{ path: 'hyper.lr', values: [0.001, 0.005] }] },
+    budget: { maxTrials: 1, maxTotalTrainSteps: 10, deadlineAt: '2099-01-01T00:00:00Z' },
+    policy: { stopOnTechnicalPass: false, rankMetric: 'tuned.holdout.loss', direction: 'min' } }));
+  const loaded = await loadCampaign(planFile);
+  assert.equal(loaded.snapshots[0].config.runRootAbsolute, loaded.runRoot);
+  assert.equal(loaded.snapshots[0].config.baseDir, path.join(dir, 'configs'));
+});

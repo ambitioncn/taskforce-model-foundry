@@ -222,6 +222,11 @@ def encode_row(tok, row, max_len):
     return {"input_ids": full_ids, "labels": labels, "attention_mask": [1] * len(full_ids)}
 
 
+def lora_alpha(value):
+    value = float(value)
+    return int(value) if value.is_integer() else value
+
+
 def build_model(spec, torch, want_training):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -245,17 +250,34 @@ def build_model(spec, torch, want_training):
         load_kwargs["device_map"] = {"": 0}
     if hf.get("dtype") == "bfloat16":
         load_kwargs["dtype"] = torch.bfloat16
-    model = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
+    adapter = spec.get("adapterDir")
+    # A full-finetune run saves a complete model (config.json, no
+    # adapter_config.json) where a LoRA run saves an adapter. Load the tuned
+    # weights directly instead of treating them as a PEFT adapter, which
+    # failed every evaluation of a full-finetune job.
+    full_model_dir = bool(
+        adapter
+        and os.path.isfile(os.path.join(adapter, "config.json"))
+        and not os.path.isfile(os.path.join(adapter, "adapter_config.json"))
+    )
+    model = AutoModelForCausalLM.from_pretrained(adapter if full_model_dir else model_id, **load_kwargs)
     if want_training and hf.get("loadIn4Bit"):
         from peft import prepare_model_for_kbit_training
 
         model = prepare_model_for_kbit_training(
             model, use_gradient_checkpointing=bool(hf.get("gradientCheckpointing", False))
         )
-    adapter = spec.get("adapterDir")
     mode = spec.get("mode", "lora")
-    peft_info = {"mode": mode, "adapterLoaded": False}
-    if adapter and os.path.isdir(adapter):
+    peft_info = {"mode": mode, "adapterLoaded": full_model_dir}
+    if full_model_dir:
+        if want_training and mode == "lora":
+            # Training it as-is would silently become a full finetune while
+            # the metrics say lora; start a LoRA run from the base instead.
+            raise ValueError(
+                f"{adapter} holds a full model, not a LoRA adapter; "
+                "LoRA training starts from the base model (adapterDir null)"
+            )
+    elif adapter and os.path.isdir(adapter):
         from peft import PeftModel
 
         model = PeftModel.from_pretrained(model, adapter, is_trainable=want_training)
@@ -268,7 +290,9 @@ def build_model(spec, torch, want_training):
             model,
             LoraConfig(
                 r=int(lora.get("rank", 8)),
-                lora_alpha=int(lora.get("alpha", 16)),
+                # Fractional alphas are allowed (campaigns may propose them);
+                # int() truncated 0.5 to 0, i.e. a zero LoRA scaling.
+                lora_alpha=lora_alpha(lora.get("alpha", 16)),
                 lora_dropout=float(lora.get("dropout", 0.0)),
                 target_modules=lora.get("targets") or ["q_proj", "v_proj"],
                 task_type="CAUSAL_LM",
@@ -429,6 +453,28 @@ def op_train(spec):
             optim=hf.get("optimizer", "adamw_torch"),
             max_grad_norm=float(hf.get("maxGradNorm", 1.0)),
         )
+    # Generic hyper keys (the ones a campaign varies) map onto the trainer and,
+    # when set, always take precedence over the backend-specific model.hf
+    # options above: before this they were silently ignored, so "different"
+    # candidates trained identically. Each override is reported.
+    hyper_overrides = []
+    if spec.get("weightDecay") is not None:
+        args_kwargs["weight_decay"] = float(spec["weightDecay"])
+    if spec.get("clipNorm") is not None:
+        if "maxGradNorm" in hf:
+            hyper_overrides.append("model.hf.maxGradNorm<-hyper.clipNorm")
+        args_kwargs["max_grad_norm"] = float(spec["clipNorm"])
+    if spec.get("warmupRatio") is not None:
+        if "warmupSteps" in hf:
+            hyper_overrides.append("model.hf.warmupSteps<-hyper.warmupRatio")
+        # As whole steps: TrainingArguments dropped warmup_ratio in
+        # transformers 5, and an integer warmup_steps works on every version.
+        args_kwargs["warmup_steps"] = int(math.ceil(float(spec["warmupRatio"]) * int(budget.get("maxSteps", 20))))
+    if spec.get("minLrRatio") is not None:
+        if "lrScheduler" in hf:
+            hyper_overrides.append("model.hf.lrScheduler<-hyper.minLrRatio")
+        args_kwargs["lr_scheduler_type"] = "cosine_with_min_lr"
+        args_kwargs["lr_scheduler_kwargs"] = {"min_lr_rate": float(spec["minLrRatio"])}
     if save_steps > 0:
         args_kwargs["save_steps"] = save_steps
     # TrainingArguments gains and drops keyword arguments between transformers
@@ -533,6 +579,7 @@ def op_train(spec):
         "stepBudget": int(budget.get("maxSteps", 20)),
         "stopReason": stop_state["reason"] or "completed",
         "unsupportedTrainerArgs": dropped,
+        "hyperOverrides": hyper_overrides,
     }
     emit({
         "op": "train",

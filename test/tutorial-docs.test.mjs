@@ -100,9 +100,8 @@ test('tutorial hyperparameter table matches the config tmf init writes', async (
   const table = rows('key', '### Default hyperparameters');
   const documented = Object.fromEntries(table.map(([k, v]) => [code(k), Number(code(v))]));
   assert.deepEqual(documented, exampleConfig().hyper);
-  // Regression guard for the lr that actually converged on the builtin-js
-  // AdamW path: 0.05 oscillates and the holdout improvement is lost, so the
-  // scaffold default must stay at the small end instead of drifting back up.
+  // The documented scaffold default: the tutorial table and tmf init must
+  // agree on the conservative starting lr.
   assert.equal(exampleConfig().hyper.lr, 0.005);
   assert.ok(exampleConfig().hyper.lr <= 0.005, 'default lr must not regress upward');
 });

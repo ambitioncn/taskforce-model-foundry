@@ -170,6 +170,18 @@ class ReviewLedgerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["reviewed"], 1)
 
+    def test_non_object_line_is_a_clean_error(self):
+        for dataset, ledger, where in (
+            ('["a"]\n', json.dumps({"index": 0, "id": "a"}) + "\n", "data.jsonl:1"),
+            (json.dumps({"id": "a", "task_type": "group-a"}) + "\n", "3\n", "ledger.jsonl:1"),
+        ):
+            self.dataset.write_text(dataset)
+            self.ledger.write_text(ledger)
+            result = run_script(LEDGER, *self.args)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertIn(f"{where}: expected a JSON object", result.stderr)
+
     def test_mismatched_id_and_custom_fields(self):
         self.dataset.write_text(json.dumps({"key": "a", "split": "group-a"}) + "\n")
         self.ledger.write_text(json.dumps({"index": 0, "key": "b"}) + "\n")

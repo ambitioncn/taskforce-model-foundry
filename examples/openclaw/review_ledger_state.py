@@ -20,9 +20,12 @@ def read_jsonl(path):
             if not line.strip():
                 continue
             try:
-                yield number, json.loads(line)
+                value = json.loads(line)
             except ValueError as error:
                 raise SystemExit(f"{path}:{number}: invalid JSON: {error}")
+            if not isinstance(value, dict):
+                raise SystemExit(f"{path}:{number}: expected a JSON object, got {type(value).__name__}")
+            yield number, value
 
 
 def main(argv=None):

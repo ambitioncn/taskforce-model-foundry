@@ -21,6 +21,8 @@
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -266,6 +268,21 @@ export async function bindResumeCheckpoint(outDir, binding) {
   return checkpoints.find((checkpoint) => trainerStateReadable(checkpoint.path))?.path ?? null;
 }
 
+// Scratch space for one evaluate/generate call. A caller-supplied outDir is
+// used as is; otherwise every call gets its own directory, because a shared
+// fixed path let two overlapping evaluations (two tools in one Gateway, two
+// CLIs in one directory) read each other's spec, model and prompts. The
+// private directory is removed after success and kept after a failure for
+// diagnosis (errors carry its specFile).
+async function scratchDir(outDir, op) {
+  if (outDir) {
+    await ensureDir(outDir);
+    return { dir: outDir, done: async () => {} };
+  }
+  const dir = await mkdtemp(path.join(os.tmpdir(), `tmf-hf-peft-${op}-`));
+  return { dir, done: () => rm(dir, { recursive: true, force: true }) };
+}
+
 async function writeSpec(spec, { outDir, op }) {
   await ensureDir(outDir);
   const file = path.join(outDir, `hf-peft-${op}-spec.json`);
@@ -379,16 +396,14 @@ const backend = {
   },
 
   async probe() {
-    const dir = path.join(process.cwd(), '.tmf-run', 'probe');
-    await ensureDir(dir);
-    const script = path.join(dir, 'hf-peft-probe.py');
-    await writeFileAtomic(script, PROBE_SCRIPT);
-    const result = await runPython([script], { timeoutMs: 120000 });
+    // Run inline: a read-only check (doctor, backends) must not create files in
+    // whatever directory it was started from.
+    const result = await runPython(['-c', PROBE_SCRIPT], { timeoutMs: 120000 });
     if (result.spawnFailed || result.code !== 0) {
       return {
         available: false,
         reason: `python interpreter unusable (${(result.stderr || '').trim().split('\n').slice(-1)[0] || `exit ${result.code}`})`,
-        details: { python: pythonBin(), probeScript: script },
+        details: { python: pythonBin() },
       };
     }
     let report;
@@ -641,8 +656,7 @@ const backend = {
     const probe = await backend.probe();
     if (!probe.available) throw unavailable('evaluate', probe);
     if (!handle?.modelId) throw new Error('hf-peft evaluate() requires a handle with modelId');
-    const dir = outDir ?? path.join(process.cwd(), '.tmf-run', 'hf-peft-eval');
-    await ensureDir(dir);
+    const { dir, done } = await scratchDir(outDir, 'eval');
     let file = examplesFile;
     if (!file) {
       if (!examples?.length) throw new Error('evaluation needs at least one example');
@@ -664,6 +678,7 @@ const backend = {
     const { payload } = await runOp('evaluate', spec, {
       outDir: dir, timeoutMs: ((budget.maxSeconds ?? 600) + 120) * 1000, signal,
     });
+    await done();
     return {
       loss: payload.loss,
       perplexity: payload.perplexity,
@@ -688,8 +703,7 @@ const backend = {
     if (!handle?.modelId || !Array.isArray(holdoutExamples) || !holdoutExamples.length) {
       throw new Error('hf-peft evaluateSplitSet needs a model and non-empty holdout examples');
     }
-    const dir = outDir ?? path.join(process.cwd(), '.tmf-run', 'hf-peft-eval-bundle');
-    await ensureDir(dir);
+    const { dir, done } = await scratchDir(outDir, 'eval-bundle');
     const holdoutFile = path.join(dir, 'holdout-examples.jsonl');
     const validationFile = path.join(dir, 'validation-examples.jsonl');
     const promptsFile = path.join(dir, 'prompts.jsonl');
@@ -712,6 +726,7 @@ const backend = {
     if (!Array.isArray(payload.texts) || payload.texts.length !== prompts.length) {
       throw new Error(`hf-peft evaluate_bundle returned ${payload.texts?.length ?? 'invalid'} predictions for ${prompts.length} prompts`);
     }
+    await done();
     const metrics = (part) => part && ({
       loss: part.loss, perplexity: part.perplexity, tokens: part.tokens,
       examples: part.examples, adapterLoaded: payload.adapterLoaded,
@@ -729,7 +744,7 @@ const backend = {
     const probe = await backend.probe();
     if (!probe.available) throw unavailable('generate', probe);
     if (!handle?.modelId) throw new Error('hf-peft generate() requires a handle with modelId');
-    const dir = outDir ?? path.join(process.cwd(), '.tmf-run', 'hf-peft-gen');
+    const { dir, done } = await scratchDir(outDir, 'gen');
     const spec = {
       modelId: handle.modelId,
       adapterDir: handle.adapterDir ?? handle.dir ?? null,
@@ -744,6 +759,7 @@ const backend = {
     const { payload } = await runOp('generate', spec, {
       outDir: dir, timeoutMs: ((budget.maxSeconds ?? 300) + 120) * 1000, signal,
     });
+    await done();
     // Same shape as the builtin backend: callers get the decoded continuation.
     return payload.text;
   },
@@ -758,8 +774,7 @@ const backend = {
     if (!Array.isArray(prompts) || prompts.length === 0 || prompts.some((prompt) => typeof prompt !== 'string')) {
       throw new Error('hf-peft generateBatch() requires a non-empty array of string prompts');
     }
-    const dir = outDir ?? path.join(process.cwd(), '.tmf-run', 'hf-peft-gen-batch');
-    await ensureDir(dir);
+    const { dir, done } = await scratchDir(outDir, 'gen-batch');
     const promptsFile = path.join(dir, 'prompts.jsonl');
     await writeFileAtomic(promptsFile, `${prompts.map((prompt) => JSON.stringify({ prompt })).join('\n')}\n`);
     const spec = {
@@ -779,6 +794,7 @@ const backend = {
     if (!Array.isArray(payload.texts) || payload.texts.length !== prompts.length) {
       throw new Error(`hf-peft generateBatch returned ${payload.texts?.length ?? 'invalid'} result(s) for ${prompts.length} prompt(s)`);
     }
+    await done();
     return payload.texts;
   },
 };

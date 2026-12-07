@@ -466,9 +466,11 @@ async function runJobUnlocked({
   const prior = existing;
   if (prior) {
     if (prior.inputDigest !== inputDigest || prior.planDigest !== planDigest) {
-      throw new Error(
+      const err = new Error(
         `job ${jobId} already exists with a different input/plan digest; use a new jobId instead of mutating history`,
       );
+      err.code = 'JOB_INPUT_CHANGED';
+      throw err;
     }
     // Idempotency: a finished job is returned as-is, not re-executed. The one
     // exception is a cancelled job the caller explicitly asks to continue,

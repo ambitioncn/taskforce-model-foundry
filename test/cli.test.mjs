@@ -223,8 +223,10 @@ test('tmf train --json reports a first-run budget overrun as JSON, like a replay
   config.hyper = { ...(config.hyper ?? {}), steps: 3 };
   await fs.writeFile(configFile, JSON.stringify(config));
   const changed = await tmf(['train', '-C', dir, '--job', 'over', '--json']);
-  assert.notEqual(changed.code, 0);
-  assert.match(changed.stdout + changed.stderr, /new jobId/);
+  // A changed config on an existing job id is a clean refusal, not a stack trace.
+  assert.equal(changed.code, 2, changed.stdout + changed.stderr);
+  assert.equal(JSON.parse(changed.stdout).code, 'JOB_INPUT_CHANGED');
+  assert.match(changed.stdout, /new jobId/);
 });
 
 test('package manifest points at files that exist', async () => {
@@ -376,4 +378,40 @@ test('JOB_LOCKED and a refused export target get clean messages and stable exit 
     lineage: { jobId: 'j', gateDefinitionsDigest: sha256Json(DEFAULT_GATES) }, inputs: { baseCheckpoint: { sha256: 'x' } } };
   await assert.rejects(() => exportModel({ outDir: path.join(dir, 'mine'), artifacts: { baseCheckpoint: 'x', jobId: 'j' }, evalReport }),
     (err) => err.code === 'EXPORT_TARGET_NOT_EMPTY');
+});
+
+test('config validation covers trainBudget, model keys and optimizer ranges', async () => {
+  const dir = await tmpdir('strict');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '40'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  const cases = [
+    [{ trainBudget: { maxSteps: '5' } }, /trainBudget\.maxSteps/],
+    [{ trainBudget: { maxStep: 5 } }, /trainBudget\.maxStep/],
+    [{ trainBudget: { targetLoss: 'low' } }, /trainBudget\.targetLoss/],
+    [{ model: { ...config.model, dmodel: 32 } }, /model\.dmodel/],
+    [{ model: { ...config.model, nHeads: 0 } }, /model\.nHeads/],
+    [{ model: { ...config.model, dModel: 10, nHeads: 4 } }, /model\.nHeads/],
+    [{ hyper: { ...config.hyper, beta1: 1 } }, /hyper\.beta1/],
+    [{ hyper: { ...config.hyper, warmupRatio: 5 } }, /hyper\.warmupRatio/],
+  ];
+  for (const [patch, expected] of cases) {
+    await fs.writeFile(configFile, JSON.stringify({ ...config, ...patch }));
+    const validate = await tmf(['config', 'validate', '-C', dir]);
+    assert.notEqual(validate.code, 0, JSON.stringify(patch));
+    assert.match(validate.stdout + validate.stderr, expected, JSON.stringify(patch));
+  }
+});
+
+test('builtin-js has no hidden time cap and refuses a token cap below one batch', async () => {
+  const { DEFAULT_BUDGET, default: backend } = await import('../src/train/backends/builtin-js.mjs');
+  // hyper.steps is honoured; only the job's maxWallClockMs bounds time.
+  assert.equal(DEFAULT_BUDGET.maxSeconds, null);
+  const { buildTokenizer, encodeRecord } = await import('../src/train/dataset.mjs');
+  const records = Array.from({ length: 8 }, (_, i) => ({ prompt: `ticket ${i}: `, completion: 'route to billing' }));
+  const tokenizer = buildTokenizer(records, { maxVocab: 64 });
+  const examples = records.map((record) => encodeRecord(record, tokenizer, { maxSeqLen: 32 }));
+  const handle = await backend.createModel({ modelConfig: { dModel: 16, nHeads: 2, nLayers: 1, dFF: 32, maxSeqLen: 32 }, tokenizer, seed: 1 });
+  await assert.rejects(backend.train({ handle, examples, mode: 'lora', hyper: { batchSize: 4 }, budget: { maxSteps: 5, maxTokens: 1 } }),
+    /smaller than the first batch/);
 });

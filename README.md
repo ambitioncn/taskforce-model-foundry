@@ -145,7 +145,8 @@ predeclared domain-quality gates before export.
 survival of a host reboot or power loss. Token caps are checked before a batch
 trains, on both backends, and count only batches that actually trained:
 `trainBudget.maxTokens` stops the run gracefully (`stopReason: max_tokens`,
-adapter saved), while the job's `budget.maxTokens` is a hard cap that fails the
+adapter saved; a cap smaller than the first batch is an error, since no step
+could run), while the job's `budget.maxTokens` is a hard cap that fails the
 job (`budget_exceeded`) instead of training the batch that would cross it.
 After a hard-killed attempt, tokens spent since the last durable training-step
 receipt cannot be reconstructed and must not be reported as a verified

@@ -481,7 +481,7 @@ main(process.argv.slice(2)).then((code) => process.exit(code), (err) => {
   // exit code instead of a stack trace: reusing a job id or exporting into a
   // foreign directory is a usage problem (2); a job held by another runner is
   // an operational one (1).
-  const KNOWN = { JOB_EXISTS: 2, EXPORT_TARGET_NOT_EMPTY: 2, JOB_TERMINAL: 2, JOB_LOCKED: 1 };
+  const KNOWN = { JOB_EXISTS: 2, JOB_INPUT_CHANGED: 2, EXPORT_TARGET_NOT_EMPTY: 2, JOB_TERMINAL: 2, JOB_LOCKED: 1 };
   if (Object.hasOwn(KNOWN, err?.code ?? '')) {
     if (process.argv.includes('--json')) console.log(JSON.stringify({ ok: false, code: err.code, message: err.message }));
     else console.error(err.message);

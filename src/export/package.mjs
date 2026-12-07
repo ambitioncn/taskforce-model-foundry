@@ -6,12 +6,12 @@
 // be packaged at all. That is deliberate -- an export directory is the thing
 // people copy around, and a bundle on disk is a claim of improvement.
 
-import { usesDemoGates } from '../config.mjs';
 import path from 'node:path';
 import { copyFile, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { ensureDir, writeJson, writeFileAtomic, exists } from '../core/fsx.mjs';
 import { sha256File, sha256Json, stableStringify } from '../core/hash.mjs';
 import { DEFAULT_GATES } from '../eval/gates.mjs';
+import { usesDemoGates } from '../config.mjs';
 import { VERSION } from '../version.mjs';
 import { assertReportIntegrity } from '../jobs/evaluate.mjs';
 import { EMBED_EXTENSIONS, EMBED_MAX_DEPTH, weightEntriesDigest } from '../core/weights.mjs';
@@ -447,6 +447,8 @@ export async function exportModel({
       reportDigest: evalReport.reportDigest ?? null,
       independence: evalReport.independence ?? null,
       gates: evalReport.gates?.results ?? [],
+      // Judged by the tmf init demo gates: a pipeline check, not a quality bar.
+      demoGates: usesDemoGates(evalReport.lineage?.gateDefinitions),
       lineage: evalReport.lineage ?? null,
     },
     externalQuality: externalQuality ? {

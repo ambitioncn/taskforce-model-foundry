@@ -518,9 +518,8 @@ export function exampleConfig({ project = 'tmf-project', dataDir = 'data' } = {}
       datasets: [{ name: 'tasks', path: `${dataDir}/tasks.jsonl`, format: 'jsonl', license: 'internal', source: 'synthetic' }],
       config: {},
     },
-    // lr stays at the small end on purpose: 0.05 oscillates on the builtin-js
-    // AdamW path and loses the holdout improvement, while 0.005 converges
-    // (holdout loss about 3.0 vs 4.81 baseline on the generated corpus).
+    // A conservative starting point: on the generated corpus 120 steps at
+    // lr 0.005 cut holdout loss from about 4.81 to 3.0.
     hyper: { steps: 120, lr: 0.005, batchSize: 4 },
     budget: { maxTokens: 2000000, maxWallClockMs: 900000 },
     // Demo gates, so a first run can complete init -> train -> evaluate ->

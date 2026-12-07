@@ -6,7 +6,7 @@ import { rename, rm } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { readJson, writeJson, ensureDir, exists } from '../core/fsx.mjs';
 import { sha256File, sha256Json } from '../core/hash.mjs';
-import { loadConfig } from '../config.mjs';
+import { loadConfig, usesDemoGates } from '../config.mjs';
 import { train, evaluate, qualityContext } from '../api.mjs';
 import { verifyExternalQuality } from '../eval/external-quality.mjs';
 import { readMetric } from '../eval/gates.mjs';
@@ -75,6 +75,9 @@ export async function loadCampaign(planFile) {
     const configFile = confinedFile(baseDir, candidate.configFile, `campaign.candidates[${index}].configFile`);
     const { config } = await loadConfig({ file: configFile, baseDir });
     if (!Array.isArray(config.eval?.gates) || config.eval.gates.length === 0) throw new Error(`${candidate.id}: eval.gates must be predeclared, not defaults`);
+    // The demo gates tmf init writes only show the pipeline works; a campaign
+    // decides on its frozen gates, so they must be the project's own.
+    if (usesDemoGates(config.eval.gates)) throw new Error(`${candidate.id}: eval.gates are the tmf init demo gates; declare the project's own gates before a campaign`);
     const steps = campaignSteps(config, candidate.id);
     const datasetDigests = [];
     for (const dataset of config.data.datasets) {
@@ -102,6 +105,7 @@ export async function loadCampaign(planFile) {
     const baseRaw = await readJson(baseConfigFile);
     const { config } = await loadConfig({ file: baseConfigFile, baseDir });
     if (!Array.isArray(config.eval?.gates) || config.eval.gates.length === 0) throw new Error('proposal base: eval.gates must be predeclared');
+    if (usesDemoGates(config.eval.gates)) throw new Error("proposal base: eval.gates are the tmf init demo gates; declare the project's own gates before a campaign");
     campaignSteps(config, 'proposal base');
     const datasetDigests = [];
     for (const dataset of config.data.datasets) {

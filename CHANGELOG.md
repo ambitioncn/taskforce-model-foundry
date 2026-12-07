@@ -47,8 +47,9 @@ All notable changes to this project are recorded here. Releases before
 | `trainBudget: { maxSteps: null }` needs `maxSeconds` or `maxTokens` | Add one, or omit `maxSteps` |
 | An hf-peft config that already set `hyper.weightDecay`, `clipNorm`, `warmupRatio` or `minLrRatio` now trains with them, so its run binding changes and older checkpoints of that run are not resumed | Nothing; the run restarts from step 0 with the settings it declared |
 | The OpenClaw observer example's event key includes the attempt | A deduplicating trigger may alert once more for receipts seen before the upgrade |
-| `budget.maxSteps` is refused: it capped the job's pipeline steps (data, base, train, finalize), not training steps | Use `trainBudget.maxSteps` or `hyper.steps`; a job that already recorded the limit keeps it on resume |
-| `tmf init` writes demo gates (`demo_holdout_loss_improvement`, `demo_no_validation_regression`) so a first run can export; `tmf doctor` and the model card flag them | Replace `eval.gates` with your own thresholds before real use; existing configs are unchanged |
+| `budget.maxSteps` is refused: it capped the job's pipeline steps (data, base, train, finalize), not training steps | Use `trainBudget.maxSteps` or `hyper.steps`. A job that already recorded the limit keeps it on resume and fails it again: start over with a new `--job` id |
+| `tmf init` writes demo gates (`demo_holdout_loss_improvement`, `demo_no_validation_regression`) so a first run can export; `tmf doctor`, the model card and the manifest (`lineage.evaluation.demoGates`) flag them, and campaigns refuse them | Replace `eval.gates` with your own thresholds before real use; existing configs are unchanged. Gates are recognised by the `demo_` id prefix |
+| `tmf init --count` must be at least 60 | Smaller corpora could not train (too few scorable holdout pairs) |
 
 ## 0.5.1 - 2026-12-07
 

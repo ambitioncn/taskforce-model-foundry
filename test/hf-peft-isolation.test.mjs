@@ -47,3 +47,30 @@ test('overlapping hf-peft evaluations do not read each other\'s inputs', { skip:
   // Nothing is written into the working directory, and the scratch space is gone.
   assert.deepEqual((await readdir(dir)).sort(), ['python']);
 });
+
+test('the hf-peft worker exits when the Node process that started it dies', { skip: process.platform === 'win32' }, async () => {
+  const { spawn, spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const python = process.env.TMF_PYTHON || 'python3';
+  if (spawnSync(python, ['-c', 'pass']).status !== 0) return;
+  const runnerDir = fileURLToPath(new URL('../src/train/backends/', import.meta.url));
+  const worker = `import sys, time; sys.path.insert(0, ${JSON.stringify(runnerDir)}); import hf_peft_runner as r; r.exit_with_parent(); time.sleep(60)`;
+  // An intermediate Node parent starts the worker, reports its pid, then is SIGKILLed.
+  const parent = spawn(process.execPath, ['-e', `
+    const c = require('child_process').spawn(${JSON.stringify(python)}, ['-c', ${JSON.stringify(worker)}], { stdio: 'ignore' });
+    console.log(c.pid); setInterval(() => {}, 1000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let pid;
+  const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  try {
+    pid = Number(await new Promise((resolve) => parent.stdout.once('data', (d) => resolve(String(d).trim()))));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.ok(alive(), 'worker started');
+  } finally {
+    parent.kill('SIGKILL');
+  }
+  const deadline = Date.now() + 5000;
+  while (alive() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+  const orphaned = alive();
+  if (orphaned) process.kill(pid, 'SIGKILL');
+  assert.equal(orphaned, false, 'worker outlived its parent');
+});

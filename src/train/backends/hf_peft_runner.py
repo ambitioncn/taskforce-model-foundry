@@ -740,10 +740,44 @@ OPS = {"train": op_train, "evaluate": op_evaluate, "evaluate_bundle": op_evaluat
        "generate": op_generate, "generate_batch": op_generate_batch}
 
 
+def exit_with_parent():
+    """Stop when the Node process that started this worker dies.
+
+    Node can die without killing its child (SIGKILL, OOM, a wrapper's
+    timeout). An orphaned worker would keep training and writing checkpoints
+    while the lease is taken over and a resume starts a second worker in the
+    same directory, and the tokens it spends would never be charged. On Linux
+    the kernel kills the worker with its parent (PR_SET_PDEATHSIG); a watchdog
+    thread covers other platforms and a parent that died before the call.
+    Progress up to the last checkpoint is kept, as with a cancellation.
+    """
+    parent = os.getppid()
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            import signal
+            ctypes.CDLL(None, use_errno=True).prctl(1, int(signal.SIGKILL))  # PR_SET_PDEATHSIG
+        except Exception:  # noqa: BLE001 - the watchdog below still applies
+            pass
+    if os.getppid() != parent:
+        os._exit(137)
+
+    import threading
+
+    def watch():
+        while True:
+            time.sleep(1)
+            if os.getppid() != parent:
+                os._exit(137)
+
+    threading.Thread(target=watch, name="tmf-parent-watch", daemon=True).start()
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: hf_peft_runner.py <spec.json>", file=sys.stderr)
         return 2
+    exit_with_parent()
     with open(sys.argv[1], "r", encoding="utf-8") as fh:
         spec = json.load(fh)
     spec["_appliedLimits"] = apply_limits(spec)

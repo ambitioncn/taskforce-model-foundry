@@ -388,10 +388,33 @@ function digestWeightDir(dir, depth = 0) {
     }
     if (!entry.isFile()) continue;
     if (!FINGERPRINT_EXTENSIONS.includes(path.extname(entry.name))) continue;
-    const buf = fs.readFileSync(full);
-    out.push(`${entry.name}:${buf.length}:${crypto.createHash('sha256').update(buf).digest('hex')}`);
+    const { size, sha256 } = hashFileChunked(full);
+    out.push(`${entry.name}:${size}:${sha256}`);
   }
   return out;
+}
+
+// Synchronous, bounded-memory file digest. fs.readFileSync refuses files over
+// 2 GiB (ERR_FS_FILE_TOO_LARGE), and a full-finetune of a ~1B+ parameter model
+// is saved as one shard larger than that. The digest equals sha256 of the
+// whole content, so fingerprints of files that fit in one read are unchanged.
+const HASH_CHUNK_BYTES = 4 * 1024 * 1024;
+function hashFileChunked(file) {
+  const hash = crypto.createHash('sha256');
+  const buf = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+  const fd = fs.openSync(file, 'r');
+  let size = 0;
+  try {
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      hash.update(n === buf.length ? buf : buf.subarray(0, n));
+      size += n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { size, sha256: hash.digest('hex') };
 }
 
 const backend = {

@@ -293,6 +293,43 @@ test('hf-peft fingerprint digests weight content, not the directory path', async
   assert.throws(() => backend.fingerprint({}), /requires a handle with modelId/);
 });
 
+test('hf-peft fingerprint digest is stable across chunked hashing', async () => {
+  // Pinned against the previous whole-file readFileSync digest: existing
+  // fingerprints (and the lineage built on them) must not change.
+  const dir = path.join(runDir, 'fp-chunked');
+  await fs.promises.rm(dir, { recursive: true, force: true });
+  await fs.promises.mkdir(dir, { recursive: true });
+  await fs.promises.writeFile(path.join(dir, 'adapter_model.safetensors'), 'weights-v1');
+  await fs.promises.writeFile(path.join(dir, 'config.json'), '{}');
+  const small = { modelId: 'local/tiny', dir, mode: 'lora' };
+  assert.equal(backend.fingerprint(small), '3b5b67f5f5c32f72e35e2e95fb8ee49ce6654d8550b9094898c5cc1f782f604e');
+  // A file spanning several read chunks, with a partial last chunk.
+  const buf = Buffer.alloc(9 * 1024 * 1024 + 3);
+  for (let i = 0; i < buf.length; i += 1) buf[i] = (i * 31 + 7) & 255;
+  await fs.promises.writeFile(path.join(dir, 'model.safetensors'), buf);
+  assert.equal(backend.fingerprint({ ...small, mode: 'full-finetune' }), '12536fefffa42f85233b8540c2732a59988a66c33af3cade8713def3877b4d0d');
+  await fs.promises.rm(dir, { recursive: true, force: true });
+});
+
+test('hf-peft fingerprint hashes a weight shard larger than 2 GiB', async (t) => {
+  // transformers saves a ~1B+ parameter full model as one shard; readFileSync
+  // refuses files over 2 GiB. A sparse file keeps this fast and disk-free.
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'tmf-fp-large-'));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'model.safetensors');
+  const size = 2 ** 31 + 4096;
+  try {
+    await fs.promises.writeFile(file, 'header');
+    await fs.promises.truncate(file, size);
+    if ((await fs.promises.stat(file)).size !== size) throw new Error('size mismatch');
+  } catch (err) {
+    t.skip(`filesystem refused a sparse ${size}-byte file: ${err.message}`);
+    return;
+  }
+  const digest = backend.fingerprint({ modelId: 'local/big', dir, mode: 'full-finetune' });
+  assert.match(digest, /^[0-9a-f]{64}$/);
+});
+
 test('hf-peft train() rejects a call with neither examples nor examplesFile', async () => {
   await assert.rejects(
     () => backend.train({ handle: { modelId: 'local/tiny', mode: 'lora' }, outDir: path.join(runDir, 'no-examples'), budget: { maxSteps: 1 } }),

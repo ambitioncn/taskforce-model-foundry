@@ -304,11 +304,13 @@ function validateTrainBudget(errors, at, raw) {
       out[key] = null;
       continue;
     }
-    // checkpointEvery: 0 is hf-peft's default and means "no checkpoints".
-    const min = key === 'checkpointEvery' ? 0 : Number.MIN_VALUE;
-    if (typeof value !== 'number' || !Number.isFinite(value) || value < min) {
-      errors.add(`${at}.${key}`, key === 'checkpointEvery'
-        ? 'must be a non-negative integer (0 disables checkpoints), or null'
+    // hf-peft gives 0 a meaning for its own keys: checkpointEvery 0 = no
+    // checkpoints (its default), maxMemoryMb/maxCpuSeconds 0 = no limit,
+    // threads 0 = one thread. Stop conditions must be positive.
+    const zeroAllowed = ['checkpointEvery', 'maxMemoryMb', 'maxCpuSeconds', 'threads'].includes(key);
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || (value === 0 && !zeroAllowed)) {
+      errors.add(`${at}.${key}`, zeroAllowed
+        ? 'must be a non-negative integer, or null'
         : 'must be a finite number greater than 0, or null');
       continue;
     }
@@ -441,6 +443,11 @@ export function validateConfig(raw, { baseDir = process.cwd() } = {}) {
     eval: validateEval(errors, 'eval', raw.eval),
   };
 
+  // The HF trainer always runs a fixed number of steps; an uncapped run is
+  // only meaningful for builtin-js.
+  if (config.backend !== 'builtin-js' && config.trainBudget.maxSteps === null) {
+    errors.add('trainBudget.maxSteps', `null (no step cap) is not supported by the ${config.backend} backend`);
+  }
   return { ok: errors.ok, config: errors.ok ? config : null, errors: errors.list };
 }
 

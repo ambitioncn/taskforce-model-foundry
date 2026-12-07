@@ -9,14 +9,16 @@ const ZERO_WIDTH = new RegExp('[\\u200b-\\u200f\\u2028\\u2029\\u2060\\ufeff]', '
 
 // A placeholder as a whole word: a run of one repeated character ("xxxxx")
 // also matches longer runs, words of a phrase may be separated by any
-// whitespace, and a plural "s" is allowed ("TODOs"). Latin placeholders next
-// to CJK text still match: only Latin letters and digits bound a word.
+// whitespace, and a plural "s" is allowed ("TODOs"). Words are bounded by
+// alphabetic scripts (accented Latin included: "métodos" is not "todo"), so
+// a placeholder written next to CJK text still matches.
 function containsWord(text, phrase) {
   const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const body = /^(.)\1+$/u.test(phrase)
     ? `${escape(phrase[0])}{${phrase.length},}`
     : phrase.split(/\s+/).map(escape).join('\\s+');
-  return new RegExp(`(?<![a-z0-9])${body}s?(?![a-z0-9])`, 'u').test(text);
+  const word = '[\\p{Script=Latin}\\p{Script=Greek}\\p{Script=Cyrillic}\\p{N}]';
+  return new RegExp(`(?<!${word})${body}s?(?!${word})`, 'u').test(text);
 }
 
 export const DEFAULT_CLEAN_CONFIG = {

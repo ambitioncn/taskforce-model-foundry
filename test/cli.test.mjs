@@ -396,6 +396,7 @@ test('config validation covers trainBudget, model keys and optimizer ranges', as
     [{ hyper: { ...config.hyper, warmupRatio: 5 } }, /hyper\.warmupRatio/],
     [{ model: { ...config.model, nHeads: 3 } }, /model\.nHeads/],
     [{ trainBudget: { maxSteps: null, targetLoss: 0.01 } }, /trainBudget\.maxSteps/],
+    [{ backend: 'hf-peft', model: { ...config.model, modelId: '/models/m' }, trainBudget: { maxSteps: null, maxSeconds: 60 } }, /not supported by the hf-peft backend/],
   ];
   for (const [patch, expected] of cases) {
     await fs.writeFile(configFile, JSON.stringify({ ...config, ...patch }));
@@ -404,9 +405,9 @@ test('config validation covers trainBudget, model keys and optimizer ranges', as
     assert.match(validate.stdout + validate.stderr, expected, JSON.stringify(patch));
   }
   // hf-peft's checkpoint cadence and worker bounds live in trainBudget and stay valid.
-  for (const checkpointEvery of [10, 0]) {
+  for (const [checkpointEvery, maxMemoryMb, maxCpuSeconds, threads] of [[10, 8192, 600, 2], [0, 0, 0, 0]]) {
     await fs.writeFile(configFile, JSON.stringify({ ...config,
-      trainBudget: { maxSteps: 40, checkpointEvery, maxMemoryMb: 8192, maxCpuSeconds: 600, threads: 2 } }));
+      trainBudget: { maxSteps: 40, checkpointEvery, maxMemoryMb, maxCpuSeconds, threads } }));
     const accepted = await tmf(['config', 'validate', '-C', dir]);
     assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
   }

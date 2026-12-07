@@ -794,8 +794,10 @@ test('an unquoted credential value that swallows the next key does not hide its 
 });
 
 test('placeholder filtering matches whole words and long text does not overflow', () => {
-  const ok = 'Post this update to our Mastodon account before the outbound shipment leaves.';
-  assert.ok(!qualityReport(ok).reasons.some((r) => r.startsWith('placeholder')), JSON.stringify(qualityReport(ok).reasons));
+  for (const ok of ['Post this update to our Mastodon account before the outbound shipment leaves.',
+    'Los métodos de pago aceptados son tarjeta y transferencia bancaria.']) {
+    assert.ok(!qualityReport(ok).reasons.some((r) => r.startsWith('placeholder')), `${ok}: ${qualityReport(ok).reasons}`);
+  }
   for (const bad of ['Customer reply: TODO fill in the refund policy here later on.',
     'Our TODOs: finish the refund policy section before the next release.',
     'Customer account number xxxxxxxx was charged twice for the same order.',

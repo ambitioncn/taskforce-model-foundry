@@ -225,6 +225,7 @@ async function cmdTrain(opts, baseDir) {
   if (opts.retry) throw new UsageError('--retry requires --background');
   const controller = new AbortController();
   const disarm = installCancelHandlers(controller);
+  const jobId = opts.job ?? `train-${config.project}`;
   let job; let artifacts;
   try {
     ({ job, artifacts } = await train({
@@ -232,19 +233,24 @@ async function cmdTrain(opts, baseDir) {
       signal: controller.signal,
     }));
   } catch (err) {
-    // The runner persists `cancelled` and then rethrows, so a cancellation
-    // arrives here as an exception even though the job record is intact. A
-    // stack trace would read like a crash; report the durable state instead.
-    if (err?.name !== 'JobCancelledError' && err?.code !== 'JOB_CANCELLED') throw err;
-    const jobId = opts.job ?? `train-${config.project}`;
-    const record = await status({ config, baseDir, jobId });
-    out(opts, { configFile: file, job: record.state, cancelled: true }, [
-      `job ${jobId}: ${record.state?.state ?? 'cancelled'}`,
-      `steps: ${stepNames(record.state?.completedSteps).join(' -> ') || '(none)'}`,
-      `cancelled: ${err.message}`,
-      `resume with: tmf train --config ${file} --job ${jobId} --resume-cancelled`,
-    ]);
-    return 130;
+    // The runner persists the terminal state (cancelled, failed,
+    // budget_exceeded) and then rethrows, so these arrive here as exceptions
+    // even though the job record is intact. A stack trace would read like a
+    // crash; report the durable state instead, as a replay of the job would.
+    const cancelledRun = err?.name === 'JobCancelledError' || err?.code === 'JOB_CANCELLED';
+    const record = await status({ config, baseDir, jobId }).catch(() => null);
+    if (!cancelledRun) {
+      if (!record?.found || !['failed', 'budget_exceeded'].includes(record.state?.state)) throw err;
+      job = record.state;
+    } else {
+      out(opts, { configFile: file, job: record?.state ?? null, cancelled: true }, [
+        `job ${jobId}: ${record?.state?.state ?? 'cancelled'}`,
+        `steps: ${stepNames(record?.state?.completedSteps).join(' -> ') || '(none)'}`,
+        `cancelled: ${err.message}`,
+        `resume with: tmf train --config ${file} --job ${jobId} --resume-cancelled`,
+      ]);
+      return 130;
+    }
   } finally {
     disarm();
   }

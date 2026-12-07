@@ -63,7 +63,7 @@ The release workflow now uses `actions/checkout@v6` and `actions/setup-node@v6`
 ### Verification
 
 The full suite with the HF/PEFT Python stack installed passes on the release
-commit (TESTCOUNT tests, none skipped). CUDA and reduced precision remain
+commit (395 tests, none skipped). CUDA and reduced precision remain
 unverified.
 
 ## 0.5.0 - 2026-12-03

@@ -394,6 +394,8 @@ test('config validation covers trainBudget, model keys and optimizer ranges', as
     [{ model: { ...config.model, dModel: 10, nHeads: 4 } }, /model\.nHeads/],
     [{ hyper: { ...config.hyper, beta1: 1 } }, /hyper\.beta1/],
     [{ hyper: { ...config.hyper, warmupRatio: 5 } }, /hyper\.warmupRatio/],
+    [{ model: { ...config.model, nHeads: 3 } }, /model\.nHeads/],
+    [{ trainBudget: { maxSteps: null, targetLoss: 0.01 } }, /trainBudget\.maxSteps/],
   ];
   for (const [patch, expected] of cases) {
     await fs.writeFile(configFile, JSON.stringify({ ...config, ...patch }));
@@ -401,6 +403,11 @@ test('config validation covers trainBudget, model keys and optimizer ranges', as
     assert.notEqual(validate.code, 0, JSON.stringify(patch));
     assert.match(validate.stdout + validate.stderr, expected, JSON.stringify(patch));
   }
+  // hf-peft's checkpoint cadence and worker bounds live in trainBudget and stay valid.
+  await fs.writeFile(configFile, JSON.stringify({ ...config,
+    trainBudget: { maxSteps: 40, checkpointEvery: 10, maxMemoryMb: 8192, maxCpuSeconds: 600, threads: 2 } }));
+  const accepted = await tmf(['config', 'validate', '-C', dir]);
+  assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
 });
 
 test('builtin-js has no hidden time cap and refuses a token cap below one batch', async () => {

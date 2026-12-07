@@ -282,7 +282,12 @@ function validateHyper(errors, at, raw) {
   return out;
 }
 
-const TRAIN_BUDGET_KEYS = ['maxSteps', 'maxSeconds', 'maxTokens', 'targetLoss'];
+// The run budget handed to the backend: stop conditions for every backend,
+// plus hf-peft's checkpoint cadence and worker resource bounds (the only
+// config path for them in a training job).
+const TRAIN_BUDGET_KEYS = ['maxSteps', 'maxSeconds', 'maxTokens', 'targetLoss',
+  'checkpointEvery', 'maxMemoryMb', 'maxCpuSeconds', 'threads'];
+const TRAIN_BUDGET_INT_KEYS = ['maxSteps', 'maxTokens', 'checkpointEvery', 'maxMemoryMb', 'maxCpuSeconds', 'threads'];
 
 // The per-run training budget is passed straight to the backend, so a typo or
 // a string here used to pass validation and fail the job at its train step,
@@ -303,11 +308,16 @@ function validateTrainBudget(errors, at, raw) {
       errors.add(`${at}.${key}`, 'must be a finite number greater than 0, or null');
       continue;
     }
-    if ((key === 'maxSteps' || key === 'maxTokens') && !Number.isInteger(value)) {
+    if (TRAIN_BUDGET_INT_KEYS.includes(key) && !Number.isInteger(value)) {
       errors.add(`${at}.${key}`, 'must be an integer');
       continue;
     }
     out[key] = value;
+  }
+  // An explicit maxSteps: null removes the step cap; without another stop
+  // condition the run would only fail at its train step.
+  if (out.maxSteps === null && out.maxSeconds == null && out.maxTokens == null) {
+    errors.add(`${at}.maxSteps`, 'null (no step cap) needs trainBudget.maxSeconds or trainBudget.maxTokens');
   }
   return out;
 }
@@ -337,8 +347,11 @@ function validateModel(errors, raw) {
   }
   model.maxVocab ??= CONFIG_DEFAULTS.model.maxVocab;
   model.maxSeqLen ??= CONFIG_DEFAULTS.model.maxSeqLen;
-  if (model.dModel !== undefined && model.nHeads !== undefined && model.dModel % model.nHeads !== 0) {
-    errors.add('model.nHeads', `must divide model.dModel (${model.dModel})`);
+  // Checked against the builtin defaults (dModel 64, nHeads 4) when only one
+  // of the two is set.
+  if ((model.dModel !== undefined || model.nHeads !== undefined)
+    && (model.dModel ?? 64) % (model.nHeads ?? 4) !== 0) {
+    errors.add('model.nHeads', `must divide model.dModel (${model.dModel ?? 64})`);
   }
   return model;
 }

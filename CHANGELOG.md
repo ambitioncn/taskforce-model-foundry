@@ -27,7 +27,8 @@ All notable changes to this project are recorded here. Releases before
 | --- | --- |
 | `trainBudget` keys and types, `model` keys (`dModel` must be divisible by `nHeads`), `beta1`/`beta2` < 1 and `warmupRatio`/`minLrRatio` ≤ 1 are validated | Fix the config; `tmf config validate` names each problem by path |
 | A `trainBudget.maxTokens` smaller than the first batch is an error | Raise it or lower `hyper.batchSize` |
-| builtin-js `lineage.tunedFingerprint` of an adapter run differs from the base fingerprint; an adapter that recorded no base digest reports `adapterBoundToBase: null` | Nothing for runs made by `tmf train` |
+| builtin-js `lineage.tunedFingerprint` of an adapter run differs from the base fingerprint; an adapter that recorded no base digest reports `adapterBoundToBase: null` | Re-run the external quality scorer after re-evaluating a builtin LoRA job: a quality report bound to the old `tunedFingerprint` no longer matches |
+| `trainBudget: { maxSteps: null }` needs `maxSeconds` or `maxTokens` | Add one, or omit `maxSteps` |
 
 ## 0.5.1 - 2026-12-07
 

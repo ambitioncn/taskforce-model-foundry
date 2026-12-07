@@ -116,7 +116,11 @@ Verdict: **${report.verdict?.status}** — ${report.verdict?.summary ?? ''}
 
 ${isSyntheticData(config)
     ? 'Synthetic, generated locally.'
-    : `Datasets: ${(config?.data?.datasets ?? []).map((d) => `\`${d?.name ?? d}\`${d?.license ? ` (license: ${d.license})` : ''}${d?.classification ? `, ${d.classification}` : ''}`).join('; ') || 'see the training config'}.`}
+    : `Datasets: ${(config?.data?.datasets ?? []).map((d) => {
+      const text = (v) => String(v).replace(/[`\n\r]/g, ' ');
+      const name = typeof d === 'string' ? d : (d?.name ?? 'unnamed');
+      return `\`${text(name)}\`${d?.license ? ` (license: ${text(d.license)})` : ''}${d?.classification ? `, ${text(d.classification)}` : ''}`;
+    }).join('; ') || 'see the training config'}.`}
 See \`data-report.json\` for the record counts, dedupe and PII-scan results,
 and split digests.
 

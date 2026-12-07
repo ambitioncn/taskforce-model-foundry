@@ -226,6 +226,7 @@ async function cmdTrain(opts, baseDir) {
   const controller = new AbortController();
   const disarm = installCancelHandlers(controller);
   const jobId = opts.job ?? `train-${config.project}`;
+  const callStartedAt = new Date().toISOString();
   let job; let artifacts;
   try {
     ({ job, artifacts } = await train({
@@ -240,7 +241,11 @@ async function cmdTrain(opts, baseDir) {
     const cancelledRun = err?.name === 'JobCancelledError' || err?.code === 'JOB_CANCELLED';
     const record = await status({ config, baseDir, jobId }).catch(() => null);
     if (!cancelledRun) {
-      if (!record?.found || !['failed', 'budget_exceeded'].includes(record.state?.state)) throw err;
+      // Only a state this call persisted: an older terminal record must not
+      // mask a refusal such as JOB_EXISTS or a changed-input digest mismatch.
+      const persistedNow = record?.found && ['failed', 'budget_exceeded'].includes(record.state?.state)
+        && record.state.updatedAt >= callStartedAt;
+      if (!persistedNow) throw err;
       job = record.state;
     } else {
       out(opts, { configFile: file, job: record?.state ?? null, cancelled: true }, [

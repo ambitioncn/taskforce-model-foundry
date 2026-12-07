@@ -103,3 +103,19 @@ test('a bundled hf-peft adapter loads from the bundle, not the original run dire
   await rm(join(weights, 'adapter-weights'), { recursive: true });
   await assert.rejects(backend.loadModel({ file: join(weights, 'base.json'), attachAdapter: join(weights, 'adapter.json') }), /does not exist/);
 });
+
+test('the probe does not import modules from the working directory', { skip: process.platform === 'win32' }, async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const { existsSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const python = process.env.TMF_PYTHON || 'python3';
+  if (spawnSync(python, ['-c', 'pass']).status !== 0) return;
+  const dir = await mkdtemp(join(tmpdir(), 'tmf-probe-cwd-'));
+  const marker = join(dir, 'IMPORTED');
+  await writeFile(join(dir, 'json.py'), `open(${JSON.stringify(marker)}, 'w').write('x')\n`);
+  const backendFile = fileURLToPath(new URL('../src/train/backends/hf-peft.mjs', import.meta.url));
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `const { default: b } = await import(${JSON.stringify(backendFile)}); await b.probe();`], { cwd: dir, encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(existsSync(marker), false, 'the probe imported json.py from the working directory');
+});

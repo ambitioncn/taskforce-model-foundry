@@ -50,6 +50,19 @@ function pythonBin() {
   return process.env.TMF_PYTHON || 'python3';
 }
 
+// Environment for a Python worker. Empty and relative PYTHONPATH entries
+// resolve against the working directory, so Python would import from it at
+// startup (sitecustomize.py runs before any script code): only absolute
+// entries are kept. TMF_PARENT_PID arms the worker's parent-death guard.
+function workerEnv() {
+  const env = { ...process.env, TMF_PARENT_PID: String(process.pid) };
+  if (env.PYTHONPATH !== undefined) {
+    const kept = env.PYTHONPATH.split(path.delimiter).filter((entry) => entry && path.isAbsolute(entry));
+    if (kept.length) env.PYTHONPATH = kept.join(path.delimiter); else delete env.PYTHONPATH;
+  }
+  return env;
+}
+
 function runPython(args, { timeoutMs = 600000, cwd, signal } = {}) {
   return new Promise((resolve) => {
     let child;
@@ -57,7 +70,7 @@ function runPython(args, { timeoutMs = 600000, cwd, signal } = {}) {
       // TMF_PARENT_PID lets the worker stop when this process dies, even if
       // it died before the worker could arm its own guard.
       child = spawn(pythonBin(), args, {
-        cwd, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, TMF_PARENT_PID: String(process.pid) },
+        cwd, stdio: ['ignore', 'pipe', 'pipe'], env: workerEnv(),
       });
     } catch (err) {
       resolve({ code: -1, stdout: '', stderr: err.message, spawnFailed: true });

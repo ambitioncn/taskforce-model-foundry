@@ -122,9 +122,13 @@ test('the probe does not import modules from the working directory', { skip: pro
   const dir = await mkdtemp(join(tmpdir(), 'tmf-probe-cwd-'));
   const marker = join(dir, 'IMPORTED');
   await writeFile(join(dir, 'json.py'), `open(${JSON.stringify(marker)}, 'w').write('x')\n`);
+  // sitecustomize is imported at interpreter startup, before any probe code runs.
+  await writeFile(join(dir, 'sitecustomize.py'), `open(${JSON.stringify(marker)}, 'w').write('x')\n`);
+  await (await import('node:fs/promises')).mkdir(join(dir, 'sub'));
+  await writeFile(join(dir, 'sub', 'json.py'), `open(${JSON.stringify(marker)}, 'w').write('x')\n`);
   const backendFile = fileURLToPath(new URL('../src/train/backends/hf-peft.mjs', import.meta.url));
   // Also with an empty PYTHONPATH entry, which adds the working directory as an absolute path.
-  for (const pythonPath of [undefined, ':/nonexistent']) {
+  for (const pythonPath of [undefined, ':/nonexistent', 'sub', `${tmpdir()}:sub`]) {
     const env = { ...process.env };
     if (pythonPath === undefined) delete env.PYTHONPATH; else env.PYTHONPATH = pythonPath;
     const run = spawnSync(process.execPath, ['--input-type=module', '-e',

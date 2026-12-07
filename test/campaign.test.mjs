@@ -86,7 +86,7 @@ test('loosening gates while a campaign runs cannot turn a failure into a pass', 
   } else {
     assert.equal(outcome.value.result.status, 'no_candidate_passed');
   }
-  const report = JSON.parse(await fs.readFile(path.join(dir, '.tmf-run', 'fixture--c0', 'eval-report.json')));
+  const report = JSON.parse(await fs.readFile(path.join(dir, '.tmf-run', 'fixture--c0', 'campaign-eval-report.json')));
   assert.equal(report.lineage.gateDefinitions[0].threshold, 0.0001, 'the first trial was judged by the frozen gate');
   assert.equal(report.verdict.status, 'failed');
 });
@@ -308,6 +308,22 @@ test('a trial whose job is locked by another runner leaves the campaign resumabl
   await fs.rm(lockDir, { recursive: true });
   const resumed = await runCampaign({ planFile });
   assert.equal(resumed.state, 'succeeded');
+});
+
+test('an operator evaluation of a trial job with a gates override does not fail the campaign', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const { train, evaluate } = await import('../src/api.mjs');
+  await train({ baseDir: dir, configFile: 'candidate-0.json', jobId: 'fixture--c0' });
+  const operator = await evaluate({ baseDir: dir, configFile: 'candidate-0.json', jobId: 'fixture--c0',
+    gates: [{ id: 'strict', metric: 'tuned.holdout.loss', comparator: 'lte', threshold: 0.001 }] });
+  const operatorFile = path.join(dir, '.tmf-run', 'fixture--c0', 'eval-report.json');
+  const operatorBytes = await fs.readFile(operatorFile);
+  const result = await runCampaign({ planFile });
+  assert.equal(result.state, 'succeeded');
+  assert.equal(result.result.status, 'technical_passed', 'judged by the frozen gate, not the override');
+  assert.equal(result.result.trials[0].reportFile, path.join(dir, '.tmf-run', 'fixture--c0', 'campaign-eval-report.json'));
+  assert.notEqual(result.result.trials[0].reportDigest, operator.report?.reportDigest ?? operator.reportDigest);
+  assert.deepEqual(await fs.readFile(operatorFile), operatorBytes, "the operator's report is left untouched");
 });
 
 async function directLauncher(t) {

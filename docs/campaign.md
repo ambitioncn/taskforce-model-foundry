@@ -53,6 +53,11 @@ recorded after the deadline; one with partial training is recorded as
 `skipped_deadline` with its declared steps charged. Each trial trains,
 evaluates and is judged on the configs and datasets hashed at submission: they
 are re-verified before training, before evaluation and before the decision.
+A trial's technical report is written to
+`<runRoot>/<jobId>/campaign-eval-report.json` (the trial's `reportFile`), not
+to the `eval-report.json` that `tmf evaluate` writes, so an operator's own
+evaluation of the same job (for example with a gates override) neither
+replaces nor fails the campaign's frozen-gate judgement.
 
 ## Create new candidates
 

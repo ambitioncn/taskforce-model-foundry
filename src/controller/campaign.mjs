@@ -17,6 +17,7 @@ import { buildProposalPool, chooseNextProposal, chooseReflectiveProposal, reflec
 export const CAMPAIGN_FORMAT = 'tmf-campaign-v1';
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const RANK_DIRECTIONS = new Set(['min', 'max']);
+export const CAMPAIGN_REPORT_FILE = 'campaign-eval-report.json';
 
 function exactKeys(value, allowed, where) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${where} must be an object`);
@@ -237,7 +238,13 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
     // On replay a budget-exceeded job is returned (not thrown) with its state.
     if (trainResult.job.state === 'budget_exceeded') return trialBudgetExceeded(trainResult.job.error?.message ?? 'job budget exceeded');
     if (trainResult.job.state !== 'succeeded') throw new Error(`${candidate.id}: training did not succeed`);
-    const reportFile = path.join(runRoot, candidate.jobId, 'eval-report.json');
+    // The campaign's own report file, never the canonical eval-report.json:
+    // an operator's `tmf evaluate` (for example with a gates override) writes
+    // that one, and reusing it would either fail the frozen-lineage check
+    // (ending the campaign as failed) or require overwriting the operator's
+    // evidence. A report here was written by this campaign under its frozen
+    // gates, so a lineage mismatch still means tampering and still throws.
+    const reportFile = path.join(runRoot, candidate.jobId, CAMPAIGN_REPORT_FILE);
     let report = await exists(reportFile) ? await readJson(reportFile) : null;
     let artifacts = trainResult.artifacts;
     if (report) {

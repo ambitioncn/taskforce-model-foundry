@@ -6,6 +6,12 @@ const CONTROL_CHARS = new RegExp('[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\
 const NON_PRINTABLE = new RegExp('[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]');
 const ZERO_WIDTH = new RegExp('[\\u200b-\\u200f\\u2028\\u2029\\u2060\\ufeff]', 'g');
 
+
+function containsWord(text, phrase) {
+  const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, 'u').test(text);
+}
+
 export const DEFAULT_CLEAN_CONFIG = {
   normalizeUnicode: 'NFKC',
   collapseWhitespace: true,
@@ -99,13 +105,16 @@ export function qualityReport(text, config = {}) {
       counts.set(gram, (counts.get(gram) ?? 0) + 1);
     }
     const total = chars.length - 3;
-    const max = Math.max(...counts.values());
+    let max = 0;
+    for (const count of counts.values()) if (count > max) max = count;
     repeatRatio = max / total;
     if (repeatRatio > cfg.maxRepeatRatio) reasons.push(`repetitive(${repeatRatio.toFixed(2)}>${cfg.maxRepeatRatio})`);
   }
 
   const lower = value.toLowerCase();
-  const placeholder = cfg.rejectPlaceholders.find((p) => lower.includes(p));
+  // Whole words only: a substring test dropped ordinary text ("mastodon"
+  // contains "todo", "outbound" contains "tbd" would not, but "mtbd" would).
+  const placeholder = cfg.rejectPlaceholders.find((p) => containsWord(lower, p));
   if (placeholder) reasons.push(`placeholder(${placeholder})`);
 
   const score = Number(

@@ -448,3 +448,13 @@ test('an exported bundle runs its own inference.md recipe and describes its data
   assert.match(card, /license: proprietary/);
   assert.match(card, /independence: `verified`/);
 });
+
+test('tmf export --report with malformed JSON is a usage error, not a stack trace', async () => {
+  const dir = await tmpdir('badreport');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '40'])).code, 0);
+  await fs.writeFile(path.join(dir, 'report.json'), '{ not json');
+  const exported = await tmf(['export', '-C', dir, '--job', 'x', '--report', 'report.json']);
+  assert.equal(exported.code, 2, exported.stdout + exported.stderr);
+  assert.match(exported.stderr, /not valid JSON/);
+  assert.doesNotMatch(exported.stderr, /\n\s+at /);
+});

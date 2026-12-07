@@ -322,7 +322,11 @@ async function cmdExport(opts, baseDir) {
   if (opts.report) {
     const reportFile = path.resolve(baseDir, opts.report);
     if (!(await exists(reportFile))) throw new UsageError(`eval report not found: ${reportFile}`);
-    evalReport = await readJson(reportFile);
+    try {
+      evalReport = await readJson(reportFile);
+    } catch (err) {
+      throw new UsageError(`eval report ${reportFile} is not valid JSON: ${err.message}`);
+    }
   }
   try {
     ({ bundle, report } = await exportModel({

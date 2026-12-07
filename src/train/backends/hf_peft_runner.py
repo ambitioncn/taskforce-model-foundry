@@ -270,7 +270,13 @@ def build_model(spec, torch, want_training):
     mode = spec.get("mode", "lora")
     peft_info = {"mode": mode, "adapterLoaded": full_model_dir}
     if full_model_dir:
-        pass
+        if want_training and mode == "lora":
+            # Training it as-is would silently become a full finetune while
+            # the metrics say lora; start a LoRA run from the base instead.
+            raise ValueError(
+                f"{adapter} holds a full model, not a LoRA adapter; "
+                "LoRA training starts from the base model (adapterDir null)"
+            )
     elif adapter and os.path.isdir(adapter):
         from peft import PeftModel
 
@@ -447,19 +453,26 @@ def op_train(spec):
             optim=hf.get("optimizer", "adamw_torch"),
             max_grad_norm=float(hf.get("maxGradNorm", 1.0)),
         )
-    # Generic hyper keys (the ones a campaign varies) map onto the trainer and
-    # take precedence over the backend-specific model.hf defaults above;
-    # before this they were silently ignored, so "different" candidates trained
-    # identically.
+    # Generic hyper keys (the ones a campaign varies) map onto the trainer and,
+    # when set, always take precedence over the backend-specific model.hf
+    # options above: before this they were silently ignored, so "different"
+    # candidates trained identically. Each override is reported.
+    hyper_overrides = []
     if spec.get("weightDecay") is not None:
         args_kwargs["weight_decay"] = float(spec["weightDecay"])
     if spec.get("clipNorm") is not None:
+        if "maxGradNorm" in hf:
+            hyper_overrides.append("model.hf.maxGradNorm<-hyper.clipNorm")
         args_kwargs["max_grad_norm"] = float(spec["clipNorm"])
-    if spec.get("warmupRatio") is not None and not int(hf.get("warmupSteps", 0) or 0):
+    if spec.get("warmupRatio") is not None:
+        if "warmupSteps" in hf:
+            hyper_overrides.append("model.hf.warmupSteps<-hyper.warmupRatio")
         # As whole steps: TrainingArguments dropped warmup_ratio in
         # transformers 5, and an integer warmup_steps works on every version.
         args_kwargs["warmup_steps"] = int(math.ceil(float(spec["warmupRatio"]) * int(budget.get("maxSteps", 20))))
-    if spec.get("minLrRatio") is not None and not hf.get("lrScheduler"):
+    if spec.get("minLrRatio") is not None:
+        if "lrScheduler" in hf:
+            hyper_overrides.append("model.hf.lrScheduler<-hyper.minLrRatio")
         args_kwargs["lr_scheduler_type"] = "cosine_with_min_lr"
         args_kwargs["lr_scheduler_kwargs"] = {"min_lr_rate": float(spec["minLrRatio"])}
     if save_steps > 0:
@@ -566,6 +579,7 @@ def op_train(spec):
         "stepBudget": int(budget.get("maxSteps", 20)),
         "stopReason": stop_state["reason"] or "completed",
         "unsupportedTrainerArgs": dropped,
+        "hyperOverrides": hyper_overrides,
     }
     emit({
         "op": "train",

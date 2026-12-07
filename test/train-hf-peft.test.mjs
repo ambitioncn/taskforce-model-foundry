@@ -443,6 +443,9 @@ test('a full-finetune result reloads and evaluates as a complete model', { skip 
   const evaluated = await backend.evaluate({ handle, examplesFile, budget: { maxMemoryMb: 8192 } });
   assert.ok(Number.isFinite(evaluated.loss));
   assert.equal(evaluated.adapterLoaded, true, 'the tuned weights, not the base, were evaluated');
+  // LoRA training on top of a full model would silently become a full finetune.
+  await assert.rejects(backend.train({ handle, examplesFile, mode: 'lora', hyper: { steps: 1 },
+    budget: { maxSteps: 1, maxMemoryMb: 8192 }, outDir: path.join(outDir, 'lora') }), /holds a full model/);
 });
 
 test('hf-peft honours the optimizer hyperparameters a campaign may vary', async (t) => {
@@ -467,11 +470,14 @@ test('hf-peft honours the optimizer hyperparameters a campaign may vary', async 
 test('hf-peft trains with every campaign hyperparameter and a fractional LoRA alpha', { skip }, async (t) => {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmf-hf-hyper-'));
   t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
-  const base = await backend.createModel({ modelId });
+  // model.hf options for the same knobs are overridden by the hyper keys, and reported.
+  const base = await backend.createModel({ modelId, modelConfig: { hf: { maxGradNorm: 1, warmupSteps: 1, lrScheduler: 'linear' } } });
   const trained = await backend.train({ handle: base, examplesFile, mode: 'lora', outDir,
     hyper: { steps: 2, weightDecay: 0.1, clipNorm: 0.5, warmupRatio: 0.5, minLrRatio: 0.1,
       lora: { rank: 4, alpha: 0.5, targets: ['q_proj', 'v_proj'] } },
     budget: { maxSteps: 2, maxMemoryMb: 8192 } });
   assert.deepEqual(trained.metrics.unsupportedTrainerArgs, [], 'no mapped argument was dropped');
+  assert.deepEqual(trained.metrics.hyperOverrides.sort(), ['model.hf.lrScheduler<-hyper.minLrRatio',
+    'model.hf.maxGradNorm<-hyper.clipNorm', 'model.hf.warmupSteps<-hyper.warmupRatio']);
   assert.ok(trained.metrics.parameterL2Delta > 0, 'a 0.5 alpha still trains (int() made it 0)');
 });

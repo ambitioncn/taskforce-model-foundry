@@ -27,9 +27,13 @@ export const DEFAULT_HYPER = {
   minLrRatio: 0.1,
 };
 
+// No default time cap: a run trains the steps it was given, and the job's
+// budget.maxWallClockMs (charged per step through the onStep hook) is the
+// time limit. A hidden 120 s default stopped long runs early, still in warmup,
+// while the job reported success.
 export const DEFAULT_BUDGET = {
   maxSteps: 200,
-  maxSeconds: 120,
+  maxSeconds: null,
   maxTokens: null,
   targetLoss: null,
 };
@@ -151,14 +155,20 @@ const backend = {
     }
     handle.model.loadAdapterState(payload.params);
     handle.adapterMeta = payload.meta ?? {};
+    handle.adapterBaseFingerprint = payload.baseFingerprint ?? null;
     handle.kind = 'base+adapter';
     return handle;
   },
 
   // Digest of the base weights; used to bind an adapter to the base it was
   // trained against and to prove in evidence that weights changed.
+  // With a LoRA adapter attached the digest also covers the adapter weights,
+  // so a tuned base+adapter handle is distinguishable from its base (and from
+  // another adapter on the same base). A plain base keeps its original digest,
+  // which adapters record as their baseFingerprint.
   fingerprint(handle) {
-    return sha256Json(handle.model.stateDict());
+    if (!handle.model.loraAttached) return sha256Json(handle.model.stateDict());
+    return sha256Json({ base: handle.model.stateDict(), adapter: handle.model.adapterState() });
   },
 
   async saveModel({ handle, file, kind = 'base', meta = {} } = {}) {
@@ -229,7 +239,16 @@ const backend = {
         // Token caps are checked against this batch before it trains, so a cap
         // is never crossed by the batch that reaches it.
         const nextTokens = batch.reduce((n, example) => n + supervisedTokenCount(example), 0);
-        if (limits.maxTokens !== null && tokensSeen + nextTokens > limits.maxTokens) { stopReason = 'max_tokens'; break outer; }
+        if (limits.maxTokens !== null && tokensSeen + nextTokens > limits.maxTokens) {
+          // A fresh run whose cap cannot fit one batch would "stop gracefully"
+          // having trained nothing; say so instead of failing later with a
+          // zero-displacement error.
+          if (step === 0 && tokensSeen === 0) {
+            throw new Error(`trainBudget.maxTokens (${limits.maxTokens}) is smaller than the first batch `
+              + `(${nextTokens} supervised tokens); no training step could run. Raise it or lower hyper.batchSize.`);
+          }
+          stopReason = 'max_tokens'; break outer;
+        }
         if (hooks.shouldCancel && (await hooks.shouldCancel({ step, elapsed }))) { stopReason = 'cancelled'; break outer; }
         await hooks.beforeStep?.({ step: step + 1, tokens: nextTokens, tokensSeen });
 
@@ -296,7 +315,8 @@ const backend = {
       epochs: epoch,
       firstLoss: history.length ? history[0].loss : null,
       finalLoss: lastLoss === null ? null : Number(lastLoss.toFixed(6)),
-      bestLoss: history.length ? Math.min(...history.map((h) => h.loss)) : null,
+      // A loop, not Math.min(...history): spreading >100k steps overflows the stack.
+      bestLoss: history.length ? history.reduce((min, h) => (h.loss < min ? h.loss : min), Infinity) : null,
       finalSmoothedLoss: emaLoss === null ? null : Number(emaLoss.toFixed(6)),
       bestSmoothedLoss: bestEmaLoss === null ? null : Number(bestEmaLoss.toFixed(6)),
       restoredFromStep,

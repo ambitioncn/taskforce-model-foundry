@@ -792,3 +792,20 @@ test('an unquoted credential value that swallows the next key does not hide its 
   redactPii(JSON.parse(JSON.stringify(flood)));
   assert.ok(Date.now() - started < 8000);
 });
+
+test('placeholder filtering matches whole words and long text does not overflow', () => {
+  for (const ok of ['Post this update to our Mastodon account before the outbound shipment leaves.',
+    'Los métodos de pago aceptados son tarjeta y transferencia bancaria.']) {
+    assert.ok(!qualityReport(ok).reasons.some((r) => r.startsWith('placeholder')), `${ok}: ${qualityReport(ok).reasons}`);
+  }
+  for (const bad of ['Customer reply: TODO fill in the refund policy here later on.',
+    'Our TODOs: finish the refund policy section before the next release.',
+    'Customer account number xxxxxxxx was charged twice for the same order.',
+    'Lorem  ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod.',
+    '中文待办 todo中文的内容已经很长了需要检查一下这个段落的质量']) {
+    assert.ok(qualityReport(bad).reasons.some((r) => r.startsWith('placeholder(')), bad);
+  }
+  // A long, varied text has ~n distinct 4-grams: spreading them into Math.max overflowed the stack.
+  const long = Array.from({ length: 300_000 }, (_, i) => String.fromCharCode(0x4e00 + (i * 7919) % 20000)).join('');
+  assert.doesNotThrow(() => qualityReport(long));
+});

@@ -98,6 +98,32 @@ function makeStepHook({ signal, audit, budget, auditEveryStep }) {
 }
 
 /**
+ * The input a training job's digest binds: the same configuration always
+ * yields the same digest, so evaluate/export can check that a config still
+ * describes the job they read (and refuse when it was edited since).
+ */
+export function trainJobInput({
+  backendId, datasets, dataConfig = {}, modelConfig = {}, hyper = {}, trainBudget = {}, externalQuality = null,
+  mode = DEFAULT_TRAIN_JOB_OPTIONS.mode, seed = DEFAULT_TRAIN_JOB_OPTIONS.seed,
+  maxVocab = DEFAULT_TRAIN_JOB_OPTIONS.maxVocab, maxSeqLen = DEFAULT_TRAIN_JOB_OPTIONS.maxSeqLen,
+}) {
+  return {
+    kind: TRAIN_JOB_KIND,
+    backend: backendId,
+    datasets: datasets.map((d) => ({ name: d.name, path: d.path, format: d.format ?? null })),
+    dataConfig,
+    modelConfig,
+    hyper,
+    trainBudget,
+    mode,
+    seed,
+    maxVocab,
+    maxSeqLen,
+    ...(externalQuality ? { externalQuality } : {}),
+  };
+}
+
+/**
  * Run a full data -> base -> post-training job under the auditable runner.
  *
  * Returns the runner's job record; `result` holds the artifact references the
@@ -145,20 +171,10 @@ export async function runTrainingJob({
   // The input digest binds this jobId to its configuration: the runner refuses
   // to resume a job whose inputs changed, which is what stops a "resume" from
   // silently becoming a different experiment.
-  const input = {
-    kind: TRAIN_JOB_KIND,
-    backend: backend.id,
-    datasets: datasets.map((d) => ({ name: d.name, path: d.path, format: d.format ?? null })),
-    dataConfig,
-    modelConfig,
-    hyper,
-    trainBudget,
-    mode,
-    seed,
-    maxVocab,
-    maxSeqLen,
-    ...(externalQuality ? { externalQuality } : {}),
-  };
+  const input = trainJobInput({
+    backendId: backend.id, datasets, dataConfig, modelConfig, hyper, trainBudget, mode, seed,
+    maxVocab, maxSeqLen, externalQuality,
+  });
 
   const steps = [
     {
@@ -180,6 +196,10 @@ export async function runTrainingJob({
         return {
           dataDir,
           reportFile,
+          // The full descriptors (license, classification, source, …) this
+          // job trained on: export reports these, not whatever the config
+          // says when the bundle is built.
+          datasets: datasets.map((d) => ({ ...d })),
           reportDigest: sha256Json(report),
           splits: Object.fromEntries(Object.entries(splits).map(([k, v]) => [k, v.length])),
         };
@@ -409,5 +429,7 @@ export function trainingArtifacts(job) {
     tunedCheckpoint: train.kind === 'adapter' ? null : train.checkpoint,
     metrics: train.metrics,
     externalQuality: job.result.externalQuality ?? null,
+    // Recorded by jobs trained since this field was added; null for older ones.
+    datasets: data.datasets ?? null,
   };
 }

@@ -512,3 +512,31 @@ test('budget.maxSteps is refused with a pointer to the training step budget', as
   assert.notEqual(validate.code, 0);
   assert.match(validate.stdout + validate.stderr, /budget\.maxSteps.*trainBudget\.maxSteps or hyper\.steps/s);
 });
+
+test('evaluate and export describe the job with the config it trained with', async () => {
+  const dir = await tmpdir('lineage');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.hyper = { ...config.hyper, steps: 20 };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'j1', '--json'])).code, 0);
+  assert.equal((await tmf(['evaluate', '-C', dir, '--job', 'j1', '--json'])).code, 0);
+  // Editing the config for the next experiment must not relabel j1.
+  const edited = path.join(dir, 'edited.json');
+  await fs.writeFile(edited, JSON.stringify({ ...config, seed: 'other-seed', hyper: { ...config.hyper, lr: 0.5, steps: 999 } }));
+  for (const args of [['evaluate', '--job', 'j1'], ['export', '--job', 'j1', '--out', path.join(dir, 'x')]]) {
+    const run = await tmf([...args, '-C', dir, '-c', edited, '--json']);
+    assert.equal(run.code, 2, `${args[0]}: ${run.stdout}${run.stderr}`);
+    assert.equal(JSON.parse(run.stdout).code, 'JOB_INPUT_CHANGED');
+  }
+  // Dataset descriptors outside the digest (license) come from what the job recorded.
+  await fs.writeFile(edited, JSON.stringify({ ...config,
+    data: { ...config.data, datasets: config.data.datasets.map((d) => ({ ...d, license: 'CC-BY-4.0' })) } }));
+  const out = path.join(dir, 'bundle');
+  const exported = await tmf(['export', '-C', dir, '-c', edited, '--job', 'j1', '--out', out, '--json']);
+  assert.equal(exported.code, 0, exported.stdout + exported.stderr);
+  const manifest = JSON.parse(await fs.readFile(path.join(out, 'manifest.json'), 'utf8'));
+  assert.ok(manifest.lineage.data.datasets.every((d) => d.license === 'synthetic'));
+  assert.doesNotMatch(await fs.readFile(path.join(out, 'model-card.md'), 'utf8'), /CC-BY-4\.0/);
+});

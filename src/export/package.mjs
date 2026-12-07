@@ -364,6 +364,12 @@ export async function exportModel({
   // The bundle is built in a staging directory beside the target and moved
   // into place only when complete, so a blocked or failed export never leaves
   // a half-written bundle, and re-exporting never mixes old and new files.
+  // Dataset descriptors the job actually trained on (license, classification,
+  // source), recorded by its data step; older jobs fall back to the config.
+  const describedConfig = artifacts?.datasets
+    ? { ...config, data: { ...(config?.data ?? {}), datasets: artifacts.datasets } }
+    : config;
+
   const finalRoot = path.resolve(outDir);
   await assertReplaceableTarget(finalRoot);
   const staging = `${finalRoot}.partial-${process.pid}-${Date.now().toString(36)}`;
@@ -428,8 +434,8 @@ export async function exportModel({
       dataDir: artifacts.dataDir ?? null,
       reportFile: artifacts.dataReportFile ?? null,
       splits: evalReport.inputs?.splits ?? null,
-      datasets: config?.data?.datasets ?? null,
-      synthetic: isSyntheticData(config),
+      datasets: describedConfig?.data?.datasets ?? null,
+      synthetic: isSyntheticData(describedConfig),
     },
     parameters: {
       mode: config?.mode ?? null,
@@ -477,7 +483,7 @@ export async function exportModel({
     docs: ['model-card.md', 'inference.md'],
   };
 
-  const card = renderModelCard({ name, version, createdAt, report: evalReport, artifacts, config, files });
+  const card = renderModelCard({ name, version, createdAt, report: evalReport, artifacts, config: describedConfig, files });
   await writeFileAtomic(path.join(root, 'model-card.md'), card);
   const inference = renderInferenceDoc({ name, version, artifacts, config, report: evalReport });
   await writeFileAtomic(path.join(root, 'inference.md'), inference);

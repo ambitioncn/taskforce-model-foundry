@@ -307,8 +307,8 @@ function validateLora(errors, at, lora) {
     else if (key === 'rank' && !(Number.isInteger(value) && value > 0)) errors.add(`${at}.rank`, 'must be a positive integer');
     else if (key === 'alpha' && !(typeof value === 'number' && Number.isFinite(value) && value > 0)) errors.add(`${at}.alpha`, 'must be a finite number greater than 0');
     else if (key === 'dropout' && !(typeof value === 'number' && value >= 0 && value < 1)) errors.add(`${at}.dropout`, 'must be a number in [0, 1)');
-    else if (key === 'targets' && !(Array.isArray(value) && value.length > 0 && value.every((t) => typeof t === 'string' && t.trim()))) {
-      errors.add(`${at}.targets`, 'must be a non-empty array of module names');
+    else if (key === 'targets' && !((typeof value === 'string' && value.trim()) || (Array.isArray(value) && value.length > 0 && value.every((t) => typeof t === 'string' && t.trim())))) {
+      errors.add(`${at}.targets`, 'must be a non-empty regex string or array of module names');
     }
   }
   return lora;
@@ -338,6 +338,12 @@ function validateDataConfig(errors, raw) {
       if (!isPlainObject(value)) { errors.add(at, 'must be an object'); continue; }
       for (const [sub, subValue] of Object.entries(value)) {
         const defaults = DATA_SECTIONS[key];
+        if (key === 'split' && sub === 'datasetAssignments') {
+          if (!isPlainObject(subValue) || Object.values(subValue).some((v) => !['train', 'validation', 'holdout'].includes(v))) {
+            errors.add(`${at}.${sub}`, 'must map dataset names to train, validation or holdout');
+          }
+          continue;
+        }
         if (!Object.hasOwn(defaults, sub)) {
           errors.add(`${at}.${sub}`, `unknown key (allowed: ${Object.keys(defaults).join(', ')})`);
           continue;

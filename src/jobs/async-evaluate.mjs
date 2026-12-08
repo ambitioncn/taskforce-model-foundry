@@ -65,9 +65,14 @@ export async function launchMayBeAlive(launch) {
  * be retried. After the grace period, a dead launch becomes `interrupted`.
  */
 export async function reconcileQueued(status, launch, statusFile, now = Date.now()) {
-  if (!['queued', 'cancel_requested'].includes(status?.state) || !launch) return null;
+  if (!['queued', 'cancel_requested'].includes(status?.state)) return null;
   if (now - Date.parse(status.createdAt) < QUEUE_GRACE_MS) return null;
-  if (await launchMayBeAlive(launch)) return null;
+  // No launch record after the grace period: the caller died between writing
+  // `queued` and recording the launch (a launch itself is bounded well below
+  // the grace period). A worker that did start would have reported `running`
+  // by now, and the job runner's lease still prevents a retry from training
+  // alongside one that is somehow alive, so the request is made retryable.
+  if (launch && await launchMayBeAlive(launch)) return null;
   // A cancel that landed while the request was queued, for a worker that never
   // started, is simply done: without this the request stayed cancel_requested
   // forever and its job id could not be used again.
@@ -78,7 +83,9 @@ export async function reconcileQueued(status, launch, statusFile, now = Date.now
     return cancelled;
   }
   const interrupted = { ...status, ...launch, state: 'interrupted', finishedAt: new Date(now).toISOString(),
-    error: { code: 'WORKER_NEVER_STARTED', message: 'worker exited before reporting running; retry the same request explicitly' } };
+    error: launch
+      ? { code: 'WORKER_NEVER_STARTED', message: 'worker exited before reporting running; retry the same request explicitly' }
+      : { code: 'WORKER_NOT_LAUNCHED', message: 'no worker launch was recorded for this queued request; retry the same request explicitly' } };
   await writeJson(statusFile, interrupted);
   return interrupted;
 }

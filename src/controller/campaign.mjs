@@ -2,7 +2,7 @@
 // campaign before execution. A proposal mode may generate hyperparameter
 // candidates, but never invents data/gates or exports/publishes a model.
 import path from 'node:path';
-import { rename, rm } from 'node:fs/promises';
+import { copyFile, rename, rm } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { readJson, writeJson, ensureDir, exists } from '../core/fsx.mjs';
 import { sha256File, sha256Json } from '../core/hash.mjs';
@@ -17,6 +17,7 @@ import { buildProposalPool, chooseNextProposal, chooseReflectiveProposal, reflec
 export const CAMPAIGN_FORMAT = 'tmf-campaign-v1';
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const RANK_DIRECTIONS = new Set(['min', 'max']);
+export const CAMPAIGN_REPORT_FILE = 'campaign-eval-report.json';
 
 function exactKeys(value, allowed, where) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${where} must be an object`);
@@ -156,6 +157,30 @@ function previousCandidateOutputs(outputs, snapshots, index) {
   return snapshots.slice(0, index).map((item) => outputs[`candidate-${item.id}`]).filter(Boolean);
 }
 
+// Campaigns before CAMPAIGN_REPORT_FILE wrote trial reports to the canonical
+// eval-report.json. A trial interrupted after its quality evidence was moved
+// into place (bound to that report's digest) but before it was recorded would
+// be re-evaluated on resume; the new report has a new digest, the evidence no
+// longer verifies, and the campaign failed. Adopt the earlier report instead,
+// but only when quality evidence exists and the report is intact and carries
+// this campaign's frozen gates and quality contract (an operator's own
+// evaluation with other gates is never adopted).
+async function adoptLegacyTrialReport({ runRoot, candidate, reportFile }) {
+  const jobDir = path.join(runRoot, candidate.jobId);
+  const legacyFile = path.join(jobDir, 'eval-report.json');
+  if (!(await exists(path.join(jobDir, 'quality-report.json'))) || !(await exists(legacyFile))) return null;
+  let legacy;
+  try {
+    legacy = assertReportIntegrity(await readJson(legacyFile), { jobId: candidate.jobId });
+  } catch {
+    return null;
+  }
+  if (legacy.lineage?.gateDefinitionsDigest !== candidate.gatesDigest ||
+      legacy.lineage?.externalQualityContractDigest !== candidate.qualityDigest) return null;
+  await copyFile(legacyFile, reportFile);
+  return legacy;
+}
+
 async function materializeProposal(loaded, candidate) {
   if (!candidate.raw) return candidate.configFile;
   const dir = path.join(loaded.runRoot, 'campaigns', loaded.plan.id, 'proposals');
@@ -237,8 +262,15 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
     // On replay a budget-exceeded job is returned (not thrown) with its state.
     if (trainResult.job.state === 'budget_exceeded') return trialBudgetExceeded(trainResult.job.error?.message ?? 'job budget exceeded');
     if (trainResult.job.state !== 'succeeded') throw new Error(`${candidate.id}: training did not succeed`);
-    const reportFile = path.join(runRoot, candidate.jobId, 'eval-report.json');
+    // The campaign's own report file, never the canonical eval-report.json:
+    // an operator's `tmf evaluate` (for example with a gates override) writes
+    // that one, and reusing it would either fail the frozen-lineage check
+    // (ending the campaign as failed) or require overwriting the operator's
+    // evidence. A report here was written by this campaign under its frozen
+    // gates, so a lineage mismatch still means tampering and still throws.
+    const reportFile = path.join(runRoot, candidate.jobId, CAMPAIGN_REPORT_FILE);
     let report = await exists(reportFile) ? await readJson(reportFile) : null;
+    if (!report) report = await adoptLegacyTrialReport({ runRoot, candidate, reportFile });
     let artifacts = trainResult.artifacts;
     if (report) {
       assertReportIntegrity(report, { jobId: candidate.jobId });
@@ -346,9 +378,47 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
     input, signal, resume: true, resumeCancelled });
 }
 
+/**
+ * Find a campaign's run directory from the plan id and the runRoot its
+ * configs name, without validating candidates, datasets or gates. Status and
+ * cancel must keep working after a plan input was edited or broken, or a
+ * running worker could no longer be inspected or stopped. Every config the
+ * plan names is a possible runRoot (one may have been edited since the
+ * start); the first that already holds this campaign wins.
+ */
+export async function locateCampaign(planFile) {
+  const file = path.resolve(planFile);
+  const baseDir = path.dirname(file);
+  const plan = await readJson(file);
+  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) throw new Error('campaign must be an object');
+  if (!ID.test(plan.id ?? '')) throw new Error('campaign.id must be a safe identifier');
+  const configFiles = [];
+  for (const [index, candidate] of (Array.isArray(plan.candidates) ? plan.candidates : []).entries()) {
+    configFiles.push(confinedFile(baseDir, candidate?.configFile, `campaign.candidates[${index}].configFile`));
+  }
+  if (plan.proposal && typeof plan.proposal === 'object') {
+    configFiles.push(confinedFile(baseDir, plan.proposal.baseConfigFile, 'campaign.proposal.baseConfigFile'));
+  }
+  const runRoots = [];
+  for (const configFile of configFiles) {
+    let raw = null;
+    try { raw = await readJson(configFile); } catch { raw = null; }
+    // Same resolution as loadConfig: relative to the config's own directory,
+    // with the config default when unset (or unreadable).
+    const runRoot = typeof raw?.runRoot === 'string' && raw.runRoot ? raw.runRoot : '.tmf-run';
+    const absolute = path.resolve(path.dirname(configFile), runRoot);
+    if (!runRoots.includes(absolute)) runRoots.push(absolute);
+  }
+  if (runRoots.length === 0) throw new Error('campaign names no candidate or proposal config');
+  for (const runRoot of runRoots) {
+    if (await exists(path.join(runRoot, 'campaigns', plan.id))) return { file, plan, runRoot };
+  }
+  return { file, plan, runRoot: runRoots[0] };
+}
+
 export async function campaignStatus({ planFile } = {}) {
-  const loaded = await loadCampaign(planFile);
-  const root = path.join(loaded.runRoot, 'campaigns');
-  const state = await readJobState(root, loaded.plan.id);
-  return { found: Boolean(state), state, audit: state ? await readAuditLog(root, loaded.plan.id) : [] };
+  const located = await locateCampaign(planFile);
+  const root = path.join(located.runRoot, 'campaigns');
+  const state = await readJobState(root, located.plan.id);
+  return { found: Boolean(state), state, audit: state ? await readAuditLog(root, located.plan.id) : [] };
 }

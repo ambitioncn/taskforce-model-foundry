@@ -263,13 +263,27 @@ export async function runBinding(spec) {
   return sha256Json({ format: 'tmf-hf-run-binding-v1', ...shape, budget: trajectory, examplesSha256: await sha256File(examplesFile) });
 }
 
-function trainerStateReadable(dir) {
+function jsonObjectReadable(file) {
   try {
-    const state = JSON.parse(fs.readFileSync(path.join(dir, 'trainer_state.json'), 'utf8'));
-    return Boolean(state) && typeof state === 'object';
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value) ? value : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+// Must match CHECKPOINT_TOKENS_FILE in hf_peft_runner.py.
+const CHECKPOINT_TOKENS_FILE = 'tmf_tokens.json';
+
+// A checkpoint is complete only when both the Trainer's state and the
+// runner's cumulative token record are readable. The Trainer writes
+// trainer_state.json before the on_save callback writes tmf_tokens.json, so a
+// kill in between leaves a checkpoint whose tokens are unknown; resuming it
+// would restart the per-run token count from zero and overrun maxTokens.
+function checkpointComplete(dir) {
+  if (!jsonObjectReadable(path.join(dir, 'trainer_state.json'))) return false;
+  const tokens = jsonObjectReadable(path.join(dir, CHECKPOINT_TOKENS_FILE));
+  return Boolean(tokens) && Number.isFinite(Number(tokens.input)) && Number.isFinite(Number(tokens.supervised));
 }
 
 // Returns the newest complete checkpoint of this run, or null. Checkpoints of
@@ -293,9 +307,10 @@ export async function bindResumeCheckpoint(outDir, binding) {
     await writeFileAtomic(bindingFile, `${JSON.stringify({ binding })}\n`);
     return null;
   }
-  // A kill while the trainer writes its state can leave trainer_state.json
-  // truncated; such a checkpoint is skipped in favour of the previous one.
-  return checkpoints.find((checkpoint) => trainerStateReadable(checkpoint.path))?.path ?? null;
+  // A kill while a checkpoint is written can leave trainer_state.json
+  // truncated or tmf_tokens.json missing; such a checkpoint is skipped in
+  // favour of the previous one (its steps are replayed).
+  return checkpoints.find((checkpoint) => checkpointComplete(checkpoint.path))?.path ?? null;
 }
 
 // Scratch space for one evaluate/generate call. A caller-supplied outDir is
@@ -388,10 +403,33 @@ function digestWeightDir(dir, depth = 0) {
     }
     if (!entry.isFile()) continue;
     if (!FINGERPRINT_EXTENSIONS.includes(path.extname(entry.name))) continue;
-    const buf = fs.readFileSync(full);
-    out.push(`${entry.name}:${buf.length}:${crypto.createHash('sha256').update(buf).digest('hex')}`);
+    const { size, sha256 } = hashFileChunked(full);
+    out.push(`${entry.name}:${size}:${sha256}`);
   }
   return out;
+}
+
+// Synchronous, bounded-memory file digest. fs.readFileSync refuses files over
+// 2 GiB (ERR_FS_FILE_TOO_LARGE), and a full-finetune of a ~1B+ parameter model
+// is saved as one shard larger than that. The digest equals sha256 of the
+// whole content, so fingerprints of files that fit in one read are unchanged.
+const HASH_CHUNK_BYTES = 4 * 1024 * 1024;
+function hashFileChunked(file) {
+  const hash = crypto.createHash('sha256');
+  const buf = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+  const fd = fs.openSync(file, 'r');
+  let size = 0;
+  try {
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      hash.update(n === buf.length ? buf : buf.subarray(0, n));
+      size += n;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { size, sha256: hash.digest('hex') };
 }
 
 const backend = {

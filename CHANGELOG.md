@@ -49,6 +49,22 @@ All notable changes to this project are recorded here. Releases before
 - `tmf init -c sub/tmf.config.json` writes dataset paths relative to the
   config file; a re-export restores the previous bundle if the new one cannot
   be moved into place.
+- hf-peft `fingerprint()` no longer crashes on weight files over 2 GiB
+  (single-shard full-finetune models of ~1B+ parameters): files are hashed in
+  chunks, and existing digests are unchanged.
+- hf-peft does not resume a checkpoint whose `tmf_tokens.json` is missing or
+  unreadable (a kill between the Trainer's save and the token record): the
+  token count restarted at zero, so `trainBudget.maxTokens` could be exceeded.
+- Campaigns: `status` reports `interrupted`/`failed` when the background
+  worker has exited while the run is still non-terminal (for example a trial
+  hit `JOB_LOCKED`), and `status`/`cancel` still reach a running worker after
+  a plan input was edited or broken. An operator's `tmf evaluate` of a trial
+  job (for example with a gates override) no longer fails the campaign.
+- A background train/evaluate request left `queued` with no launch record
+  (the CLI died before recording it) becomes `interrupted`
+  (`WORKER_NOT_LAUNCHED`) after the grace period, so `--retry` works.
+- `scripts/e2e-demo.sh` works from a path containing spaces; the review ledger
+  example exits with a clean error on a JSONL line that is not an object.
 
 ### Behaviour changes
 
@@ -65,6 +81,8 @@ All notable changes to this project are recorded here. Releases before
 | `tmf init --count` must be at least 60 | Smaller corpora could not train (too few scorable holdout pairs) |
 | `data.config` keys and types, the PII `policy`/`blockSeverity` values and `hyper.lora` (`rank`, `alpha`, `dropout`, `targets`) are validated | Fix the config; a typo was silently ignored before (`pii.blockSeverity: "critcal"` meant `policy: "fail"` never failed) |
 | Evaluating or exporting with a config edited since training exits 2 (`JOB_INPUT_CHANGED`) | Use the config the job trained with, or train a new `--job` id |
+| Campaign trials write their technical report to `<runRoot>/<jobId>/campaign-eval-report.json` (the trial's `reportFile`), not `eval-report.json` | Read the trial's `reportFile`. A quality trial interrupted under an older version adopts its earlier `eval-report.json` when that report carries the campaign's frozen gates |
+| hf-peft checkpoints without `tmf_tokens.json` (including ones written before that file existed) are no longer resumed | Nothing; the steps since the previous complete checkpoint are trained again |
 
 ## 0.5.1 - 2026-12-07
 

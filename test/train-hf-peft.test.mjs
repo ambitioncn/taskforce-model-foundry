@@ -245,9 +245,10 @@ test('hf-peft sets no hidden wall-clock kill and labels a timeout as one', () =>
 test('hf-peft resumes only its own checkpoints and skips a torn trainer state', async () => {
   const dir = path.join(runDir, 'binding');
   await fs.promises.rm(dir, { recursive: true, force: true });
-  const checkpoint = async (step, state = '{"global_step":1}') => {
+  const checkpoint = async (step, state = '{"global_step":1}', tokens = '{"input":1,"supervised":1}') => {
     await fs.promises.mkdir(path.join(dir, `checkpoint-${step}`), { recursive: true });
     await fs.promises.writeFile(path.join(dir, `checkpoint-${step}`, 'trainer_state.json'), state);
+    if (tokens !== null) await fs.promises.writeFile(path.join(dir, `checkpoint-${step}`, 'tmf_tokens.json'), tokens);
   };
   // Checkpoints left by an unrecorded (or different) run are moved aside.
   await checkpoint(4);
@@ -261,6 +262,24 @@ test('hf-peft resumes only its own checkpoints and skips a torn trainer state', 
   // Another run sharing the directory never continues run-a's weights.
   assert.equal(await bindResumeCheckpoint(dir, 'run-b'), null);
   assert.equal(fs.existsSync(path.join(dir, 'checkpoint-2')), false);
+});
+
+test('hf-peft does not resume a checkpoint whose token record is missing or torn', async () => {
+  // The Trainer writes trainer_state.json before the on_save callback writes
+  // tmf_tokens.json; a kill in between leaves the token count unknown.
+  const dir = path.join(runDir, 'binding-tokens');
+  await fs.promises.rm(dir, { recursive: true, force: true });
+  assert.equal(await bindResumeCheckpoint(dir, 'run-a'), null);
+  const checkpoint = async (step, tokens) => {
+    await fs.promises.mkdir(path.join(dir, `checkpoint-${step}`), { recursive: true });
+    await fs.promises.writeFile(path.join(dir, `checkpoint-${step}`, 'trainer_state.json'), `{"global_step":${step}}`);
+    if (tokens !== null) await fs.promises.writeFile(path.join(dir, `checkpoint-${step}`, 'tmf_tokens.json'), tokens);
+  };
+  await checkpoint(2, '{"input":10,"supervised":5,"globalStep":2}');
+  await checkpoint(4, '{"inp');
+  await checkpoint(6, null);
+  assert.equal(await bindResumeCheckpoint(dir, 'run-a'), path.join(dir, 'checkpoint-2'));
+  await fs.promises.rm(dir, { recursive: true, force: true });
 });
 
 test('hf-peft refuses a model that is not on local disk', { skip }, async () => {
@@ -291,6 +310,43 @@ test('hf-peft fingerprint digests weight content, not the directory path', async
   assert.notEqual(backend.fingerprint({ ...handle, mode: 'full-finetune' }), first);
   assert.notEqual(backend.fingerprint({ ...handle, modelId: 'local/other' }), first);
   assert.throws(() => backend.fingerprint({}), /requires a handle with modelId/);
+});
+
+test('hf-peft fingerprint digest is stable across chunked hashing', async () => {
+  // Pinned against the previous whole-file readFileSync digest: existing
+  // fingerprints (and the lineage built on them) must not change.
+  const dir = path.join(runDir, 'fp-chunked');
+  await fs.promises.rm(dir, { recursive: true, force: true });
+  await fs.promises.mkdir(dir, { recursive: true });
+  await fs.promises.writeFile(path.join(dir, 'adapter_model.safetensors'), 'weights-v1');
+  await fs.promises.writeFile(path.join(dir, 'config.json'), '{}');
+  const small = { modelId: 'local/tiny', dir, mode: 'lora' };
+  assert.equal(backend.fingerprint(small), '3b5b67f5f5c32f72e35e2e95fb8ee49ce6654d8550b9094898c5cc1f782f604e');
+  // A file spanning several read chunks, with a partial last chunk.
+  const buf = Buffer.alloc(9 * 1024 * 1024 + 3);
+  for (let i = 0; i < buf.length; i += 1) buf[i] = (i * 31 + 7) & 255;
+  await fs.promises.writeFile(path.join(dir, 'model.safetensors'), buf);
+  assert.equal(backend.fingerprint({ ...small, mode: 'full-finetune' }), '12536fefffa42f85233b8540c2732a59988a66c33af3cade8713def3877b4d0d');
+  await fs.promises.rm(dir, { recursive: true, force: true });
+});
+
+test('hf-peft fingerprint hashes a weight shard larger than 2 GiB', async (t) => {
+  // transformers saves a ~1B+ parameter full model as one shard; readFileSync
+  // refuses files over 2 GiB. A sparse file keeps this fast and disk-free.
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'tmf-fp-large-'));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'model.safetensors');
+  const size = 2 ** 31 + 4096;
+  try {
+    await fs.promises.writeFile(file, 'header');
+    await fs.promises.truncate(file, size);
+    if ((await fs.promises.stat(file)).size !== size) throw new Error('size mismatch');
+  } catch (err) {
+    t.skip(`filesystem refused a sparse ${size}-byte file: ${err.message}`);
+    return;
+  }
+  const digest = backend.fingerprint({ modelId: 'local/big', dir, mode: 'full-finetune' });
+  assert.match(digest, /^[0-9a-f]{64}$/);
 });
 
 test('hf-peft train() rejects a call with neither examples nor examplesFile', async () => {
@@ -371,6 +427,25 @@ test('hf-peft does not train past maxSteps when a finished run is re-entered', {
     sha(path.join(dir, 'checkpoint-2', 'adapter_model.safetensors')), 'the finished checkpoint is published unchanged');
 });
 
+test('hf-peft resume skips a checkpoint killed before its token record was written', { skip }, async () => {
+  const base = await backend.createModel({ modelId, outDir: runDir });
+  const examples = sameRows(8);
+  const perRow = (await backend.train({
+    handle: base, examples, mode: 'lora', outDir: await freshDir('tokens-file-probe'), hyper: tokenHyper, budget: { ...tokenBudget },
+  })).metrics.tokensSeen;
+  const dir = await freshDir('tokens-file-missing');
+  const args = { handle: base, examples, mode: 'lora', outDir: dir, hyper: tokenHyper,
+    budget: { ...tokenBudget, maxSteps: 6, checkpointEvery: 1, maxTokens: 4 * perRow } };
+  const first = await backend.train(args);
+  assert.equal(first.metrics.totalSteps, 4);
+  // Emulate a SIGKILL between trainer_state.json and tmf_tokens.json.
+  fs.rmSync(path.join(dir, 'checkpoint-4', 'tmf_tokens.json'));
+  const resumed = await backend.train(args);
+  assert.equal(path.basename(resumed.metrics.resumedFrom), 'checkpoint-3');
+  assert.equal(resumed.metrics.runTokensSeen, 4 * perRow, 'tokens in the weights are counted from the last complete checkpoint');
+  assert.ok(resumed.metrics.runTokensSeen <= args.budget.maxTokens, 'the per-run token cap holds');
+});
+
 test('hf-peft stops at the job wall-clock hard limit, keeps a checkpoint and records its tokens', { skip }, async () => {
   const base = await backend.createModel({ modelId, outDir: runDir });
   const dir = await freshDir('hard-time');
@@ -415,7 +490,8 @@ test('a cancelled hf-peft job attempt is charged the tokens it trained, so resum
   };
   const controller = new AbortController();
   const checkpoint = path.join(root, 'hf-cancel', 'model', 'checkpoint-4');
-  const watcher = setInterval(() => { if (fs.existsSync(path.join(checkpoint, 'trainer_state.json'))) controller.abort('pause'); }, 20);
+  // tmf_tokens.json is the last file of a complete checkpoint.
+  const watcher = setInterval(() => { if (fs.existsSync(path.join(checkpoint, 'tmf_tokens.json'))) controller.abort('pause'); }, 20);
   await assert.rejects(() => runTrainingJob({ ...job, signal: controller.signal }));
   clearInterval(watcher);
   const cancelled = await readJobState(root, 'hf-cancel');

@@ -11,7 +11,8 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TMF="node $REPO/bin/tmf.mjs"
+# A function, not a string: a repo path with spaces must stay one argument.
+tmf() { node "$REPO/bin/tmf.mjs" "$@"; }
 # Only a workdir this script created with mktemp is ever removed. A directory
 # passed by the caller belongs to the caller and is always kept.
 if [ -n "${1:-}" ]; then
@@ -39,26 +40,26 @@ trap finish EXIT
 step() { echo; echo "=== $* ==="; }
 
 step "0. version and backends"
-$TMF version
-$TMF backends
+tmf version
+tmf backends
 
 step "1. init: starter config + synthetic corpus (no private data)"
-$TMF init -C "$WORKDIR" --count 160
+tmf init -C "$WORKDIR" --count 160
 
 step "2. config validate: every problem at once, with field paths"
-$TMF config validate -C "$WORKDIR"
+tmf config validate -C "$WORKDIR"
 
 step "3. doctor: environment, backend and dataset self-check"
-$TMF doctor -C "$WORKDIR"
+tmf doctor -C "$WORKDIR"
 
 step "4. train: a real post-training job (deterministic seed from the config)"
-$TMF train -C "$WORKDIR" --job demo-job
+tmf train -C "$WORKDIR" --job demo-job
 
 step "5. status: durable job state and audit trail re-read from disk"
-$TMF status -C "$WORKDIR" demo-job
+tmf status -C "$WORKDIR" demo-job
 
 step "6. re-run train: resumes the finished job instead of redoing the work"
-$TMF train -C "$WORKDIR" --job demo-job
+tmf train -C "$WORKDIR" --job demo-job
 
 step "demo complete"
 echo "Trained artifacts and job state live under: $WORKDIR"

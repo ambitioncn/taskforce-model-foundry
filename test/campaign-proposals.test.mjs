@@ -312,3 +312,19 @@ test('a proposal base config in a subdirectory resolves like loadConfig does', a
   assert.equal(loaded.snapshots[0].config.runRootAbsolute, loaded.runRoot);
   assert.equal(loaded.snapshots[0].config.baseDir, path.join(dir, 'configs'));
 });
+
+test('a quality trial interrupted before an upgrade resumes from its earlier eval-report.json', async (t) => {
+  const { dir, planFile } = await qualityFixture(t, { rates: { 'p-1': 1.0, 'p-0': 1.0, 'p-2': 1.0 } });
+  const first = await runCampaign({ planFile });
+  assert.equal(first.result.trials[0].state, 'quality_passed');
+  // Recreate what an older version left behind: the trial report under the
+  // canonical name, its quality evidence in place, and no recorded trial.
+  const jobDir = path.join(dir, '.tmf-run', 'proposal-run--p-1');
+  await fs.rename(path.join(jobDir, 'campaign-eval-report.json'), path.join(jobDir, 'eval-report.json'));
+  await fs.rm(path.join(dir, '.tmf-run', 'campaigns', 'proposal-run'), { recursive: true, force: true });
+  const resumed = await runCampaign({ planFile });
+  assert.equal(resumed.result.trials[0].state, 'quality_passed', JSON.stringify(resumed.error ?? resumed.result));
+  const adopted = JSON.parse(await fs.readFile(path.join(jobDir, 'campaign-eval-report.json')));
+  const legacy = JSON.parse(await fs.readFile(path.join(jobDir, 'eval-report.json')));
+  assert.equal(adopted.reportDigest, legacy.reportDigest, 'the earlier report was adopted, not re-evaluated');
+});

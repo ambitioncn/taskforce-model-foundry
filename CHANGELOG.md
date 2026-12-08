@@ -92,7 +92,7 @@ misleading `budget.maxSteps` is gone. Several checks are stricter, so read
 ### Verification
 
 The full suite with the HF/PEFT Python stack installed passes on the release
-commit (TESTCOUNT tests, none skipped). CUDA and reduced precision remain
+commit (422 tests, none skipped). CUDA and reduced precision remain
 unverified.
 
 ## 0.5.1 - 2026-12-07

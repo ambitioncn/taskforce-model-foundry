@@ -82,10 +82,12 @@ function pickFields(obj, dataset) {
   const prompt = obj[dataset.promptField];
   const completion = obj[dataset.completionField];
   const text = obj[dataset.textField];
-  if (prompt !== undefined && completion !== undefined) {
+  // null is "absent", as in the pipeline's own split files ("prompt": null on
+  // text rows): String(null) turned such rows into a fake "null"->"null" pair.
+  if (prompt != null && completion != null) {
     return { prompt: String(prompt), completion: String(completion) };
   }
-  if (text !== undefined) return { prompt: null, completion: null, text: String(text) };
+  if (text != null) return { prompt: null, completion: null, text: String(text) };
   throw new Error(
     `record is missing usable fields; expected "${dataset.promptField}"+"${dataset.completionField}" or "${dataset.textField}"`,
   );

@@ -36,6 +36,19 @@ All notable changes to this project are recorded here. Releases before
 - OpenClaw terminal observer example: events are keyed by attempt (a retry
   that ends in the same state alerts again) and `budget_exceeded` is terminal;
   the review ledger rejects boolean indexes.
+- Evaluate and export describe a job with the config it trained with: a config
+  edited since training is refused (`JOB_INPUT_CHANGED`) instead of relabelling
+  the job's lineage, seed and hyperparameters, and exported dataset licenses
+  come from what the job recorded.
+- Ingest treats JSON `null` fields as absent (text rows no longer collapse into
+  a fake `"null"` pair); evaluation refuses a split file edited after training
+  (`SPLIT_CHANGED`).
+- `tmf evaluate`/`tmf export` refuse an unknown job (`JOB_NOT_FOUND`), a job
+  that did not succeed (`JOB_NOT_SUCCEEDED`) and an invalid or altered report
+  (`REPORT_INVALID`) with clean messages and stable exit codes.
+- `tmf init -c sub/tmf.config.json` writes dataset paths relative to the
+  config file; a re-export restores the previous bundle if the new one cannot
+  be moved into place.
 
 ### Behaviour changes
 
@@ -50,6 +63,8 @@ All notable changes to this project are recorded here. Releases before
 | `budget.maxSteps` is refused: it capped the job's pipeline steps (data, base, train, finalize), not training steps | Use `trainBudget.maxSteps` or `hyper.steps`. A job that already recorded the limit keeps it on resume and fails it again: start over with a new `--job` id |
 | `tmf init` writes demo gates (`demo_holdout_loss_improvement`, `demo_no_validation_regression`) so a first run can export; `tmf doctor`, the model card and the manifest (`lineage.evaluation.demoGates`) flag them, and campaigns refuse them | Replace `eval.gates` with your own thresholds before real use; existing configs are unchanged. Gates are recognised by the `demo_` id prefix |
 | `tmf init --count` must be at least 60 | Smaller corpora could not train (too few scorable holdout pairs) |
+| `data.config` keys and types, the PII `policy`/`blockSeverity` values and `hyper.lora` (`rank`, `alpha`, `dropout`, `targets`) are validated | Fix the config; a typo was silently ignored before (`pii.blockSeverity: "critcal"` meant `policy: "fail"` never failed) |
+| Evaluating or exporting with a config edited since training exits 2 (`JOB_INPUT_CHANGED`) | Use the config the job trained with, or train a new `--job` id |
 
 ## 0.5.1 - 2026-12-07
 

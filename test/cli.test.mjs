@@ -512,3 +512,87 @@ test('budget.maxSteps is refused with a pointer to the training step budget', as
   assert.notEqual(validate.code, 0);
   assert.match(validate.stdout + validate.stderr, /budget\.maxSteps.*trainBudget\.maxSteps or hyper\.steps/s);
 });
+
+test('evaluate and export describe the job with the config it trained with', async () => {
+  const dir = await tmpdir('lineage');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.hyper = { ...config.hyper, steps: 20 };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'j1', '--json'])).code, 0);
+  assert.equal((await tmf(['evaluate', '-C', dir, '--job', 'j1', '--json'])).code, 0);
+  // Editing the config for the next experiment must not relabel j1.
+  const edited = path.join(dir, 'edited.json');
+  await fs.writeFile(edited, JSON.stringify({ ...config, seed: 'other-seed', hyper: { ...config.hyper, lr: 0.5, steps: 999 } }));
+  for (const args of [['evaluate', '--job', 'j1'], ['export', '--job', 'j1', '--out', path.join(dir, 'x')]]) {
+    const run = await tmf([...args, '-C', dir, '-c', edited, '--json']);
+    assert.equal(run.code, 2, `${args[0]}: ${run.stdout}${run.stderr}`);
+    assert.equal(JSON.parse(run.stdout).code, 'JOB_INPUT_CHANGED');
+  }
+  // Dataset descriptors outside the digest (license) come from what the job recorded.
+  await fs.writeFile(edited, JSON.stringify({ ...config,
+    data: { ...config.data, datasets: config.data.datasets.map((d) => ({ ...d, license: 'CC-BY-4.0' })) } }));
+  const out = path.join(dir, 'bundle');
+  const exported = await tmf(['export', '-C', dir, '-c', edited, '--job', 'j1', '--out', out, '--json']);
+  assert.equal(exported.code, 0, exported.stdout + exported.stderr);
+  const manifest = JSON.parse(await fs.readFile(path.join(out, 'manifest.json'), 'utf8'));
+  assert.ok(manifest.lineage.data.datasets.every((d) => d.license === 'synthetic'));
+  assert.doesNotMatch(await fs.readFile(path.join(out, 'model-card.md'), 'utf8'), /CC-BY-4\.0/);
+});
+
+test('evaluate refuses a split file edited after training', async () => {
+  const dir = await tmpdir('split');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.hyper = { ...config.hyper, steps: 10 };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  assert.equal((await tmf(['train', '-C', dir, '--job', 's1', '--json'])).code, 0);
+  const holdout = path.join(dir, '.tmf-run', 's1', 'data', 'holdout.jsonl');
+  const lines = (await fs.readFile(holdout, 'utf8')).trim().split('\n');
+  await fs.writeFile(holdout, lines.slice(0, -3).join('\n') + '\n');
+  const evaluate = await tmf(['evaluate', '-C', dir, '--job', 's1', '--json']);
+  assert.equal(evaluate.code, 1, evaluate.stdout + evaluate.stderr);
+  assert.equal(JSON.parse(evaluate.stdout).code, 'SPLIT_CHANGED');
+  // Expected refusals are clean JSON with stable codes, not stack traces.
+  for (const [args, code] of [
+    [['evaluate', '--job', 'nope'], 'JOB_NOT_FOUND'],
+    [['export', '--job', 'nope', '--out', path.join(dir, 'o')], 'JOB_NOT_FOUND'],
+  ]) {
+    const run = await tmf([...args, '-C', dir, '--json']);
+    assert.equal(run.code, 1, run.stdout + run.stderr);
+    assert.equal(JSON.parse(run.stdout).code, code);
+    assert.doesNotMatch(run.stderr, /\n\s+at /);
+  }
+  await fs.writeFile(path.join(dir, 'report.json'), JSON.stringify({ format: 'tmf-eval-report-v1', reportDigest: 'x' }));
+  const bad = await tmf(['export', '-C', dir, '--job', 's1', '--report', 'report.json', '--out', path.join(dir, 'o'), '--json']);
+  assert.equal(JSON.parse(bad.stdout).code, 'REPORT_INVALID', bad.stdout + bad.stderr);
+});
+
+test('init with a config in a subdirectory, and data.config / hyper.lora validation', async () => {
+  const dir = await tmpdir('subconf');
+  assert.equal((await tmf(['init', '-C', dir, '-c', 'conf/tmf.config.json', '--count', '60'])).code, 0);
+  const doctor = await tmf(['doctor', '-C', dir, '-c', 'conf/tmf.config.json', '--json']);
+  assert.equal(doctor.code, 0, doctor.stdout + doctor.stderr);
+  const configFile = path.join(dir, 'conf', 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  for (const [patch, expected] of [
+    [{ data: { ...config.data, config: { spilt: {} } } }, /data\.config\.spilt/],
+    [{ data: { ...config.data, config: { pii: { policy: 'fail', blockSeverity: 'critcal' } } } }, /data\.config\.pii\.blockSeverity/],
+    [{ hyper: { ...config.hyper, lora: { rank: 0 } } }, /hyper\.lora\.rank/],
+    [{ hyper: { ...config.hyper, lora: { alpha: 'x' } } }, /hyper\.lora\.alpha/],
+    [{ hyper: { ...config.hyper, lora: { rnak: 8 } } }, /hyper\.lora\.rnak/],
+  ]) {
+    await fs.writeFile(configFile, JSON.stringify({ ...config, ...patch }));
+    const validate = await tmf(['config', 'validate', '-C', dir, '-c', 'conf/tmf.config.json']);
+    assert.notEqual(validate.code, 0, JSON.stringify(patch));
+    assert.match(validate.stdout + validate.stderr, expected, JSON.stringify(patch));
+  }  // Values the pipeline accepts stay valid: normalisation off, a numeric split seed, no record limit.
+  await fs.writeFile(configFile, JSON.stringify({ ...config,
+    data: { ...config.data, config: { clean: { normalizeUnicode: false }, split: { seed: 42 }, maxRecords: 0 } } }));
+  const accepted = await tmf(['config', 'validate', '-C', dir, '-c', 'conf/tmf.config.json']);
+  assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
+  await fs.writeFile(configFile, JSON.stringify({ ...config, data: { ...config.data, config: { split: { train: null } } } }));
+  assert.notEqual((await tmf(['config', 'validate', '-C', dir, '-c', 'conf/tmf.config.json'])).code, 0, 'null must not override a default');
+});

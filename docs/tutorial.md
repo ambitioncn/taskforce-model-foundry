@@ -74,9 +74,10 @@ tmf config validate
 
 Validation is exhaustive: you get one line per problem with the exact field
 path (`mode`, `data.datasets[1].path`, …) rather than one error at a
-time. The accepted `mode` values are constrained to what the selected
-backend actually supports (`lora`, `pretrain`, `full-finetune`), so an
-impossible run fails here instead of halfway through training.
+time. `mode` must be one of `lora`, `pretrain` or `full-finetune`; whether
+the selected backend supports that mode is checked by `tmf doctor`
+(`backend-supports-mode`) and again before training starts, so an impossible
+run fails before any training step instead of halfway through.
 
 ## 5. Train
 
@@ -124,8 +125,9 @@ Evaluation is deliberately a separate job from training: it loads the base and
 adapter checkpoints from disk, scores both on a holdout split that is asserted
 to be disjoint from training data, and only then decides whether an improvement
 may be claimed at all. `verdict.improvementClaimAllowed` is false unless the
-gates pass, and `assertDeliverable(report)` throws `EVAL_NOT_DELIVERABLE` on a
-failed gate, so a regression cannot be exported as a win.
+gates pass, and `evalJob.assertDeliverable(report)` throws `EVAL_NOT_DELIVERABLE`
+on a failed gate (the package-root `assertDeliverable` that export uses throws
+`EXPORT_BLOCKED`), so a regression cannot be exported as a win.
 
 The evaluation job is available programmatically as `evalJob.runEvaluationJob`
 (see `test/eval-job.test.mjs` for a complete worked example, including the
@@ -271,9 +273,9 @@ $ tmf export --job <jobId> --report .tmf-run/<jobId>/eval-report.json
 
 Both arguments matter. Reports live under `<runRoot>/<jobId>/`, and `runRoot`
 defaults to `.tmf-run` (`src/config.mjs`), not `runs/`. Pass `--job` as well:
-without it the job id falls back to the project directory name, and export
-fails with `no durable job state for "<dirname>"` before it ever reads your
-report. Note also that `tmf evaluate` exits 1 when the gates fail, yet it
+without it the job id falls back to `train-<project>` (the config's `project`),
+and export fails with `no durable job state for "train-<project>"` (`JOB_NOT_FOUND`)
+before it ever reads your report. Note also that `tmf evaluate` exits 1 when the gates fail, yet it
 still writes `eval-report.json` — a report on disk is evidence of a scored
 run, not proof that it passed.
 

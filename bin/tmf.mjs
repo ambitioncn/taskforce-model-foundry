@@ -148,7 +148,9 @@ async function cmdInit(opts, baseDir) {
   const corpus = await synthesize({ baseDir, outDir: dataDir, taskCount: opts.count ?? 160 });
   config.data.datasets = Object.entries(corpus.files ?? {}).map(([name, p]) => ({
     name,
-    path: path.relative(baseDir, p),
+    // Relative to the config file, which is how loadConfig resolves it
+    // (tmf init -c sub/tmf.config.json used to write paths relative to -C).
+    path: path.relative(path.dirname(file), p),
     format: 'jsonl',
     license: 'synthetic',
     source: 'tmf synth',
@@ -493,7 +495,10 @@ main(process.argv.slice(2)).then((code) => process.exit(code), (err) => {
   // exit code instead of a stack trace: reusing a job id or exporting into a
   // foreign directory is a usage problem (2); a job held by another runner is
   // an operational one (1).
-  const KNOWN = { JOB_EXISTS: 2, JOB_INPUT_CHANGED: 2, EXPORT_TARGET_NOT_EMPTY: 2, JOB_TERMINAL: 2, JOB_LOCKED: 1 };
+  const KNOWN = {
+    JOB_EXISTS: 2, JOB_INPUT_CHANGED: 2, EXPORT_TARGET_NOT_EMPTY: 2, JOB_TERMINAL: 2, REPORT_INVALID: 2,
+    JOB_LOCKED: 1, JOB_NOT_FOUND: 1, JOB_NOT_SUCCEEDED: 1, SPLIT_CHANGED: 1,
+  };
   if (Object.hasOwn(KNOWN, err?.code ?? '')) {
     if (process.argv.includes('--json')) console.log(JSON.stringify({ ok: false, code: err.code, message: err.message }));
     else console.error(err.message);

@@ -809,3 +809,18 @@ test('placeholder filtering matches whole words and long text does not overflow'
   const long = Array.from({ length: 300_000 }, (_, i) => String.fromCharCode(0x4e00 + (i * 7919) % 20000)).join('');
   assert.doesNotThrow(() => qualityReport(long));
 });
+
+test('ingest treats JSON null fields as absent, not as the string "null"', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tmf-null-'));
+  const file = path.join(dir, 'rows.jsonl');
+  await writeFile(file, [
+    { prompt: null, completion: null, text: 'a plain document about routing tickets' },
+    { prompt: 'Route: refund', completion: ' billing' },
+  ].map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const { records } = await ingestAll([{ name: 'rows', path: file, format: 'jsonl', license: 'synthetic' }], { baseDir: dir });
+  assert.equal(records.length, 2);
+  const doc = records.find((r) => r.text?.includes('plain document'));
+  assert.ok(doc, JSON.stringify(records));
+  assert.equal(doc.prompt ?? null, null);
+  assert.ok(!records.some((r) => r.prompt === 'null' || r.completion === 'null'));
+});

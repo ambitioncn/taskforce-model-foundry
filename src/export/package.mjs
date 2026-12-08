@@ -126,8 +126,8 @@ ${isSyntheticData(config)
       const name = typeof d === 'string' ? d : (d?.name ?? 'unnamed');
       return `\`${text(name)}\`${d?.license ? ` (license: ${text(d.license)})` : ''}${d?.classification ? `, ${text(d.classification)}` : ''}`;
     }).join('; ') || 'see the training config'}.`}
-See \`data-report.json\` for the record counts, dedupe and PII-scan results,
-and split digests.
+See \`data-report.json\` for the record counts and dedupe and PII-scan
+results; \`manifest.json\` records the split sizes the evaluation used.
 
 ## Limitations and intended use
 
@@ -364,6 +364,12 @@ export async function exportModel({
   // The bundle is built in a staging directory beside the target and moved
   // into place only when complete, so a blocked or failed export never leaves
   // a half-written bundle, and re-exporting never mixes old and new files.
+  // Dataset descriptors the job actually trained on (license, classification,
+  // source), recorded by its data step; older jobs fall back to the config.
+  const describedConfig = artifacts?.datasets
+    ? { ...config, data: { ...(config?.data ?? {}), datasets: artifacts.datasets } }
+    : config;
+
   const finalRoot = path.resolve(outDir);
   await assertReplaceableTarget(finalRoot);
   const staging = `${finalRoot}.partial-${process.pid}-${Date.now().toString(36)}`;
@@ -374,8 +380,25 @@ export async function exportModel({
     await rm(staging, { recursive: true, force: true });
     throw err;
   }
-  await rm(finalRoot, { recursive: true, force: true });
-  await rename(staging, finalRoot);
+  // Swap in the new bundle without a window where the previous one is already
+  // deleted: move it aside, rename, then drop it. If the rename fails (e.g. a
+  // concurrent export took the path), restore the previous bundle and clean
+  // up this staging directory instead of leaving both lost or stranded.
+  const previous = (await exists(finalRoot)) ? `${staging}.previous` : null;
+  if (previous) await rename(finalRoot, previous);
+  try {
+    await rename(staging, finalRoot);
+  } catch (err) {
+    if (previous) {
+      // Restore the previous bundle if the path is still free; if another
+      // export took it meanwhile, the previous bundle is superseded either way.
+      if (!(await exists(finalRoot))) await rename(previous, finalRoot).catch(() => {});
+      else await rm(previous, { recursive: true, force: true });
+    }
+    await rm(staging, { recursive: true, force: true });
+    throw err;
+  }
+  if (previous) await rm(previous, { recursive: true, force: true });
   return { ...built, outDir: finalRoot, manifestFile: path.join(finalRoot, 'manifest.json'),
     checksumsFile: path.join(finalRoot, 'checksums.txt') };
 
@@ -428,8 +451,8 @@ export async function exportModel({
       dataDir: artifacts.dataDir ?? null,
       reportFile: artifacts.dataReportFile ?? null,
       splits: evalReport.inputs?.splits ?? null,
-      datasets: config?.data?.datasets ?? null,
-      synthetic: isSyntheticData(config),
+      datasets: describedConfig?.data?.datasets ?? null,
+      synthetic: isSyntheticData(describedConfig),
     },
     parameters: {
       mode: config?.mode ?? null,
@@ -477,7 +500,7 @@ export async function exportModel({
     docs: ['model-card.md', 'inference.md'],
   };
 
-  const card = renderModelCard({ name, version, createdAt, report: evalReport, artifacts, config, files });
+  const card = renderModelCard({ name, version, createdAt, report: evalReport, artifacts, config: describedConfig, files });
   await writeFileAtomic(path.join(root, 'model-card.md'), card);
   const inference = renderInferenceDoc({ name, version, artifacts, config, report: evalReport });
   await writeFileAtomic(path.join(root, 'inference.md'), inference);

@@ -10,6 +10,9 @@ import path from 'node:path';
 import { readJson, exists } from './core/fsx.mjs';
 import { COMPARATORS } from './eval/gates.mjs';
 import { ALLOWED_CLASSIFICATIONS } from './data/provenance.mjs';
+import { DEFAULT_CLEAN_CONFIG, DEFAULT_QUALITY_CONFIG } from './data/clean.mjs';
+import { DEFAULT_DEDUPE_CONFIG } from './data/dedupe.mjs';
+import { DEFAULT_SPLIT_CONFIG } from './data/split.mjs';
 import { DATASET_FORMATS } from './data/ingest.mjs';
 
 export const CONFIG_FORMAT = 'tmf-config-v1';
@@ -263,7 +266,7 @@ function validateHyper(errors, at, raw) {
         errors.add(`${at}.${key}`, 'must be an object');
         continue;
       }
-      out[key] = value;
+      out[key] = validateLora(errors, `${at}.${key}`, value);
       continue;
     }
     if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
@@ -292,6 +295,78 @@ function validateHyper(errors, at, raw) {
 // The run budget handed to the backend: stop conditions for every backend,
 // plus hf-peft's checkpoint cadence and worker resource bounds (the only
 // config path for them in a training job).
+// LoRA options: a typo or a non-numeric rank/alpha used to pass and fail the
+// job at its train step (alpha "x" made a NaN scaling and "zero parameter
+// displacement"). Target names are backend-specific, so only their shape is
+// checked here.
+const LORA_KEYS = ['rank', 'alpha', 'dropout', 'targets'];
+
+function validateLora(errors, at, lora) {
+  for (const [key, value] of Object.entries(lora)) {
+    if (!LORA_KEYS.includes(key)) errors.add(`${at}.${key}`, `unknown LoRA key (allowed: ${LORA_KEYS.join(', ')})`);
+    else if (key === 'rank' && !(Number.isInteger(value) && value > 0)) errors.add(`${at}.rank`, 'must be a positive integer');
+    else if (key === 'alpha' && !(typeof value === 'number' && Number.isFinite(value) && value > 0)) errors.add(`${at}.alpha`, 'must be a finite number greater than 0');
+    else if (key === 'dropout' && !(typeof value === 'number' && value >= 0 && value < 1)) errors.add(`${at}.dropout`, 'must be a number in [0, 1)');
+    else if (key === 'targets' && !(Array.isArray(value) && value.length > 0 && value.every((t) => typeof t === 'string' && t.trim()))) {
+      errors.add(`${at}.targets`, 'must be a non-empty array of module names');
+    }
+  }
+  return lora;
+}
+
+// data.config tunes the data pipeline. Every key is checked against the
+// pipeline's own defaults, so a typo (spilt, pii.blockSeverity "critcal")
+// is a config error instead of a setting that is silently ignored.
+const DATA_SECTIONS = {
+  clean: DEFAULT_CLEAN_CONFIG,
+  quality: DEFAULT_QUALITY_CONFIG,
+  dedupe: DEFAULT_DEDUPE_CONFIG,
+  split: DEFAULT_SPLIT_CONFIG,
+  pii: { policy: 'redact', blockSeverity: 'critical' },
+};
+const PII_POLICIES = ['redact', 'drop', 'fail'];
+const PII_SEVERITIES = ['low', 'medium', 'high', 'critical'];
+
+function validateDataConfig(errors, raw) {
+  const config = requireObject(errors, 'data.config', raw, {});
+  const allowed = [...Object.keys(DATA_SECTIONS), 'allowedClassifications', 'failOnLeakage', 'maxRecords'];
+  for (const [key, value] of Object.entries(config)) {
+    const at = `data.config.${key}`;
+    if (!allowed.includes(key)) {
+      errors.add(at, `unknown data.config key (allowed: ${allowed.join(', ')})`);
+    } else if (DATA_SECTIONS[key]) {
+      if (!isPlainObject(value)) { errors.add(at, 'must be an object'); continue; }
+      for (const [sub, subValue] of Object.entries(value)) {
+        const defaults = DATA_SECTIONS[key];
+        if (!Object.hasOwn(defaults, sub)) {
+          errors.add(`${at}.${sub}`, `unknown key (allowed: ${Object.keys(defaults).join(', ')})`);
+          continue;
+        }
+        const expected = Array.isArray(defaults[sub]) ? 'array' : typeof defaults[sub];
+        const actual = Array.isArray(subValue) ? 'array' : typeof subValue;
+        // A few keys take more than their default's type: normalizeUnicode
+        // false turns normalisation off, and a split seed may be a number.
+        const alsoAllowed = { 'clean.normalizeUnicode': ['boolean'], 'split.seed': ['number'] }[`${key}.${sub}`] ?? [];
+        if (subValue === null || (actual !== expected && !alsoAllowed.includes(actual))) {
+          errors.add(`${at}.${sub}`, `must be ${expected === 'array' ? 'an array' : `a ${expected}`}`);
+        }
+      }
+      if (key === 'pii') {
+        if (value.policy !== undefined && !PII_POLICIES.includes(value.policy)) errors.add(`${at}.policy`, `must be one of ${PII_POLICIES.join(', ')}`);
+        if (value.blockSeverity !== undefined && !PII_SEVERITIES.includes(value.blockSeverity)) errors.add(`${at}.blockSeverity`, `must be one of ${PII_SEVERITIES.join(', ')}`);
+      }
+    } else if (key === 'allowedClassifications') {
+      if (!Array.isArray(value) || value.some((c) => !ALLOWED_CLASSIFICATIONS.includes(c))) errors.add(at, `must be an array of ${ALLOWED_CLASSIFICATIONS.join(', ')}`);
+    } else if (key === 'failOnLeakage' && typeof value !== 'boolean') {
+      errors.add(at, 'must be a boolean');
+    } else if (key === 'maxRecords' && value !== null && !(Number.isInteger(value) && value >= 0)) {
+      // 0 and null both mean "no limit", as in the pipeline.
+      errors.add(at, 'must be a non-negative integer (0 = no limit) or null');
+    }
+  }
+  return config;
+}
+
 const TRAIN_BUDGET_KEYS = ['maxSteps', 'maxSeconds', 'maxTokens', 'targetLoss',
   'checkpointEvery', 'maxMemoryMb', 'maxCpuSeconds', 'threads'];
 const TRAIN_BUDGET_INT_KEYS = ['maxSteps', 'maxTokens', 'checkpointEvery', 'maxMemoryMb', 'maxCpuSeconds', 'threads'];
@@ -443,7 +518,7 @@ export function validateConfig(raw, { baseDir = process.cwd() } = {}) {
     mode,
     seed: requireString(errors, 'seed', raw.seed, CONFIG_DEFAULTS.seed),
     model,
-    data: { datasets, config: requireObject(errors, 'data.config', dataRaw.config, {}) },
+    data: { datasets, config: validateDataConfig(errors, dataRaw.config) },
     hyper: validateHyper(errors, 'hyper', raw.hyper),
     budget: validateBudget(errors, 'budget', raw.budget),
     trainBudget: validateTrainBudget(errors, 'trainBudget', raw.trainBudget),

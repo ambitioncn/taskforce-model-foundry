@@ -3,7 +3,12 @@
 All notable changes to this project are recorded here. Releases before
 0.5.0 are described in their [GitHub releases](https://github.com/ambitioncn/taskforce-model-foundry/releases).
 
-## Unreleased
+## 0.6.0 - 2026-12-08
+
+Fixes from three further full reviews and two design changes: `tmf init`
+projects now reach an exported bundle with clearly marked demo gates, and the
+misleading `budget.maxSteps` is gone. Several checks are stricter, so read
+**Behaviour changes** before upgrading.
 
 ### Fixes
 
@@ -83,6 +88,12 @@ All notable changes to this project are recorded here. Releases before
 | Evaluating or exporting with a config edited since training exits 2 (`JOB_INPUT_CHANGED`) | Use the config the job trained with, or train a new `--job` id |
 | Campaign trials write their technical report to `<runRoot>/<jobId>/campaign-eval-report.json` (the trial's `reportFile`), not `eval-report.json` | Read the trial's `reportFile`. A quality trial interrupted under an older version adopts its earlier `eval-report.json` when that report carries the campaign's frozen gates |
 | hf-peft checkpoints without `tmf_tokens.json` (including ones written before that file existed) are no longer resumed | Nothing; the steps since the previous complete checkpoint are trained again |
+
+### Verification
+
+The full suite with the HF/PEFT Python stack installed passes on the release
+commit (422 tests, none skipped). CUDA and reduced precision remain
+unverified.
 
 ## 0.5.1 - 2026-12-07
 

@@ -6,6 +6,7 @@ import { splitRecords } from '../src/data/split.mjs';
 test('fixed assignments survive validation and drive the runtime split', () => {
   const c = exampleConfig();
   const fixed = { approved: 'train', dev: 'validation', blind: 'holdout' };
+  c.data.datasets = Object.keys(fixed).map((name) => ({ name, path: `${name}.jsonl`, format: 'jsonl', license: 'internal', source: 'test' }));
   c.data.config.split = { datasetAssignments: fixed, requireScorableHoldout: false };
   const r = validateConfig(c);
   assert.equal(r.ok, true, JSON.stringify(r.errors));
@@ -22,8 +23,8 @@ test('PEFT regex and module lists survive normalization unchanged', () => {
     assert.deepEqual(r.config.hyper.lora.targets, targets);
   }
 });
-test('invalid fixed assignments are rejected at the field path', () => {
-  for (const value of [null, [], 'train', { a: 'test' }, { a: null }]) {
+test('invalid or incomplete fixed assignments are rejected at the field path', () => {
+  for (const value of [null, [], 'train', {}, { a: 'test' }, { a: null }, { other: 'train' }, { tasks: 'train', other: 'validation' }]) {
     const c = exampleConfig(); c.data.config.split = { datasetAssignments: value };
     assert.ok(validateConfig(c).errors.some(e => e.at === 'data.config.split.datasetAssignments'));
   }

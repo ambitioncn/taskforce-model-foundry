@@ -327,7 +327,7 @@ const DATA_SECTIONS = {
 const PII_POLICIES = ['redact', 'drop', 'fail'];
 const PII_SEVERITIES = ['low', 'medium', 'high', 'critical'];
 
-function validateDataConfig(errors, raw) {
+function validateDataConfig(errors, raw, datasets = []) {
   const config = requireObject(errors, 'data.config', raw, {});
   const allowed = [...Object.keys(DATA_SECTIONS), 'allowedClassifications', 'failOnLeakage', 'maxRecords'];
   for (const [key, value] of Object.entries(config)) {
@@ -339,8 +339,15 @@ function validateDataConfig(errors, raw) {
       for (const [sub, subValue] of Object.entries(value)) {
         const defaults = DATA_SECTIONS[key];
         if (key === 'split' && sub === 'datasetAssignments') {
-          if (!isPlainObject(subValue) || Object.values(subValue).some((v) => !['train', 'validation', 'holdout'].includes(v))) {
-            errors.add(`${at}.${sub}`, 'must map dataset names to train, validation or holdout');
+          if (!isPlainObject(subValue) || Object.keys(subValue).length === 0 ||
+              Object.values(subValue).some((v) => !['train', 'validation', 'holdout'].includes(v))) {
+            errors.add(`${at}.${sub}`, 'must be a non-empty map of dataset names to train, validation or holdout');
+          } else if (datasets.length > 0) {
+            const actual = new Set(datasets.map((dataset) => dataset.name));
+            const assigned = new Set(Object.keys(subValue));
+            if (actual.size !== assigned.size || [...actual].some((name) => !assigned.has(name))) {
+              errors.add(`${at}.${sub}`, 'must assign each declared dataset exactly once, without unknown names');
+            }
           }
           continue;
         }
@@ -524,7 +531,7 @@ export function validateConfig(raw, { baseDir = process.cwd() } = {}) {
     mode,
     seed: requireString(errors, 'seed', raw.seed, CONFIG_DEFAULTS.seed),
     model,
-    data: { datasets, config: validateDataConfig(errors, dataRaw.config) },
+    data: { datasets, config: validateDataConfig(errors, dataRaw.config, datasets) },
     hyper: validateHyper(errors, 'hyper', raw.hyper),
     budget: validateBudget(errors, 'budget', raw.budget),
     trainBudget: validateTrainBudget(errors, 'trainBudget', raw.trainBudget),

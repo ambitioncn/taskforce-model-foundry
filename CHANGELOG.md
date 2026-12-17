@@ -3,6 +3,18 @@
 All notable changes to this project are recorded here. Releases before
 0.5.0 are described in their [GitHub releases](https://github.com/ambitioncn/taskforce-model-foundry/releases).
 
+## Unreleased
+
+### Fixes
+
+- Config validation accepts `data.config.split.datasetAssignments` again
+  (each declared dataset assigned exactly once to `train`, `validation` or
+  `holdout`) and a regex string for `hyper.lora.targets` on hf-peft; 0.6.0
+  rejected both although the runtime supports them.
+- builtin-js `hyper.lora.targets` are checked against its layer names
+  (`attn.q`, `attn.k`, `attn.v`, `attn.o`, `ffn.in`, `ffn.out`): a regex string
+  or an unknown name passed validation and failed only at the train step.
+
 ## 0.6.0 - 2026-12-08
 
 Fixes from three further full reviews and two design changes: `tmf init`

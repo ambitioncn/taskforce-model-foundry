@@ -253,7 +253,7 @@ const HYPER_NUMBER_KEYS = ['steps', 'lr', 'batchSize', 'beta1', 'beta2', 'eps', 
 const HYPER_OBJECT_KEYS = ['lora'];
 const HYPER_KEYS = [...HYPER_NUMBER_KEYS, ...HYPER_OBJECT_KEYS];
 
-function validateHyper(errors, at, raw) {
+function validateHyper(errors, at, raw, { backend = null } = {}) {
   const hyper = requireObject(errors, at, raw, {});
   const out = {};
   for (const [key, value] of Object.entries(hyper)) {
@@ -266,7 +266,7 @@ function validateHyper(errors, at, raw) {
         errors.add(`${at}.${key}`, 'must be an object');
         continue;
       }
-      out[key] = validateLora(errors, `${at}.${key}`, value);
+      out[key] = validateLora(errors, `${at}.${key}`, value, { backend });
       continue;
     }
     if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
@@ -301,7 +301,11 @@ function validateHyper(errors, at, raw) {
 // checked here.
 const LORA_KEYS = ['rank', 'alpha', 'dropout', 'targets'];
 
-function validateLora(errors, at, lora) {
+// The linear layers the builtin-js transformer can carry a LoRA adapter on
+// (TransformerBlock.linears() in src/model/transformer.mjs).
+export const BUILTIN_LORA_TARGETS = ['attn.q', 'attn.k', 'attn.v', 'attn.o', 'ffn.in', 'ffn.out'];
+
+function validateLora(errors, at, lora, { backend = null } = {}) {
   for (const [key, value] of Object.entries(lora)) {
     if (!LORA_KEYS.includes(key)) errors.add(`${at}.${key}`, `unknown LoRA key (allowed: ${LORA_KEYS.join(', ')})`);
     else if (key === 'rank' && !(Number.isInteger(value) && value > 0)) errors.add(`${at}.rank`, 'must be a positive integer');
@@ -309,6 +313,15 @@ function validateLora(errors, at, lora) {
     else if (key === 'dropout' && !(typeof value === 'number' && value >= 0 && value < 1)) errors.add(`${at}.dropout`, 'must be a number in [0, 1)');
     else if (key === 'targets' && !((typeof value === 'string' && value.trim()) || (Array.isArray(value) && value.length > 0 && value.every((t) => typeof t === 'string' && t.trim())))) {
       errors.add(`${at}.targets`, 'must be a non-empty regex string or array of module names');
+    } else if (key === 'targets' && backend === 'builtin-js') {
+      // builtin-js attaches adapters by exact layer name: a regex string was
+      // iterated character by character and failed only at the train step.
+      if (typeof value === 'string') {
+        errors.add(`${at}.targets`, `builtin-js needs an array of layer names (${BUILTIN_LORA_TARGETS.join(', ')}), not a regex string`);
+      } else {
+        const unknown = value.filter((t) => !BUILTIN_LORA_TARGETS.includes(t));
+        if (unknown.length) errors.add(`${at}.targets`, `unknown builtin-js LoRA target(s) ${unknown.join(', ')} (valid: ${BUILTIN_LORA_TARGETS.join(', ')})`);
+      }
     }
   }
   return lora;
@@ -532,7 +545,7 @@ export function validateConfig(raw, { baseDir = process.cwd() } = {}) {
     seed: requireString(errors, 'seed', raw.seed, CONFIG_DEFAULTS.seed),
     model,
     data: { datasets, config: validateDataConfig(errors, dataRaw.config, datasets) },
-    hyper: validateHyper(errors, 'hyper', raw.hyper),
+    hyper: validateHyper(errors, 'hyper', raw.hyper, { backend: raw.backend ?? CONFIG_DEFAULTS.backend }),
     budget: validateBudget(errors, 'budget', raw.budget),
     trainBudget: validateTrainBudget(errors, 'trainBudget', raw.trainBudget),
     eval: validateEval(errors, 'eval', raw.eval),

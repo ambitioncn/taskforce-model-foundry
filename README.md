@@ -144,15 +144,15 @@ predeclared domain-quality gates before export.
 `restartDurable: true` means isolated from a **Gateway process restart**, not
 survival of a host reboot or power loss. Token caps are checked before a batch
 trains, on both backends, and count only batches that actually trained:
-The learning-rate schedule (warmup, then cosine decay to `minLrRatio`) is
-sized from the step count, so builtin-js runs without one (`trainBudget.maxSteps:
-null`, stopping on `maxTokens` or `maxSeconds`) decay over the first epoch and
-then stay at the minimum rate, with no warmup; set a step count when the
-schedule matters.
 `trainBudget.maxTokens` stops the run gracefully (`stopReason: max_tokens`,
 adapter saved; a cap smaller than the first batch is an error, since no step
 could run), while the job's `budget.maxTokens` is a hard cap that fails the
 job (`budget_exceeded`) instead of training the batch that would cross it.
+The builtin-js learning-rate schedule (warmup, then cosine decay to
+`minLrRatio`) is sized from the step count. A run with no step count
+(`trainBudget.maxSteps: null` and no `hyper.steps`, stopping on `maxTokens` or
+`maxSeconds`) decays over its first epoch and then stays at the minimum rate,
+with no warmup; set a step count when the schedule matters.
 After a hard-killed attempt, tokens spent since the last durable training-step
 receipt cannot be reconstructed and must not be reported as a verified
 cumulative total. `hf-peft` takes its step count from `trainBudget.maxSteps`,

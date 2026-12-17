@@ -267,9 +267,11 @@ async function resolveArtifacts({ artifacts, config, jobId }) {
 }
 
 // Evaluation and export read the checkpoints and data report back from disk:
-// one edited after training (an adapter's weights scaled, a report rewritten)
-// would be evaluated and shipped under the original job's lineage. Each is
-// checked against the digest its step recorded (absent for older jobs).
+// one edited after training (a builtin-js adapter's weights scaled, a report
+// rewritten) would be evaluated and shipped under the original job's lineage.
+// Each is checked against the digest its step recorded (absent for older
+// jobs). An hf-peft checkpoint is a pointer file; its weight directory is
+// checked at export against the evaluated weightsDigest.
 async function assertArtifactsAsRecorded(artifacts) {
   const changed = (what, file) => {
     const err = new Error(`${what} ${file} changed after training (its digest differs from the one the job recorded)`);

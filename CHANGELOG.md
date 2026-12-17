@@ -25,11 +25,16 @@ All notable changes to this project are recorded here. Releases before
   `weights/tuned.json`; it loaded the untrained base checkpoint.
 - Evaluate and export refuse a checkpoint or data report changed after
   training (`CHECKPOINT_CHANGED`, exit 1): an edited adapter was evaluated and
-  exported under the original job's lineage.
+  exported under the original job's lineage. For hf-peft the recorded digest
+  covers the pointer file; its weight directory is checked at export
+  (`assertEvaluatedWeights`).
 - Ingest errors no longer copy the offending input into `data-report.json`
   (JSON parse errors quoted it, and the report ships in export bundles).
 - Exact match generates up to `model.maxSeqLen` tokens (was a fixed 48, so a
   longer completion could never match); `tmf evaluate --max-new-tokens` sets it.
+  hf-peft evaluation takes correspondingly longer with a large `maxSeqLen`
+  (raise `model.hf.evalMaxSeconds` or pass `--max-new-tokens`), and a campaign
+  resumed across the upgrade may rank trials evaluated with both lengths.
 - `hyper.weightDecay`, `clipNorm` and `warmupRatio` accept `0` (off).
 - `tmf export --report` refuses a report file that is not a JSON object
   instead of re-evaluating; an unsafe job id is a usage error

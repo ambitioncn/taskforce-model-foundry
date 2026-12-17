@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import backend from '../src/train/backends/hf-peft.mjs';
+import backend, { parseResult } from '../src/train/backends/hf-peft.mjs';
 
 const python = process.env.TMF_PYTHON || 'python3';
 const runnerDir = fileURLToPath(new URL('../src/train/backends/', import.meta.url));
@@ -54,4 +54,25 @@ print(json.dumps(cases))
   // mask hid the whole answer and supervised only EOS.
   assert.deepEqual(out.eight, { supervised: 'eight</s>', eos: true, promptIdsAsGenerated: true, maskedIsPrompt: true });
   assert.deepEqual(out[' eight'], { supervised: ' eight</s>', eos: true, promptIdsAsGenerated: true, maskedIsPrompt: true });
+});
+
+test('the runner emits strict JSON: non-finite values become null and are listed', () => {
+  // Pure json/math: runs in any Python 3.
+  const out = runPython(`r.emit({"op": "train", "metrics": {"finalLoss": float("nan"), "parameterL2Delta": float("inf"), "steps": 2},
+    "history": [{"step": 1, "loss": 1.5}, {"step": 2, "loss": float("-inf")}]})`);
+  const line = out.split('\n').find((l) => l.startsWith('__TMF_RESULT__'));
+  const payload = JSON.parse(line.slice('__TMF_RESULT__'.length));
+  assert.equal(payload.metrics.finalLoss, null);
+  assert.equal(payload.metrics.parameterL2Delta, null);
+  assert.equal(payload.history[1].loss, null);
+  assert.deepEqual(payload.nonFinite, ['metrics.finalLoss', 'metrics.parameterL2Delta', 'history[1].loss']);
+  assert.throws(() => parseResult({ stdout: out, stderr: '' }, 'train'),
+    (err) => err.code === 'BACKEND_NONFINITE' && /training diverged/.test(err.message));
+});
+
+test('an unparsable or missing hf-peft result line is a coded backend failure', () => {
+  for (const stdout of ['__TMF_RESULT__ {"loss": NaN}\n', '__TMF_RESULT__ [1]\n', 'noise only\n']) {
+    assert.throws(() => parseResult({ stdout, stderr: 'tail' }, 'evaluate'), (err) => err.code === 'BACKEND_BAD_RESULT', stdout);
+  }
+  assert.deepEqual(parseResult({ stdout: 'x\n__TMF_RESULT__ {"op": "evaluate", "loss": 1}\n' }, 'evaluate'), { op: 'evaluate', loss: 1 });
 });

@@ -557,3 +557,19 @@ test('hf-peft trains with every campaign hyperparameter and a fractional LoRA al
     'model.hf.maxGradNorm<-hyper.clipNorm', 'model.hf.warmupSteps<-hyper.warmupRatio']);
   assert.ok(trained.metrics.parameterL2Delta > 0, 'a 0.5 alpha still trains (int() made it 0)');
 });
+
+test('a diverged hf-peft run fails as BACKEND_NONFINITE, not as an unparsable result', { skip }, async () => {
+  const base = await backend.createModel({ modelId, outDir: runDir });
+  const outDir = await freshDir('diverged');
+  // An absurd learning rate (clipping off) drives the weights non-finite; the
+  // worker's NaN/Infinity used to be printed as invalid JSON.
+  await assert.rejects(() => backend.train({
+    handle: base, mode: 'lora', examplesFile, outDir,
+    hyper: { ...tokenHyper, lr: 1e30, clipNorm: 1e30 }, budget: { ...tokenBudget, maxSteps: 2 },
+  }), (err) => {
+    assert.equal(err.code, 'BACKEND_NONFINITE', err.message);
+    assert.match(err.message, /training diverged/);
+    assert.ok(err.attemptId && err.progressFile, 'the job can still charge the attempt');
+    return true;
+  });
+});

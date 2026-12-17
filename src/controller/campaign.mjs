@@ -18,6 +18,10 @@ export const CAMPAIGN_FORMAT = 'tmf-campaign-v1';
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const RANK_DIRECTIONS = new Set(['min', 'max']);
 export const CAMPAIGN_REPORT_FILE = 'campaign-eval-report.json';
+// Training failures that are a property of the candidate (its hyperparameters
+// diverged), recorded as a `trial_failed` outcome; every other error is
+// operational and stops the campaign (it stays resumable or failed).
+const TRIAL_FAILURE_CODES = new Set(['BACKEND_NONFINITE']);
 
 function exactKeys(value, allowed, where) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${where} must be an object`);
@@ -276,8 +280,10 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
     // A candidate that exceeds its *own* job budget is that trial's outcome,
     // not the campaign's: it is recorded (spend charged) and the campaign goes
     // on to the next candidate instead of ending as budget_exceeded.
-    const trialBudgetExceeded = (reason) => ({ id: candidate.id, jobId: candidate.jobId, configFile,
-      state: 'trial_budget_exceeded', reason,
+    // Likewise a trial whose training diverged (non-finite loss or weights,
+    // BACKEND_NONFINITE) is a failed trial, not a broken campaign.
+    const trialOutcome = (state, reason) => ({ id: candidate.id, jobId: candidate.jobId, configFile,
+      state, reason,
       externalQualityRequired: candidate.externalQualityRequired,
       proposal: candidate.parameters ? { strategy: plan.proposal.strategy, parameters: candidate.parameters,
         parentId: candidate.parentId } : null,
@@ -287,11 +293,16 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
       trainResult = await train({ config: frozenConfig, configFile, baseDir: loaded.baseDir,
         jobId: candidate.jobId, signal, resume: true, resumeCancelled });
     } catch (err) {
-      if (err?.code === 'JOB_BUDGET_EXCEEDED') return trialBudgetExceeded(err.message);
+      if (err?.code === 'JOB_BUDGET_EXCEEDED') return trialOutcome('trial_budget_exceeded', err.message);
+      if (TRIAL_FAILURE_CODES.has(err?.code)) return trialOutcome('trial_failed', `${err.code}: ${err.message}`);
       throw err;
     }
-    // On replay a budget-exceeded job is returned (not thrown) with its state.
-    if (trainResult.job.state === 'budget_exceeded') return trialBudgetExceeded(trainResult.job.error?.message ?? 'job budget exceeded');
+    // On replay a budget-exceeded or diverged job is returned (not thrown)
+    // with its state.
+    if (trainResult.job.state === 'budget_exceeded') return trialOutcome('trial_budget_exceeded', trainResult.job.error?.message ?? 'job budget exceeded');
+    if (trainResult.job.state === 'failed' && TRIAL_FAILURE_CODES.has(trainResult.job.error?.code)) {
+      return trialOutcome('trial_failed', `${trainResult.job.error.code}: ${trainResult.job.error.message}`);
+    }
     if (trainResult.job.state !== 'succeeded') throw new Error(`${candidate.id}: training did not succeed`);
     // The campaign's own report file, never the canonical eval-report.json:
     // an operator's `tmf evaluate` (for example with a gates override) writes

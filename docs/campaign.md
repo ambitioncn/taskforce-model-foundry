@@ -45,7 +45,13 @@ will actually train (`trainBudget.maxSteps` when set, otherwise `hyper.steps`);
 an unbounded or implicit default step count is refused. A candidate that
 exceeds its own job budget (`budget.maxTokens`, `maxWallClockMs`) is recorded as
 `trial_budget_exceeded` with its steps charged, and the campaign continues with
-the next candidate; only the campaign's own limits end the campaign. The UTC deadline prevents starting another candidate after it;
+the next candidate; only the campaign's own limits end the campaign. A
+candidate whose training diverges (a non-finite loss or parameter
+displacement, `BACKEND_NONFINITE`, for example from too high a learning rate)
+is recorded as `trial_failed` with its reason and its steps charged, and the
+campaign likewise continues. Any other training or evaluation error is
+operational: the campaign stops as `failed` (or stays resumable when the
+trial's job is locked by another runner). The UTC deadline prevents starting another candidate after it;
 active training/evaluation is not forcibly killed by that deadline, so each
 candidate must also set its own resource/time budgets. A candidate whose
 training already finished before an interruption is still evaluated and

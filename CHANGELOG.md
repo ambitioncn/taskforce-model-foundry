@@ -62,6 +62,14 @@ All notable changes to this project are recorded here. Releases before
   EOS was trained. When the two encodings disagree at the boundary the
   completion is now encoded on its own after the prompt's ids (the ids
   generation feeds), for training and loss evaluation alike.
+- A diverged training run (non-finite loss or parameter displacement) fails
+  with `BACKEND_NONFINITE` ("training diverged") on both backends. The hf-peft
+  worker printed `NaN`/`Infinity`, which is not JSON, so the result line threw
+  an uncoded `SyntaxError`; it now prints strict JSON (non-finite values as
+  `null`, listed in `nonFinite`), and an unparsable or missing result line is
+  `BACKEND_BAD_RESULT`. builtin-js reported such a run as "zero parameter
+  displacement". A campaign records a diverged candidate as `trial_failed`
+  (steps charged) and continues with the next one instead of failing.
 
 ### Behaviour changes
 
@@ -71,6 +79,7 @@ All notable changes to this project are recorded here. Releases before
 | Exact match generates up to `model.maxSeqLen` tokens by default | Pass `--max-new-tokens` (or `maxNewTokens`) to keep a shorter length |
 | Evaluate and export refuse checkpoints or data reports changed after training (`CHECKPOINT_CHANGED`) | Evaluate the files the job produced, or train a new `--job` id |
 | hf-peft: a prompt+completion record whose prompt ends in whitespace now trains (and is scored) on its whole completion; before, the first completion token was masked, often leaving only EOS supervised. Training on such data changes results, and a resumed job whose examples are affected trains differently from its earlier checkpoints | Retrain affected jobs under a new `--job` id to compare; holdout loss of such records is now measured over the whole completion and is not comparable with earlier reports |
+| A campaign candidate whose training diverges is recorded as `trial_failed` (with `reason`, steps charged) and the campaign continues; before, the whole campaign failed | Treat `trial_failed` like `technical_failed` when reading campaign results; lower the candidate's learning rate |
 
 ## 0.6.0 - 2026-12-08
 

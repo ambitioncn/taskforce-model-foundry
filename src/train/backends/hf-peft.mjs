@@ -147,14 +147,43 @@ function unavailable(method, probe) {
   return err;
 }
 
-function parseResult(result, op) {
-  const line = result.stdout.split('\n').reverse().find((l) => l.startsWith(RESULT_PREFIX));
+// Reads the worker's single result line. Every failure is coded: an uncoded
+// SyntaxError reached callers as an operational crash (a campaign then failed
+// as a whole instead of recording the trial).
+export function parseResult(result, op) {
+  const line = String(result.stdout ?? '').split('\n').reverse().find((l) => l.startsWith(RESULT_PREFIX));
+  const tail = (result.stderr || '').trim().slice(-400);
   if (!line) {
-    throw new Error(
-      `hf-peft ${op} produced no result line; last stderr: ${(result.stderr || '').trim().slice(-400)}`,
-    );
+    const err = new Error(`hf-peft ${op} produced no result line; last stderr: ${tail}`);
+    err.code = 'BACKEND_BAD_RESULT';
+    throw err;
   }
-  return JSON.parse(line.slice(RESULT_PREFIX.length).trim());
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(RESULT_PREFIX.length).trim());
+  } catch (cause) {
+    const err = new Error(`hf-peft ${op} printed an unparsable result line (${cause.message}); last stderr: ${tail}`);
+    err.code = 'BACKEND_BAD_RESULT';
+    throw err;
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    const err = new Error(`hf-peft ${op} printed a result that is not a JSON object`);
+    err.code = 'BACKEND_BAD_RESULT';
+    throw err;
+  }
+  // The worker reports NaN/Infinity as null plus their paths (strict JSON).
+  // A non-finite loss or parameter displacement means training diverged:
+  // the result is not a model, and the caller gets a coded failure it can
+  // record as that run's outcome.
+  if (Array.isArray(payload.nonFinite) && payload.nonFinite.length > 0) {
+    const what = op === 'train' ? 'training diverged' : `${op} produced non-finite values`;
+    const err = new Error(`hf-peft ${what} (non-finite ${payload.nonFinite.slice(0, 5).join(', ')}`
+      + `${payload.nonFinite.length > 5 ? ', ...' : ''}); lower the learning rate or check the data`);
+    err.code = 'BACKEND_NONFINITE';
+    err.nonFinite = payload.nonFinite;
+    throw err;
+  }
+  return payload;
 }
 
 // hf-peft trains this many steps when neither trainBudget.maxSteps nor

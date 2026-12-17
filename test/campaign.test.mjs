@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { synthesize } from '../src/api.mjs';
+import { synthesize, train } from '../src/api.mjs';
 import { loadCampaign, runCampaign, campaignStatus } from '../src/controller/campaign.mjs';
 
 async function fixture(t, { candidateCount = 2, budgetSteps = 8 } = {}) {
@@ -293,6 +293,40 @@ test('a candidate exceeding its own job budget is a trial outcome; the campaign 
   assert.equal(run.result.selected.id, 'c1');
   const replay = await runCampaign({ planFile });
   assert.deepEqual(replay.result, run.result);
+});
+
+test('a candidate whose training diverges is a failed trial; it is charged and the campaign continues', async (t) => {
+  const { dir, planFile } = await fixture(t);
+  const first = path.join(dir, 'candidate-0.json');
+  const config = JSON.parse(await fs.readFile(first));
+  config.hyper.lr = 1e30; // c0's loss becomes non-finite
+  await fs.writeFile(first, JSON.stringify(config));
+  const run = await runCampaign({ planFile });
+  assert.equal(run.state, 'succeeded', 'the campaign itself does not fail');
+  assert.equal(run.result.trials[0].state, 'trial_failed');
+  assert.match(run.result.trials[0].reason, /BACKEND_NONFINITE: training diverged/);
+  assert.equal(run.result.trials[0].stepsCharged, 2);
+  assert.equal(run.result.trials[1].state, 'technical_passed', 'the next candidate still runs');
+  assert.equal(run.result.selected.id, 'c1');
+  assert.equal(run.result.stepsCharged, 4);
+  const replay = await runCampaign({ planFile });
+  assert.deepEqual(replay.result, run.result);
+});
+
+test('a diverged training job found on resume is recorded as a failed trial', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const configFile = path.join(dir, 'candidate-0.json');
+  const config = JSON.parse(await fs.readFile(configFile));
+  config.hyper.lr = 1e30;
+  await fs.writeFile(configFile, JSON.stringify(config));
+  // The trial's job failed in an attempt interrupted before the campaign
+  // recorded it: the resumed campaign gets the failed job back, not a throw.
+  await assert.rejects(() => train({ configFile, baseDir: dir, jobId: 'fixture--c0' }), (err) => err.code === 'BACKEND_NONFINITE');
+  const run = await runCampaign({ planFile });
+  assert.equal(run.state, 'succeeded');
+  assert.equal(run.result.trials[0].state, 'trial_failed');
+  assert.equal(run.result.trials[0].stepsCharged, 2);
+  assert.equal(run.result.status, 'no_candidate_passed');
 });
 
 test('a trial whose job is locked by another runner leaves the campaign resumable, not failed', async (t) => {

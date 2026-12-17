@@ -71,6 +71,12 @@ function resolveBudget(budget = {}, { hyper = {} } = {}) {
   return resolved;
 }
 
+function nonFiniteError(what) {
+  const err = new Error(`training diverged: non-finite ${what}; lower the learning rate or check the data`);
+  err.code = 'BACKEND_NONFINITE';
+  return err;
+}
+
 const backend = {
   id: 'builtin-js',
 
@@ -270,6 +276,10 @@ const backend = {
         lastLoss = batchLoss / batch.length;
         tokensSeen += batchTokens;
         step += 1;
+        // A non-finite loss (or, below, displacement) is a diverged run, not a
+        // model: fail with a code callers can record as this run's outcome
+        // instead of reporting null metrics that later read as "no change".
+        if (!Number.isFinite(lastLoss)) throw nonFiniteError(`loss at step ${step}`);
 
         const entry = {
           step,
@@ -308,6 +318,7 @@ const backend = {
 
     const after = snapshotParams(params);
     const delta = l2Delta(before, after);
+    if (!Number.isFinite(delta)) throw nonFiniteError('parameter displacement');
     const metrics = {
       mode,
       steps: step - startStep,

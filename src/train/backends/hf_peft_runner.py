@@ -27,8 +27,28 @@ import time
 RESULT_PREFIX = "__TMF_RESULT__"
 
 
+def finite_json(value, where, found):
+    """Replace NaN/Infinity by None, recording where each one was."""
+    if isinstance(value, float) and not math.isfinite(value):
+        found.append(where or "$")
+        return None
+    if isinstance(value, dict):
+        return {k: finite_json(v, f"{where}.{k}" if where else str(k), found) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [finite_json(v, f"{where}[{i}]", found) for i, v in enumerate(value)]
+    return value
+
+
 def emit(payload):
-    sys.stdout.write(RESULT_PREFIX + " " + json.dumps(payload) + "\n")
+    # json.dumps writes NaN/Infinity by default, which is not JSON: Node's
+    # JSON.parse rejected the whole result line. A diverged run is reported
+    # in strict JSON instead, its non-finite values as null and their paths in
+    # "nonFinite", which the Node side turns into BACKEND_NONFINITE.
+    found = []
+    clean = finite_json(payload, "", found)
+    if found:
+        clean["nonFinite"] = found
+    sys.stdout.write(RESULT_PREFIX + " " + json.dumps(clean, allow_nan=False) + "\n")
     sys.stdout.flush()
 
 

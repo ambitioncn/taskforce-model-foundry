@@ -123,8 +123,11 @@ keeps the worker outside the calling CLI or Gateway process; a direct detached
 fallback is reported as `restartDurable: false`. `TMF_BACKGROUND_LAUNCHER`
 selects `systemd` (fail if it cannot start) or `direct`. A systemd unit does
 not inherit the caller's environment: only `TMF_DEVICE`, `TMF_PYTHON`,
-`TMF_HF_MAX_MEMORY_MB` and `TMF_CUDA_MEMORY_FRACTION` are passed to it, and
-`TMF_BACKGROUND_MEMORY_SWAP_MAX` (a systemd size such as `0`, `512M` or `2G`)
+`TMF_HF_MAX_MEMORY_MB`, `TMF_CUDA_MEMORY_FRACTION` and the Hugging Face cache
+location (`HF_HOME`, `HF_HUB_CACHE`, `TRANSFORMERS_CACHE`, `HF_HUB_OFFLINE`,
+`TRANSFORMERS_OFFLINE`; never tokens) are passed to it. A relative
+`TMF_PYTHON` path is resolved against the caller's directory, since the unit
+starts in the home directory. `TMF_BACKGROUND_MEMORY_SWAP_MAX` (a systemd size such as `0`, `512M` or `2G`)
 sets the unit's `MemorySwapMax`. The direct fallback inherits the full
 environment and ignores the swap cap; an invalid cap fails the start. HF evaluation scores holdout,
 generates predictions and scores validation in one model load per side.

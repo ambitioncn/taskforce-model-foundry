@@ -106,6 +106,20 @@ async function unitRunning(unit) {
   return ['active', 'activating', 'reloading'].includes(props.ActiveState) || Boolean(props.Job);
 }
 
+// Variables that only say where Hugging Face finds models offline or in a
+// custom cache (never credentials such as HF_TOKEN).
+const HF_CACHE_SELECTORS = ['HF_HOME', 'HF_HUB_CACHE', 'TRANSFORMERS_CACHE', 'HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE'];
+
+/**
+ * The Python a background worker runs. A systemd unit starts in the user's
+ * home directory, not the caller's, so a relative path (one with a directory
+ * separator) is made absolute against the caller's cwd; a bare command name
+ * is left to PATH lookup.
+ */
+export function workerPythonBin(value = process.env.TMF_PYTHON ?? 'python3') {
+  return /[\\/]/.test(value) ? path.resolve(process.cwd(), value) : value;
+}
+
 /**
  * Start a detached worker. A rejection means no worker is running for this
  * launch, so callers may discard the attempt they prepared for it.
@@ -121,11 +135,12 @@ export async function launchBackgroundWorker(workerPath, requestFile, statusFile
   if (launcher !== 'direct' && process.platform === 'linux') {
     try {
       // Transient user units do not inherit the initiating process environment.
-      // Propagate only the explicit runtime selectors needed by HF/PEFT; do not
-      // copy arbitrary environment variables (which may include credentials).
-      const selectors = ['TMF_DEVICE', 'TMF_PYTHON', 'TMF_HF_MAX_MEMORY_MB', 'TMF_CUDA_MEMORY_FRACTION'];
+      // Propagate only the explicit runtime selectors needed by HF/PEFT and
+      // the HF cache location; do not copy arbitrary environment variables
+      // (which may include credentials).
+      const selectors = ['TMF_DEVICE', 'TMF_PYTHON', 'TMF_HF_MAX_MEMORY_MB', 'TMF_CUDA_MEMORY_FRACTION', ...HF_CACHE_SELECTORS];
       const envArgs = selectors.filter((key) => process.env[key] !== undefined)
-        .map((key) => `--setenv=${key}=${process.env[key]}`);
+        .map((key) => `--setenv=${key}=${key === 'TMF_PYTHON' ? workerPythonBin(process.env[key]) : process.env[key]}`);
       await execFileAsync('systemd-run', ['--user', '--collect', '--unit=' + unit,
         ...(swapMax ? [`--property=MemorySwapMax=${swapMax}`] : []), ...envArgs,
         process.execPath, workerPath, requestFile, statusFile], { timeout: 10000 });
@@ -182,7 +197,10 @@ export async function startBackgroundEvaluation({ baseDir, configFile, jobId, ga
     return backgroundEvaluationStatus({ baseDir, configFile: file, jobId, requestId });
   }
   const requestFile = path.join(attemptDir, 'request.json');
-  await writeJson(requestFile, { ...request, requestId, attempt, stageReportFile: path.join(attemptDir, 'report.json') });
+  // The request id keeps TMF_PYTHON as written (an existing request keeps its
+  // identity); the worker gets it resolved against this process's cwd.
+  await writeJson(requestFile, { ...request, pythonBin: workerPythonBin(request.pythonBin), requestId, attempt,
+    stageReportFile: path.join(attemptDir, 'report.json') });
   const status = { requestId, jobId, state: 'queued', attempt, reportFile: output, createdAt: new Date().toISOString(), device };
   await writeJson(loc.statusFile, status);
   try {

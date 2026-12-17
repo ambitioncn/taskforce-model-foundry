@@ -6,7 +6,7 @@ import { loadConfig } from '../config.mjs';
 import { ensureDir, exists, readJsonIfExists, writeJson } from '../core/fsx.mjs';
 import { sha256File, sha256Json } from '../core/hash.mjs';
 import { status as trainingStatus } from '../api.mjs';
-import { launchBackgroundWorker, requireJobId, reconcileQueued } from './async-evaluate.mjs';
+import { launchBackgroundWorker, requireJobId, reconcileQueued, workerPythonBin } from './async-evaluate.mjs';
 
 const workerFile = fileURLToPath(new URL('./async-train-worker.mjs', import.meta.url));
 
@@ -101,7 +101,9 @@ export async function startBackgroundTraining({
     return backgroundTrainingStatus({ baseDir, configFile: file, jobId, requestId });
   }
   const requestFile = path.join(attemptDir, 'request.json');
-  await writeJson(requestFile, { ...request, requestId, attempt });
+  // The request id keeps TMF_PYTHON as written (an existing job keeps its
+  // binding); the worker gets it resolved against this process's cwd.
+  await writeJson(requestFile, { ...request, pythonBin: workerPythonBin(request.pythonBin), requestId, attempt });
   const status = {
     requestId, jobId, state: 'queued', attempt, createdAt: new Date().toISOString(), device,
     logFile: path.join(attemptDir, 'worker.log'),

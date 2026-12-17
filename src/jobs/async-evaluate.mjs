@@ -166,7 +166,7 @@ export async function launchBackgroundWorker(workerPath, requestFile, statusFile
   }
 }
 
-export async function startBackgroundEvaluation({ baseDir, configFile, jobId, gates = null, reportFile = null, maxNewTokens = 48, retry = false }) {
+export async function startBackgroundEvaluation({ baseDir, configFile, jobId, gates = null, reportFile = null, maxNewTokens = null, retry = false }) {
   requireJobId(jobId);
   const { file, config } = await loadConfig({ file: configFile, baseDir });
   const output = path.resolve(config.baseDir, reportFile ?? path.join(config.runRootAbsolute, jobId, 'eval-report.json'));

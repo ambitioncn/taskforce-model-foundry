@@ -53,7 +53,7 @@ async function withStartLock(loc, fn) {
 }
 
 // The device and interpreter the campaign's trials train with, as written
-// in the starting shell (TMF_DEVICE, TMF_PYTHON). Background train/evaluate
+// in the starting shell (TMF_DEVICE, TMF_PYTHON resolved). Background train/evaluate
 // requests bind them in their request identity; a campaign records them in
 // its launch record and every restart must match, or a campaign started on
 // cuda and resumed from a shell without TMF_DEVICE would train the remaining
@@ -61,7 +61,9 @@ async function withStartLock(loc, fn) {
 function campaignRuntime() {
   const device = process.env.TMF_DEVICE ?? 'cpu';
   if (!['cpu', 'cuda'].includes(device)) throw new Error('unsupported TMF_DEVICE=' + device);
-  return { device, pythonBin: process.env.TMF_PYTHON ?? 'python3' };
+  // Compared resolved: the same relative TMF_PYTHON from another directory is
+  // another interpreter, and an equivalent spelling is the same one.
+  return { device, pythonBin: workerPythonBin(process.env.TMF_PYTHON ?? 'python3') };
 }
 
 function assertSameRuntime(previous, runtime, campaignId) {
@@ -114,10 +116,10 @@ export async function startCampaign({ planFile, resumeCancelled = false } = {}) 
     await mkdir(attemptDir);
     const requestFile = path.join(attemptDir, 'request.json');
     const statusFile = path.join(attemptDir, 'worker-result.json');
-    // The worker runs with the recorded runtime, TMF_PYTHON resolved against
-    // this directory (a worker does not run here).
+    // The worker runs with the recorded runtime (TMF_PYTHON already resolved
+    // against this directory; a worker does not run here).
     await writeJson(requestFile, { planFile: loaded.file, inputDigest, attempt, resumeCancelled,
-      device: runtime.device, pythonBin: workerPythonBin(runtime.pythonBin) });
+      device: runtime.device, pythonBin: runtime.pythonBin });
     const requestId = inputDigest.slice(0, 24);
     let launch;
     try {

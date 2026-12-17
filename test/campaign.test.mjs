@@ -261,6 +261,14 @@ test('a background campaign restart must use the device and interpreter it was s
     && /started with TMF_DEVICE=cuda, TMF_PYTHON=\/opt\/venv\/bin\/python, not TMF_DEVICE=cpu, TMF_PYTHON=python3/.test(err.message));
   process.env.TMF_DEVICE = 'cuda';
   await assert.rejects(startCampaign({ planFile }), /started with TMF_PYTHON=\/opt\/venv\/bin\/python, not TMF_PYTHON=python3/);
+  // TMF_PYTHON is compared resolved: the same relative spelling from another
+  // directory is a different interpreter.
+  await fs.writeFile(launchFile, JSON.stringify({ ...launch, runtime: { device: 'cuda', pythonBin: 'venv/bin/python' } }));
+  process.env.TMF_PYTHON = 'venv/bin/python';
+  await assert.rejects(startCampaign({ planFile }), (err) => err.code === 'JOB_INPUT_CHANGED'
+    && err.message.includes(`not TMF_PYTHON=${path.resolve('venv/bin/python')}`));
+  delete process.env.TMF_PYTHON;
+  await fs.writeFile(launchFile, JSON.stringify(launch));
   await assert.rejects(fs.stat(path.join(campaignDir, 'controller-attempt-2')), /ENOENT/, 'a refused restart starts nothing');
   // A launch record from before runtimes were recorded stays resumable, and
   // the restart is pinned from then on.

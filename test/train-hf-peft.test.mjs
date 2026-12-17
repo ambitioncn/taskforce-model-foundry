@@ -371,6 +371,13 @@ test('the hf-peft run binding ignores stop conditions so a tightened resume keep
   assert.notEqual(await runBinding(spec({}, { lr: 0.002 })), base);
   fs.writeFileSync(examplesFile, '{"prompt":"a","completion":"c"}\n');
   assert.notEqual(await runBinding(spec({})), base, 'different data is a different run');
+  // A checkpoint written before the label-masking change carries the old
+  // binding, so it is moved aside rather than continued with the new masking.
+  const { sha256Json } = await import('../src/core/hash.mjs');
+  const { outDir, resumeFrom, examplesFile: _e, op, budget: { maxTokens, hardMaxTokens, maxSeconds, checkpointEvery, ...trajectory }, ...shape } = spec({});
+  const before = sha256Json({ format: 'tmf-hf-run-binding-v1', ...shape, budget: trajectory,
+    examplesSha256: crypto.createHash('sha256').update(fs.readFileSync(examplesFile)).digest('hex') });
+  assert.notEqual(await runBinding(spec({})), before, 'the label encoding is part of the run binding');
 });
 
 // ---- Round-2 review: resume accounting, finished reruns, wall clock ------

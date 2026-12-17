@@ -289,7 +289,10 @@ export async function runBinding(spec) {
     budget = {}, ...shape
   } = spec;
   const { maxTokens, hardMaxTokens, maxSeconds, hardMaxSeconds, hardDeadlineAt, checkpointEvery, ...trajectory } = budget;
-  return sha256Json({ format: 'tmf-hf-run-binding-v1', ...shape, budget: trajectory, examplesSha256: await sha256File(examplesFile) });
+  // labelEncoding: the runner's prompt/completion label masking. v2 supervises
+  // the whole completion when the prompt ends in whitespace; a checkpoint
+  // trained with the old masking is moved aside, not continued.
+  return sha256Json({ format: 'tmf-hf-run-binding-v1', labelEncoding: 2, ...shape, budget: trajectory, examplesSha256: await sha256File(examplesFile) });
 }
 
 function jsonObjectReadable(file) {

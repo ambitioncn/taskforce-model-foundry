@@ -5,6 +5,7 @@ import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { open, mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../config.mjs';
 import { ensureDir, exists, readJsonIfExists, writeJson } from '../core/fsx.mjs';
@@ -134,10 +135,20 @@ export function workerSelectorEnv(env = process.env) {
     const value = env[key];
     if (value === undefined) continue;
     if (key === 'TMF_PYTHON') out[key] = workerPythonBin(value);
-    else if (HF_PATH_SELECTORS.has(key) && value !== '') out[key] = path.resolve(process.cwd(), value);
+    else if (HF_PATH_SELECTORS.has(key) && value !== '') out[key] = absoluteHfPath(value);
     else out[key] = value;
   }
   return out;
+}
+
+// huggingface_hub expands `~` and `$VAR` in these itself; expand `~` here
+// and leave a value with a variable to it, so neither is turned into a path
+// under the caller's directory.
+function absoluteHfPath(value) {
+  if (value.includes('$')) return value;
+  if (value === '~' || value.startsWith('~/')) return path.join(os.homedir(), value.slice(1));
+  if (value.startsWith('~')) return value;
+  return path.resolve(process.cwd(), value);
 }
 
 /**

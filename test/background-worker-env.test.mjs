@@ -178,6 +178,15 @@ test('both launchers give a worker absolute HF cache paths and the caller\'s CUD
   for (const [key, value] of Object.entries(expected)) assert.equal(seen[key], value, key);
 });
 
+test('HF cache paths with ~ or a variable are not turned into paths under the caller\'s directory', async () => {
+  const { workerSelectorEnv } = await import('../src/jobs/async-evaluate.mjs');
+  const { homedir } = await import('node:os');
+  const env = workerSelectorEnv({ HF_HOME: '~/hfcache', HF_HUB_CACHE: '$HOME/hub', TRANSFORMERS_CACHE: 'rel/tf' });
+  assert.equal(env.HF_HOME, join(homedir(), 'hfcache'));
+  assert.equal(env.HF_HUB_CACHE, '$HOME/hub', 'huggingface_hub expands variables itself');
+  assert.equal(env.TRANSFORMERS_CACHE, resolve('rel/tf'));
+});
+
 test('an unsafe background job id is a usage error (exit 2, no stack trace)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tmf-bg-jobid-'));
   const cli = resolve('bin/tmf.mjs');

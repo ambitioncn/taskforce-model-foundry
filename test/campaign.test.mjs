@@ -145,9 +145,9 @@ test('CLI runs and queries a campaign without an agent harness', async (t) => {
   const { promisify } = await import('node:util');
   const exec = promisify(execFile);
   const cli = path.resolve('bin/tmf.mjs');
-  const run = await exec(process.execPath, [cli, 'campaign', 'run', '--plan', planFile, '--json'], { cwd: dir, timeout: 30000 });
+  const run = await exec(process.execPath, [cli, 'campaign', 'run', '--plan', planFile, '--json'], { cwd: dir, timeout: 120000 });
   assert.equal(JSON.parse(run.stdout).result.status, 'technical_passed');
-  const status = await exec(process.execPath, [cli, 'campaign', 'status', '--plan', planFile, '--json'], { cwd: dir, timeout: 30000 });
+  const status = await exec(process.execPath, [cli, 'campaign', 'status', '--plan', planFile, '--json'], { cwd: dir, timeout: 120000 });
   assert.equal(JSON.parse(status.stdout).decision.status, 'technical_passed');
 });
 

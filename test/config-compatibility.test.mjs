@@ -70,3 +70,11 @@ test('a non-string backend does not add a misleading builtin-js target error', (
   const c = exampleConfig(); c.backend = null; c.hyper.lora = { targets: '.*q' };
   assert.deepEqual(validateConfig(c).errors.map((e) => e.at), ['backend']);
 });
+test('fixed assignments need a train dataset', () => {
+  const c = exampleConfig();
+  c.data.datasets = ['a', 'b'].map((name) => ({ name, path: `${name}.jsonl`, format: 'jsonl', license: 'internal', source: 'test' }));
+  c.data.config.split = { datasetAssignments: { a: 'holdout', b: 'validation' } };
+  assert.ok(validateConfig(c).errors.some((e) => e.at === 'data.config.split.datasetAssignments' && /train/.test(e.message)));
+  c.data.config.split = { datasetAssignments: { a: 'holdout', b: 'train' }, requireScorableHoldout: false };
+  assert.equal(validateConfig(c).ok, true, JSON.stringify(validateConfig(c).errors));
+});

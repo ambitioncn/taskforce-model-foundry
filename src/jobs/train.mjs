@@ -201,6 +201,8 @@ export async function runTrainingJob({
           // says when the bundle is built.
           datasets: datasets.map((d) => ({ ...d })),
           reportDigest: sha256Json(report),
+          // The whole file (report and provenance) as export bundles it.
+          reportFileSha256: await sha256File(reportFile),
           // Evaluation re-reads these files; their digests let it refuse a
           // split that was edited after training.
           splitDigests: Object.fromEntries(await Promise.all(Object.keys(splits).map(async (name) => {
@@ -445,5 +447,6 @@ export function trainingArtifacts(job) {
     baseSha256: base.sha256 ?? null,
     checkpointSha256: train.sha256 ?? null,
     dataReportDigest: data.reportDigest ?? null,
+    dataReportSha256: data.reportFileSha256 ?? null,
   };
 }

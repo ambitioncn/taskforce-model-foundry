@@ -207,8 +207,15 @@ async function loadEvalSplits({ backend, artifacts, maxSeqLen }) {
   const encoded = {};
   for (const split of EVAL_SPLITS) {
     const file = path.join(artifacts.dataDir, `${split}.jsonl`);
-    if (!(await exists(file))) continue;
     const recorded = artifacts.splitDigests?.[split];
+    if (!(await exists(file))) {
+      // A split the data step wrote cannot silently disappear: without the
+      // train split the independence check would pass vacuously.
+      if (!recorded) continue;
+      const err = new Error(`evaluate: ${file} was removed after training (the data step recorded it)`);
+      err.code = 'SPLIT_CHANGED';
+      throw err;
+    }
     if (recorded && recorded !== await sha256File(file)) {
       const err = new Error(`evaluate: ${file} changed after training (sha256 differs from the one the data step recorded)`);
       err.code = 'SPLIT_CHANGED';
@@ -285,7 +292,13 @@ async function assertArtifactsAsRecorded(artifacts) {
   for (const [what, file, recorded] of checks) {
     if (recorded && file && (!(await exists(file)) || await sha256File(file) !== recorded)) throw changed(what, file);
   }
-  if (artifacts.dataReportDigest && artifacts.dataReportFile) {
+  if (artifacts.dataReportSha256 && artifacts.dataReportFile) {
+    // The whole file is bundled at export, provenance included.
+    if (!(await exists(artifacts.dataReportFile)) || await sha256File(artifacts.dataReportFile) !== artifacts.dataReportSha256) {
+      throw changed('data report', artifacts.dataReportFile);
+    }
+  } else if (artifacts.dataReportDigest && artifacts.dataReportFile) {
+    // Jobs trained before the file digest was recorded: only the report part.
     let report = null;
     try {
       report = (await readJson(artifacts.dataReportFile))?.report ?? null;
@@ -293,6 +306,17 @@ async function assertArtifactsAsRecorded(artifacts) {
       report = null;
     }
     if (sha256Json(report) !== artifacts.dataReportDigest) throw changed('data report', artifacts.dataReportFile);
+  }
+}
+
+// Host tools pass JSON values straight through; a zero, negative or string
+// budget would silently produce empty generations.
+export function assertMaxNewTokens(value) {
+  if (value === null || value === undefined) return;
+  if (!Number.isInteger(value) || value < 1) {
+    const err = new Error(`maxNewTokens must be a positive integer, got ${JSON.stringify(value)}`);
+    err.code = 'INVALID_ARGUMENT';
+    throw err;
   }
 }
 
@@ -311,6 +335,7 @@ export async function evaluate({
   reportFile = null,
   maxNewTokens = null,
 } = {}) {
+  assertMaxNewTokens(maxNewTokens);
   const resolved = config ?? (await loadConfig({ file: configFile, baseDir })).config;
   await ensureBackends();
   const backend = await resolveBackend(resolved.backend);

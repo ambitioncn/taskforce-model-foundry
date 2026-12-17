@@ -28,6 +28,20 @@ All notable changes to this project are recorded here. Releases before
   exported under the original job's lineage. For hf-peft the recorded digest
   covers the pointer file; its weight directory is checked at export
   (`assertEvaluatedWeights`).
+- That check covers the whole `data-report.json` export bundles, provenance
+  included (it covered only the `report` part). Jobs trained before this
+  release keep the older, report-only check.
+- Evaluate refuses a split file that was removed after training
+  (`SPLIT_CHANGED`): a missing `train.jsonl` made the independence check pass
+  with nothing to compare against.
+- Export re-applies the project's gates to a supplied report's metrics and
+  refuses one whose verdict says "passed" while its metrics do not
+  (`verdict_mismatch`). The report digest is an integrity check, not a
+  signature; the tutorial now says so.
+- `split.datasetAssignments` must assign at least one dataset to `train`.
+- `maxNewTokens` must be a positive integer in the API and host tools
+  (`INVALID_ARGUMENT`, exit 2), and `--max-new-tokens` on a command other than
+  `tmf evaluate` is a usage error instead of being ignored.
 - Ingest errors no longer copy the offending input into `data-report.json`
   (JSON parse errors quoted it, and the report ships in export bundles).
 - Exact match generates up to `model.maxSeqLen` tokens (was a fixed 48, so a
@@ -63,6 +77,7 @@ All notable changes to this project are recorded here. Releases before
 | Generated proposal configs are written next to the base config as `<base>+<campaign id>+<candidate id>.json`, not under `<runRoot>/campaigns/<id>/proposals/`, and are kept as the campaign's record | Exclude the pattern from version control if needed. For a campaign that finished before the upgrade, copy its old generated file next to the base config under the new name to evaluate or export it |
 | Exact match generates up to `model.maxSeqLen` tokens by default | Pass `--max-new-tokens` (or `maxNewTokens`) to keep a shorter length |
 | Evaluate and export refuse checkpoints or data reports changed after training (`CHECKPOINT_CHANGED`) | Evaluate the files the job produced, or train a new `--job` id |
+| Export refuses a supplied report whose metrics fail the project gates, whatever its verdict says | Re-evaluate the job instead of editing its report |
 
 ## 0.6.0 - 2026-12-08
 

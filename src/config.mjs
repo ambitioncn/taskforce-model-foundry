@@ -386,6 +386,12 @@ function validateDataConfig(errors, raw, datasets = []) {
               !Object.values(subValue).includes('holdout')) {
             errors.add(`${at}.${sub}`, 'assigns no dataset to holdout (set split.requireNonEmptyHoldout: false to allow that)');
           }
+          // Training needs a train split; without one the job would fail at
+          // the base step, after the data step has already run.
+          if (isPlainObject(subValue) && Object.keys(subValue).length > 0 &&
+              !Object.values(subValue).includes('train')) {
+            errors.add(`${at}.${sub}`, 'assigns no dataset to train');
+          }
           continue;
         }
         if (!Object.hasOwn(defaults, sub)) {

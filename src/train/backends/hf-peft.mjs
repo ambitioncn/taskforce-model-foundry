@@ -529,11 +529,10 @@ const backend = {
       const prompt = typeof record?.prompt === 'string' ? record.prompt : '';
       const completion = typeof record?.completion === 'string' ? record.completion : '';
       const text = typeof record?.text === 'string' ? record.text : '';
-      // Whitespace is deliberately preserved. The worker derives the label mask
-      // from len(tokenize(prompt)) against tokenize(prompt + completion), so
-      // stripping the leading space off " eight" makes the boundary token
-      // ("to" + "eight") re-merge, the supervised span collapse to empty, and
-      // every step report loss 0 with zero parameter movement.
+      // Whitespace is deliberately preserved: the worker conditions on exactly
+      // the prompt ids generation feeds and supervises every completion token
+      // (split_prompt_completion in hf_peft_runner.py), so where the space sits
+      // (end of prompt or start of completion) is part of the training data.
       if (prompt.trim() && completion.trim()) {
         examples.push({ prompt, completion });
       } else if (text.trim()) {

@@ -55,6 +55,13 @@ All notable changes to this project are recorded here. Releases before
   resolved against the caller's directory.
 - `scripts/probe-openclaw-host.mjs` checks the tool count against the
   manifest's actions.
+- hf-peft supervises every completion token. The label mask was the length
+  of the prompt's own encoding applied to the encoding of prompt+completion;
+  with a byte-level BPE a prompt ending in a space (`"Answer: "` + `"eight"`)
+  merges into the completion's first token, which was then masked, so only
+  EOS was trained. When the two encodings disagree at the boundary the
+  completion is now encoded on its own after the prompt's ids (the ids
+  generation feeds), for training and loss evaluation alike.
 
 ### Behaviour changes
 
@@ -63,6 +70,7 @@ All notable changes to this project are recorded here. Releases before
 | Generated proposal configs are written next to the base config as `<base>+<campaign id>+<candidate id>.json`, not under `<runRoot>/campaigns/<id>/proposals/`, and are kept as the campaign's record | Exclude the pattern from version control if needed. For a campaign that finished before the upgrade, copy its old generated file next to the base config under the new name to evaluate or export it |
 | Exact match generates up to `model.maxSeqLen` tokens by default | Pass `--max-new-tokens` (or `maxNewTokens`) to keep a shorter length |
 | Evaluate and export refuse checkpoints or data reports changed after training (`CHECKPOINT_CHANGED`) | Evaluate the files the job produced, or train a new `--job` id |
+| hf-peft: a prompt+completion record whose prompt ends in whitespace now trains (and is scored) on its whole completion; before, the first completion token was masked, often leaving only EOS supervised. Training on such data changes results, and a resumed job whose examples are affected trains differently from its earlier checkpoints | Retrain affected jobs under a new `--job` id to compare; holdout loss of such records is now measured over the whole completion and is not comparable with earlier reports |
 
 ## 0.6.0 - 2026-12-08
 

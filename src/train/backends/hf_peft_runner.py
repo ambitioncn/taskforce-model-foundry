@@ -210,16 +210,45 @@ def encode_row(tok, row, max_len):
             ids.append(tok.eos_token_id)
         ids = ids[:max_len]
         return {"input_ids": ids, "labels": list(ids), "attention_mask": [1] * len(ids)}
-    prompt_ids = tok(row["prompt"], add_special_tokens=False)["input_ids"]
-    full_ids = tok(row["prompt"] + row.get("completion", ""), add_special_tokens=False)["input_ids"]
+    prompt_ids, completion_ids = split_prompt_completion(tok, row["prompt"], row.get("completion") or "")
+    full_ids = prompt_ids + completion_ids
     # A supervised completion needs an end target. Without EOS the model is
     # trained to emit the answer prefix but never to stop, while greedy exact
     # match expects the whole completion and marks every overlong answer wrong.
     if row.get("completion") and tok.eos_token_id is not None and len(full_ids) < max_len:
         full_ids.append(tok.eos_token_id)
     full_ids = full_ids[:max_len]
-    labels = [-100] * min(len(prompt_ids), len(full_ids)) + full_ids[min(len(prompt_ids), len(full_ids)):]
+    masked = min(len(prompt_ids), len(full_ids))
+    labels = [-100] * masked + full_ids[masked:]
     return {"input_ids": full_ids, "labels": labels, "attention_mask": [1] * len(full_ids)}
+
+
+def split_prompt_completion(tok, prompt, completion):
+    """Token ids of the prompt and of the completion, as trained and scored.
+
+    The prompt is always encoded on its own, exactly as generation encodes it
+    (tok(prompt) in op_generate, op_generate_batch and op_evaluate_bundle), so
+    training, loss evaluation and generation condition on the same prompt ids.
+
+    Masking len(tok(prompt)) positions of tok(prompt + completion) is wrong
+    whenever the two encodings disagree at the boundary: with a byte-level BPE
+    a prompt ending in a space ("Answer: " + "eight") encodes jointly as
+    "Answer:" "Ġeight", so that mask swallowed the completion's first token and
+    only EOS was supervised. Masking by character offsets instead would
+    supervise "Ġeight" after "Answer:", a prefix generation never feeds (it
+    feeds "Answer:" "Ġ"). So when the joint encoding does not start with the
+    prompt's own ids, the completion is encoded separately and concatenated:
+    every completion token is supervised, after exactly the prompt ids that
+    generation uses. When the joint encoding does start with them (the common
+    case, e.g. a completion with its own leading space) it is kept, so a
+    tokenizer that adds a word-start marker to a lone string cannot change it.
+    """
+    prompt_ids = list(tok(prompt, add_special_tokens=False)["input_ids"])
+    full_ids = list(tok(prompt + completion, add_special_tokens=False)["input_ids"])
+    if full_ids[:len(prompt_ids)] == prompt_ids:
+        return prompt_ids, full_ids[len(prompt_ids):]
+    completion_ids = tok(completion, add_special_tokens=False)["input_ids"] if completion else []
+    return prompt_ids, list(completion_ids)
 
 
 def lora_alpha(value):

@@ -398,3 +398,31 @@ test('a proposal campaign started before configs moved next to the base config s
   await fs.writeFile(legacyFile, JSON.stringify(legacy));
   await assert.rejects(() => loadCampaign(planFile), /generated candidate file was changed/);
 });
+
+test('candidates skipped for the deadline or step budget are recorded once and never re-picked', async (t) => {
+  for (const strategy of ['best-neighbor', 'reflective']) {
+    const { dir, planFile } = await fixture(t);
+    // A trial whose training started but did not finish (a cancelled worker).
+    await fs.mkdir(path.join(dir, '.tmf-run', 'proposal-run--p-1'), { recursive: true });
+    await fs.writeFile(path.join(dir, '.tmf-run', 'proposal-run--p-1', 'state.json'),
+      JSON.stringify({ jobId: 'proposal-run--p-1', state: 'cancelled' }));
+    const plan = JSON.parse(await fs.readFile(planFile));
+    plan.proposal.strategy = strategy;
+    plan.budget = { maxTrials: 3, maxTotalTrainSteps: 100, deadlineAt: '2020-01-01T00:00:00Z' };
+    await fs.writeFile(planFile, JSON.stringify(plan));
+    const run = await runCampaign({ planFile });
+    const ids = run.result.trials.map((trial) => trial.id).filter(Boolean);
+    assert.equal(new Set(ids).size, ids.length, `${strategy}: ${JSON.stringify(run.result.trials)}`);
+    assert.equal(run.result.trials[0].id, 'p-1');
+    assert.equal(run.result.trials[0].state, 'skipped_deadline');
+    assert.equal(run.result.stepsCharged, 2, strategy);
+  }
+  const { planFile } = await fixture(t);
+  const plan = JSON.parse(await fs.readFile(planFile));
+  plan.budget = { maxTrials: 3, maxTotalTrainSteps: 2, deadlineAt: '2099-01-01T00:00:00Z' };
+  await fs.writeFile(planFile, JSON.stringify(plan));
+  const run = await runCampaign({ planFile });
+  assert.deepEqual(run.result.trials.map((trial) => [trial.id, trial.state]),
+    [['p-1', 'technical_passed'], ['p-0', 'skipped_step_budget'], ['p-2', 'skipped_step_budget']]);
+  assert.equal(run.result.stepsCharged, 2);
+});

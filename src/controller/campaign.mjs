@@ -245,18 +245,21 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
   const { plan, snapshots, proposalPool, runRoot, input, qualityRunner } = loaded;
 
   async function runTrial(candidate, previous) {
+    // A skipped candidate is recorded with its id, so proposal selection
+    // counts it as tried: it is never picked (and charged) again.
+    const skipped = (state, extra = {}) => ({ id: candidate.id, jobId: candidate.jobId, state, ...extra });
     if (plan.policy.stopOnTechnicalPass && previous.some((item) => item.state === (qualityRunner ? 'quality_passed' : 'technical_passed'))) {
-      return { state: 'skipped_goal_reached' };
+      return skipped('skipped_goal_reached');
     }
     const spent = previous.reduce((sum, item) => sum + (item.stepsCharged ?? 0), 0);
-    if (spent + candidate.steps > plan.budget.maxTotalTrainSteps) return { state: 'skipped_step_budget' };
+    if (spent + candidate.steps > plan.budget.maxTotalTrainSteps) return skipped('skipped_step_budget');
     if (Date.now() >= Date.parse(plan.budget.deadlineAt)) {
       // The deadline stops *starting* a candidate. One whose training already
       // finished in an interrupted attempt is still evaluated and recorded;
       // one whose training is partial is skipped but its spend is charged.
       const started = await readJobState(runRoot, candidate.jobId);
-      if (!started) return { state: 'skipped_deadline' };
-      if (started.state !== 'succeeded') return { state: 'skipped_deadline', stepsCharged: candidate.steps };
+      if (!started) return skipped('skipped_deadline');
+      if (started.state !== 'succeeded') return skipped('skipped_deadline', { stepsCharged: candidate.steps });
     }
     const configFile = await materializeProposal(loaded, candidate);
     // Train, evaluate and decide strictly on the snapshot taken at submission:

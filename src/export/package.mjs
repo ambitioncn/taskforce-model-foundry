@@ -170,7 +170,7 @@ import { backends } from 'taskforce-model-foundry';
 await backends.loadDefaultBackends();
 const backend = await backends.resolveBackend('${config?.backend ?? 'builtin-js'}');
 const handle = await backend.loadModel({
-  file: 'weights/base.json',${adapter ? "\n  attachAdapter: 'weights/adapter.json'," : ''}
+  ${adapter ? "file: 'weights/base.json',\n  attachAdapter: 'weights/adapter.json'," : "file: 'weights/tuned.json',"}
 });
 const out = await backend.generate({ handle, prompt: '<your prompt>', maxNewTokens: ${maxNewTokens} });
 \`\`\`

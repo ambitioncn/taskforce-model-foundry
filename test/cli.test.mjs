@@ -596,3 +596,30 @@ test('init with a config in a subdirectory, and data.config / hyper.lora validat
   await fs.writeFile(configFile, JSON.stringify({ ...config, data: { ...config.data, config: { split: { train: null } } } }));
   assert.notEqual((await tmf(['config', 'validate', '-C', dir, '-c', 'conf/tmf.config.json'])).code, 0, 'null must not override a default');
 });
+
+test('a full-finetune bundle\'s inference.md recipe serves the tuned weights', async () => {
+  const dir = await tmpdir('fullrecipe');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.mode = 'full-finetune';
+  config.hyper = { ...config.hyper, steps: 15 };
+  config.eval = { gates: [{ id: 'loss_finite', metric: 'tuned.holdout.loss', comparator: 'lte', threshold: 1000 }] };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'ff', '--json'])).code, 0);
+  assert.equal((await tmf(['evaluate', '-C', dir, '--job', 'ff', '--json'])).code, 0);
+  const out = path.join(dir, 'bundle');
+  const exported = await tmf(['export', '-C', dir, '--job', 'ff', '--out', out, '--json']);
+  assert.equal(exported.code, 0, exported.stdout + exported.stderr);
+  const recipe = await fs.readFile(path.join(out, 'inference.md'), 'utf8');
+  const entry = JSON.stringify(path.join(repo, 'src', 'index.mjs'));
+  const code = recipe.match(/```js\n([\s\S]*?)```/)[1]
+    .replace("from 'taskforce-model-foundry'", `from ${entry}`)
+    .replace("'<your prompt>'", "'route\\nsubject: billing refund'")
+    + `\nconst tuned = await backend.loadModel({ file: 'weights/tuned.json' });
+const direct = await backend.generate({ handle: tuned, prompt: 'route\\nsubject: billing refund', maxNewTokens: 48 });
+console.log(JSON.stringify({ same: out === direct }));`;
+  assert.match(code, /weights\/tuned\.json/);
+  const ran = await run(process.execPath, ['--input-type=module', '-e', code], { cwd: out });
+  assert.equal(JSON.parse(ran.stdout.trim().split('\n').pop()).same, true, 'the recipe serves the tuned checkpoint');
+});

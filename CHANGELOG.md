@@ -70,6 +70,14 @@ All notable changes to this project are recorded here. Releases before
   `BACKEND_BAD_RESULT`. builtin-js reported such a run as "zero parameter
   displacement". A campaign records a diverged candidate as `trial_failed`
   (steps charged) and continues with the next one instead of failing.
+- Background workers (systemd and direct launch alike) get relative
+  `HF_HOME`, `HF_HUB_CACHE` and `TRANSFORMERS_CACHE` resolved against the
+  caller's directory (a worker runs in its request directory, so a relative
+  cache path pointed elsewhere), and a systemd unit gets the caller's
+  `CUDA_VISIBLE_DEVICES`, which a direct worker already inherited.
+- An unsafe job id for `tmf train --background`, `tmf evaluate --background`,
+  `train-status` or `evaluate-status` is a usage error (`JOB_ID_INVALID`,
+  exit 2) instead of an uncoded error with a stack trace.
 
 ### Behaviour changes
 

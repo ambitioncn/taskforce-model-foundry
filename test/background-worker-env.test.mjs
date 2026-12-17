@@ -146,3 +146,49 @@ test('background train and evaluate requests hand the worker an absolute TMF_PYT
   assert.equal(requests.length, 2, run.stdout);
   for (const request of requests) assert.equal(request.pythonBin, join(dir, 'venv/bin/python'));
 });
+
+test('both launchers give a worker absolute HF cache paths and the caller\'s CUDA_VISIBLE_DEVICES', linuxOnly, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tmf-worker-hfpath-'));
+  const bin = join(dir, 'bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'systemd-run'), '#!/bin/sh\nprintf "%s\\n" "$@" > "$TMF_TEST_ARGS"\n', { mode: 0o755 });
+  // A direct worker that records the environment it was started with.
+  const worker = join(dir, 'worker.mjs');
+  await writeFile(worker, `import fs from 'node:fs'; fs.writeFileSync(process.argv[3], JSON.stringify(process.env));`);
+  const code = `import { launchBackgroundWorker } from ${JSON.stringify(resolve('src/jobs/async-evaluate.mjs'))};
+    await launchBackgroundWorker(${JSON.stringify(worker)}, 'request.json', process.env.TMF_TEST_OUT, 'tmf-test-hfpath', 'worker.log');`;
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMF_TEST_ARGS: join(dir, 'args'),
+    TMF_TEST_OUT: join(dir, 'direct-env.json'),
+    HF_HOME: 'hf', HF_HUB_CACHE: './hf/hub', TRANSFORMERS_CACHE: '/srv/tf', CUDA_VISIBLE_DEVICES: '1' };
+  delete env.TMF_EVAL_LAUNCHER;
+  const expected = { HF_HOME: join(dir, 'hf'), HF_HUB_CACHE: join(dir, 'hf/hub'), TRANSFORMERS_CACHE: '/srv/tf', CUDA_VISIBLE_DEVICES: '1' };
+  const viaSystemd = spawnSync(process.execPath, ['--input-type=module', '-e', code],
+    { encoding: 'utf8', cwd: dir, env: { ...env, TMF_BACKGROUND_LAUNCHER: 'systemd' } });
+  assert.equal(viaSystemd.status, 0, viaSystemd.stderr);
+  const args = (await readFile(join(dir, 'args'), 'utf8')).split('\n');
+  for (const [key, value] of Object.entries(expected)) assert.ok(args.includes(`--setenv=${key}=${value}`), `${key}=${value} in ${args.join(' ')}`);
+  const direct = spawnSync(process.execPath, ['--input-type=module', '-e', code],
+    { encoding: 'utf8', cwd: dir, env: { ...env, TMF_BACKGROUND_LAUNCHER: 'direct' } });
+  assert.equal(direct.status, 0, direct.stderr);
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    try { await readFile(env.TMF_TEST_OUT); break; } catch { await new Promise((r) => setTimeout(r, 50)); }
+  }
+  const seen = JSON.parse(await readFile(env.TMF_TEST_OUT, 'utf8'));
+  for (const [key, value] of Object.entries(expected)) assert.equal(seen[key], value, key);
+});
+
+test('an unsafe background job id is a usage error (exit 2, no stack trace)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tmf-bg-jobid-'));
+  const cli = resolve('bin/tmf.mjs');
+  const init = spawnSync(process.execPath, [cli, 'init'], { encoding: 'utf8', cwd: dir });
+  assert.equal(init.status, 0, init.stderr);
+  const env = { ...process.env, TMF_BACKGROUND_LAUNCHER: 'direct' };
+  for (const args of [['evaluate', '--background', '--job', '../x'], ['train', '--background', '--job', '../x'],
+    ['train-status', '../x', '0123456789abcdef01234567'], ['evaluate-status', '../x', '0123456789abcdef01234567']]) {
+    const run = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', cwd: dir, env, timeout: 30000 });
+    assert.equal(run.status, 2, `${args.join(' ')}: ${run.stderr}`);
+    assert.match(run.stderr, /safe, explicit jobId/);
+    assert.doesNotMatch(run.stderr, /\n\s+at /, 'no stack trace');
+  }
+});

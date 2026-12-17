@@ -223,11 +223,14 @@ dressed up as the first.
 | resume after cancel (`tmf train --resume-cancelled`) | measured, job-step granular | re-runs only the job steps that have no durable receipt. `g12d-cancel4` cancelled after `data`,`base` then resumed `train`,`finalize` to `succeeded` in 15s against ~40s for the same config cold. It is **not** training-step resume: a cancelled `train` step restarts from the last trainer checkpoint, and on this fixture 240 LoRA steps take 0.883s of wall clock while Python startup and model load dominate, so there is no practical window to land a signal inside the step loop |
 | forced/immediate abort of a running job | **not supported** | cancellation is cooperative at the orchestration level. The CLI does `SIGKILL` the Python worker, but there is no guarantee of bounded-latency abort for an arbitrary backend step, and no rollback of partial writes beyond the durable step receipts |
 | CUDA execution | **unverified** | the code path exists and `devices` reports `cuda` when torch sees it; this project has only exercised CPU |
-| bf16 / fp16 precision | **not supported** | the runner trains in float32 only |
+| bf16 / 4-bit (nf4) precision | **unverified** | `model.hf.dtype: "bfloat16"` loads the model in bfloat16 (and turns on bf16 mixed precision when training on CUDA); `model.hf.loadIn4Bit` (`quantType: "nf4"`) needs `TMF_DEVICE=cuda` and bitsandbytes. Both validate and are advertised in `capabilities.precision`, but only float32 (the default) is exercised here |
+| fp16 precision | **not supported** | `model.hf.dtype` accepts `float32` or `bfloat16` |
 | filesystem / network isolation | **not supported** | `isolation: "process-rlimit"` bounds resources, it is not a sandbox |
 | multi-GPU, distributed, or hosted training | **not supported** | out of scope: no paid compute, no egress |
 
-Verify the claim rather than trusting the table:
+Verify the claim rather than trusting the table. The `scripts/` named in
+this table are in the source checkout, not in the npm package; run them from
+a clone of the repository:
 
 ```bash
 .tmf-venv/bin/python scripts/make-tiny-hf-fixture.py .tmf-run/fixtures/tiny-llama .tmf-run/fixtures/synth.jsonl

@@ -92,7 +92,8 @@ Two trainer backends ship: `builtin-js` (pure JS, CPU, no extra deps) and
 `hf-peft` (local transformers + PEFT subprocess, no downloads, no hosted API).
 `hf-peft` train / checkpoint-reload / independent baseline-vs-tuned evaluation
 / generation are exercised for real on CPU against a random-init local fixture
-(`scripts/make-tiny-hf-fixture.py` + `scripts/hf-peft-e2e.mjs`); CUDA and
+(`scripts/make-tiny-hf-fixture.py` + `scripts/hf-peft-e2e.mjs`, in the
+source checkout rather than the npm package); CUDA and
 reduced precision are **not** verified here, and its per-worker RLIMIT bounds
 are resource caps, not a sandbox. The capability table in
 [docs/tutorial.md](docs/tutorial.md) marks each item measured, unverified or
@@ -252,5 +253,9 @@ authorized operations and are never performed implicitly.
 ```bash
 npm test                  # the full suite
 ```
+
+The toolkit runs on Node.js 20+, but the test suite needs Node.js 22 (the
+version CI uses): `npm test` passes a quoted glob that `node --test` expands
+only from Node.js 21 on.
 
 MIT licensed.

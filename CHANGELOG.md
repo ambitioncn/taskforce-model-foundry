@@ -86,6 +86,17 @@ All notable changes to this project are recorded here. Releases before
   unit that is `activating`/`reloading` (or unreadable) as alive, as
   background train/evaluate requests already did, so a restart cannot start
   a second worker beside one that is still starting.
+- Re-running a proposal campaign id whose generated config from an earlier
+  run no longer matches (run root deleted, base config edited) names the file
+  `<base>+<campaign id>+<candidate id>.json` and says to remove it or use a
+  new campaign id, instead of reporting that the file "was changed after
+  proposal".
+- `scripts/probe-openclaw-host.mjs` passes the manifest's `toolkitVersion` as
+  the plugin version (it read a missing `version` field).
+- Docs: the hf-peft capability table lists bf16 and 4-bit nf4 as validated
+  but unverified (it said float32 only), notes that the `scripts/` it names
+  are in the source checkout rather than the npm package, and the README says
+  the test suite needs Node.js 22 (the toolkit itself still runs on 20).
 
 ### Behaviour changes
 

@@ -135,7 +135,7 @@ export async function loadCampaign(planFile) {
       for (const generatedFile of [generatedConfigFile(baseConfigFile, plan.id, item.id),
         legacyGeneratedConfigFile(runRoot, plan.id, item.id)]) {
         if (await exists(generatedFile) && sha256Json(await readJson(generatedFile)) !== item.configSha256) {
-          throw new Error(`${item.id}: generated candidate file was changed after proposal`);
+          throw staleGeneratedConfig(item.id, plan.id, generatedFile);
         }
       }
       snapshots.push({ ...item, jobId: `${plan.id}--${item.id}`,
@@ -182,6 +182,16 @@ export function generatedConfigFile(baseConfigFile, campaignId, candidateId) {
 // Campaigns started before generatedConfigFile wrote proposals under the run
 // root, where their relative paths resolve to the wrong place. Such files are
 // still verified (tampering is still refused) but no longer used.
+// A generated config that differs from the candidate it should hold: most
+// often it is left from an earlier run of the same campaign id (run root
+// deleted, base config edited since), not tampering. It is never overwritten,
+// since it may be the record of that earlier run.
+function staleGeneratedConfig(candidateId, campaignId, file) {
+  return new Error(`${candidateId}: generated candidate file ${file} does not match this proposal; `
+    + `it is from an earlier run of campaign ${campaignId} (or was edited since). `
+    + 'Remove it if that run is no longer needed, or use a new campaign id');
+}
+
 function legacyGeneratedConfigFile(runRoot, campaignId, candidateId) {
   return path.join(runRoot, 'campaigns', campaignId, 'proposals', `${candidateId}.json`);
 }
@@ -220,7 +230,7 @@ async function materializeProposal(loaded, candidate) {
   await ensureDir(path.dirname(file));
   if (await exists(file)) {
     if (sha256Json(await readJson(file)) !== candidate.configSha256) {
-      throw new Error(`${candidate.id}: generated candidate file was changed after proposal`);
+      throw staleGeneratedConfig(candidate.id, loaded.plan.id, file);
     }
   } else await writeJson(file, candidate.raw);
   return file;

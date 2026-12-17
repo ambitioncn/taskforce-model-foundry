@@ -125,9 +125,11 @@ export async function loadCampaign(planFile) {
       externalQuality: config.eval.externalQuality ?? null });
     baseConfigSha256 = await sha256File(baseConfigFile);
     for (const item of proposalPool.pool) {
-      const generatedFile = path.join(runRoot, 'campaigns', plan.id, 'proposals', `${item.id}.json`);
-      if (await exists(generatedFile) && sha256Json(await readJson(generatedFile)) !== item.configSha256) {
-        throw new Error(`${item.id}: generated candidate file was changed after proposal`);
+      for (const generatedFile of [generatedConfigFile(baseConfigFile, plan.id, item.id),
+        legacyGeneratedConfigFile(runRoot, plan.id, item.id)]) {
+        if (await exists(generatedFile) && sha256Json(await readJson(generatedFile)) !== item.configSha256) {
+          throw new Error(`${item.id}: generated candidate file was changed after proposal`);
+        }
       }
       snapshots.push({ ...item, jobId: `${plan.id}--${item.id}`,
         datasetDigests, gatesDigest: sha256Json(config.eval.gates),
@@ -150,7 +152,28 @@ export async function loadCampaign(planFile) {
   const input = proposalPool
     ? { planSha256, baseConfigSha256, snapshots: snapshots.map(({ raw, config, ...item }) => item), comparableDigest, qualityRunner }
     : { planSha256, snapshots, comparableDigest, qualityRunner };
-  return { file, baseDir, plan, snapshots, proposalPool, runRoot, input, qualityRunner };
+  return { file, baseDir, plan, snapshots, proposalPool, runRoot, input, qualityRunner,
+    baseConfigFile: proposalPool ? confinedFile(baseDir, plan.proposal.baseConfigFile, 'campaign.proposal.baseConfigFile') : null };
+}
+
+/**
+ * Where a generated proposal config is written: next to the base config, so
+ * loadConfig resolves runRoot, dataset and every other relative path exactly
+ * as it does for the base config. The file is byte-for-byte the candidate the
+ * campaign trained (dataset paths as written, so the training input digest
+ * matches), which makes the recorded configFile usable with tmf status,
+ * evaluate and export.
+ */
+export function generatedConfigFile(baseConfigFile, campaignId, candidateId) {
+  const name = path.basename(baseConfigFile).replace(/\.json$/i, '');
+  return path.join(path.dirname(baseConfigFile), `${name}.${campaignId}.${candidateId}.json`);
+}
+
+// Campaigns started before generatedConfigFile wrote proposals under the run
+// root, where their relative paths resolve to the wrong place. Such files are
+// still verified (tampering is still refused) but no longer used.
+function legacyGeneratedConfigFile(runRoot, campaignId, candidateId) {
+  return path.join(runRoot, 'campaigns', campaignId, 'proposals', `${candidateId}.json`);
 }
 
 function previousCandidateOutputs(outputs, snapshots, index) {
@@ -183,9 +206,8 @@ async function adoptLegacyTrialReport({ runRoot, candidate, reportFile }) {
 
 async function materializeProposal(loaded, candidate) {
   if (!candidate.raw) return candidate.configFile;
-  const dir = path.join(loaded.runRoot, 'campaigns', loaded.plan.id, 'proposals');
-  await ensureDir(dir);
-  const file = path.join(dir, `${candidate.id}.json`);
+  const file = generatedConfigFile(loaded.baseConfigFile, loaded.plan.id, candidate.id);
+  await ensureDir(path.dirname(file));
   if (await exists(file)) {
     if (sha256Json(await readJson(file)) !== candidate.configSha256) {
       throw new Error(`${candidate.id}: generated candidate file was changed after proposal`);
@@ -364,9 +386,19 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
       },
     }));
   steps.push({ name: 'decision', run: async ({ outputs }) => {
-    const trials = proposalPool
+    let trials = proposalPool
       ? Array.from({ length: plan.budget.maxTrials }, (_, i) => outputs[`trial-${i + 1}`])
       : snapshots.map((candidate) => outputs[`candidate-${candidate.id}`]);
+    if (proposalPool) {
+      // A trial recorded by an earlier version names the legacy proposals/
+      // file; report the usable file next to the base config instead (same
+      // verified content).
+      trials = await Promise.all(trials.map(async (item) => {
+        const candidate = item?.id && item.configFile && snapshots.find((entry) => entry.id === item.id);
+        if (!candidate || item.configFile !== legacyGeneratedConfigFile(runRoot, plan.id, item.id)) return item;
+        return { ...item, configFile: await materializeProposal(loaded, candidate) };
+      }));
+    }
     const passed = trials.filter((item) => item.state === (qualityRunner ? 'quality_passed' : 'technical_passed'));
     const ordered = passed.sort((a, b) => plan.policy.direction === 'min' ? a.score - b.score : b.score - a.score);
     const selected = ordered[0] ?? null;

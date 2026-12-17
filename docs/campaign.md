@@ -96,9 +96,13 @@ hyperparameter dimensions and 64 combinations. Supported paths are
 `hyper.lr`, `hyper.batchSize`, `hyper.weightDecay`, `hyper.clipNorm`,
 `hyper.warmupRatio`, `hyper.minLrRatio`, `hyper.lora.rank`, and
 `hyper.lora.alpha`; `hyper.steps`, data, model and gate paths are forbidden.
-Generated configs are saved under the campaign's `proposals/` directory with
-the parent proposal, selected values and evaluation digest in the durable
-trial record. Editing the base config, generated config or datasets after
+Generated configs are saved next to the base config as
+`<base>.<campaign id>.<candidate id>.json` (for example
+`base.proposal-run.p-0.json`), so their relative `runRoot` and dataset paths
+resolve exactly as the base config's do. The trial record and the decision
+name that file as `configFile`, with the parent proposal, selected values and
+evaluation digest; pass it to `tmf status`, `tmf evaluate` or `tmf export`
+together with the trial's `jobId`. Editing the base config, generated config or datasets after
 submission is rejected rather than silently changing the search.
 
 For a **failure-driven loop**, set `strategy` to `reflective` instead. After

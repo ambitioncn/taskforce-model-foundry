@@ -127,7 +127,9 @@ not inherit the caller's environment: only `TMF_DEVICE`, `TMF_PYTHON`,
 location (`HF_HOME`, `HF_HUB_CACHE`, `TRANSFORMERS_CACHE`, `HF_HUB_OFFLINE`,
 `TRANSFORMERS_OFFLINE`; never tokens) are passed to it. A relative
 `TMF_PYTHON` path is resolved against the caller's directory, since the unit
-starts in the home directory. `TMF_BACKGROUND_MEMORY_SWAP_MAX` (a systemd size such as `0`, `512M` or `2G`)
+starts in the home directory; request identity uses the value as written, so
+use an absolute `TMF_PYTHON` when starting or retrying the same job from
+different directories. `TMF_BACKGROUND_MEMORY_SWAP_MAX` (a systemd size such as `0`, `512M` or `2G`)
 sets the unit's `MemorySwapMax`. The direct fallback inherits the full
 environment and ignores the swap cap; an invalid cap fails the start. HF evaluation scores holdout,
 generates predictions and scores validation in one model load per side.

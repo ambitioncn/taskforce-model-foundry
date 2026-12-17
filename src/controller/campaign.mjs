@@ -167,9 +167,12 @@ export async function loadCampaign(planFile) {
  * matches), which makes the recorded configFile usable with tmf status,
  * evaluate and export.
  */
+// "+" cannot appear in a campaign or candidate id, so the last two "+"-fields
+// name them unambiguously: two base configs or campaigns can never map to the
+// same file (ids may contain ".", so a "."-separated name could collide).
 export function generatedConfigFile(baseConfigFile, campaignId, candidateId) {
   const name = path.basename(baseConfigFile).replace(/\.json$/i, '');
-  return path.join(path.dirname(baseConfigFile), `${name}.${campaignId}.${candidateId}.json`);
+  return path.join(path.dirname(baseConfigFile), `${name}+${campaignId}+${candidateId}.json`);
 }
 
 // Campaigns started before generatedConfigFile wrote proposals under the run

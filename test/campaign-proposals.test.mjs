@@ -390,7 +390,7 @@ test('a proposal campaign started before configs moved next to the base config s
   await fs.rm(path.join(dir, '.tmf-run', 'campaigns', 'proposal-run', 'result.json'), { force: true });
   const resumed = await runCampaign({ planFile });
   assert.equal(resumed.state, 'succeeded', JSON.stringify(resumed.error));
-  assert.equal(resumed.result.trials[0].configFile, path.join(dir, 'base.proposal-run.p-1.json'));
+  assert.equal(resumed.result.trials[0].configFile, path.join(dir, 'base+proposal-run+p-1.json'));
   assert.equal(JSON.parse(await fs.readFile(resumed.result.trials[0].configFile)).hyper.lr, 0.005);
   // The legacy file is still integrity-checked.
   const legacy = JSON.parse(await fs.readFile(legacyFile));
@@ -438,4 +438,20 @@ test('a null or non-object proposal is a validation error, not a crash', async (
     await assert.rejects(() => loadCampaign(planFile), (err) => !(err instanceof TypeError) &&
       /campaign\.proposal must be an object/.test(err.message), JSON.stringify(proposal));
   }
+});
+
+test('generated config names cannot collide across base configs or campaigns', async () => {
+  const { generatedConfigFile } = await import('../src/controller/campaign.mjs');
+  // Ids may contain "." but never "+": with "." separators these two collided.
+  assert.notEqual(generatedConfigFile('/p/cfg.json', 'a.b', 'p-0'), generatedConfigFile('/p/cfg.a.json', 'b', 'p-0'));
+});
+
+test('proposal dimensions may include 0 for knobs where 0 means off', () => {
+  const raw = structuredClone(baseRaw);
+  raw.hyper.weightDecay = 0;
+  const built = buildProposalPool({ proposal: { baseConfigFile: 'base.json', strategy: 'best-neighbor',
+    parameters: [{ path: 'hyper.weightDecay', values: [0, 0.01, 0.1] }] }, baseRaw: raw, baseDir: '/tmp' });
+  assert.equal(built.pool.length, 3);
+  assert.throws(() => buildProposalPool({ proposal: { baseConfigFile: 'base.json', strategy: 'best-neighbor',
+    parameters: [{ path: 'hyper.lr', values: [0, 0.01] }] }, baseRaw, baseDir: '/tmp' }), /strictly increasing valid numbers/);
 });

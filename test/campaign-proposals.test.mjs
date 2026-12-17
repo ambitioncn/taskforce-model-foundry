@@ -426,3 +426,16 @@ test('candidates skipped for the deadline or step budget are recorded once and n
     [['p-1', 'technical_passed'], ['p-0', 'skipped_step_budget'], ['p-2', 'skipped_step_budget']]);
   assert.equal(run.result.stepsCharged, 2);
 });
+
+test('a null or non-object proposal is a validation error, not a crash', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tmf-prop-null-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const planFile = path.join(dir, 'plan.json');
+  for (const proposal of [null, false, 0, [], 'base.json']) {
+    await fs.writeFile(planFile, JSON.stringify({ format: 'tmf-campaign-v1', id: 'bad', proposal,
+      budget: { maxTrials: 1, maxTotalTrainSteps: 2, deadlineAt: '2099-01-01T00:00:00Z' },
+      policy: { stopOnTechnicalPass: true, rankMetric: 'tuned.holdout.loss', direction: 'min' } }));
+    await assert.rejects(() => loadCampaign(planFile), (err) => !(err instanceof TypeError) &&
+      /campaign\.proposal must be an object/.test(err.message), JSON.stringify(proposal));
+  }
+});

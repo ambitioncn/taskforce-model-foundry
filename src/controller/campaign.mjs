@@ -47,6 +47,9 @@ export async function loadCampaign(planFile) {
   const hasCandidates = plan.candidates !== undefined;
   if (hasCandidates === (plan.proposal !== undefined)) throw new Error('campaign requires exactly one of candidates or proposal');
   if (hasCandidates && (!Array.isArray(plan.candidates) || plan.candidates.length === 0)) throw new Error('campaign.candidates must be a nonempty array');
+  if (!hasCandidates && (!plan.proposal || typeof plan.proposal !== 'object' || Array.isArray(plan.proposal))) {
+    throw new Error('campaign.proposal must be an object');
+  }
   exactKeys(plan.budget, ['maxTrials', 'maxTotalTrainSteps', 'deadlineAt'], 'campaign.budget');
   const maxTrials = positiveInt(plan.budget.maxTrials, 'campaign.budget.maxTrials');
   const maxTotalTrainSteps = positiveInt(plan.budget.maxTotalTrainSteps, 'campaign.budget.maxTotalTrainSteps');

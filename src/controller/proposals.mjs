@@ -21,6 +21,8 @@ const ALLOWED_PATHS = new Set([
   'hyper.lr', 'hyper.batchSize', 'hyper.weightDecay', 'hyper.clipNorm',
   'hyper.warmupRatio', 'hyper.minLrRatio', 'hyper.lora.rank', 'hyper.lora.alpha',
 ]);
+// 0 turns these off (weight decay, gradient clipping, warmup), as in hyper.
+const ZERO_ALLOWED_PATHS = new Set(['hyper.weightDecay', 'hyper.clipNorm', 'hyper.warmupRatio']);
 const INTEGER_PATHS = new Set(['hyper.batchSize', 'hyper.lora.rank']);
 const MAX_DIMENSIONS = 4;
 const MAX_COMBINATIONS = 64;
@@ -53,7 +55,8 @@ export function buildProposalPool({ proposal, baseRaw, baseDir }) {
     seen.add(entry.path);
     const values = entry.values;
     if (!Array.isArray(values) || values.length < 2 || values.length > 16 ||
-        values.some((value, i) => typeof value !== 'number' || !Number.isFinite(value) || value <= 0 ||
+        values.some((value, i) => typeof value !== 'number' || !Number.isFinite(value) ||
+          (ZERO_ALLOWED_PATHS.has(entry.path) ? value < 0 : value <= 0) ||
           (INTEGER_PATHS.has(entry.path) && !Number.isInteger(value)) || (i && value <= values[i - 1]))) {
       throw new Error(`${entry.path}: values must be 2-16 strictly increasing valid numbers`);
     }

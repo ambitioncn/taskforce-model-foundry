@@ -54,7 +54,7 @@ const r4 = await byName.get('tmf_doctor').execute({ bogusParam: 1 }, {}, { toolC
 step('unknown_param_tmf_doctor', { ok: r4.ok, code: r4.error?.code });
 
 const assertions = [
-  ['sdk accepted all 6 tools', meta.tools.length === 6],
+  [`sdk accepted all ${mf.actions.length} manifest actions as tools`, mf.actions.length > 0 && meta.tools.length === mf.actions.length],
   ['tool names are tmf_<action>', meta.tools.every((t, i) => t.name === `tmf_${mf.actions[i].name}`)],
   ['sdk metadata carries no execute (static manifest only)', meta.tools.every((t) => typeof t.execute === 'undefined')],
   ['sdk compiled typebox params to JSON Schema objects', meta.tools.every((t) => t.parameters?.type === 'object')],

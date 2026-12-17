@@ -39,6 +39,30 @@ All notable changes to this project are recorded here. Releases before
 - `tmf export --report` refuses a report file that is not a JSON object
   instead of re-evaluating; an unsafe job id is a usage error
   (`JOB_ID_INVALID`, exit 2); `tmf status` prints audit timestamps.
+- Proposal campaigns: the `configFile` recorded for trials and in the decision
+  (and passed to a quality runner) works with `tmf status`, `evaluate` and
+  `export`. Generated configs were written under the run root, where their
+  relative paths resolved wrongly (`JOB_NOT_FOUND`), and the base config gave
+  `JOB_INPUT_CHANGED` for non-baseline trials.
+- Proposal campaigns no longer pick and charge a candidate again after it was
+  skipped for the deadline or step budget; proposal dimensions may include `0`
+  for `weightDecay`, `clipNorm` and `warmupRatio`.
+- `"proposal": null` (or any non-object) in a campaign plan is a validation
+  error instead of a TypeError.
+- Background workers started with systemd-run get the Hugging Face cache
+  location (`HF_HOME`, `HF_HUB_CACHE`, `TRANSFORMERS_CACHE`, `HF_HUB_OFFLINE`,
+  `TRANSFORMERS_OFFLINE`; never tokens), and a relative `TMF_PYTHON` is
+  resolved against the caller's directory.
+- `scripts/probe-openclaw-host.mjs` checks the tool count against the
+  manifest's actions.
+
+### Behaviour changes
+
+| Change | What to do |
+| --- | --- |
+| Generated proposal configs are written next to the base config as `<base>+<campaign id>+<candidate id>.json`, not under `<runRoot>/campaigns/<id>/proposals/`, and are kept as the campaign's record | Exclude the pattern from version control if needed. For a campaign that finished before the upgrade, copy its old generated file next to the base config under the new name to evaluate or export it |
+| Exact match generates up to `model.maxSeqLen` tokens by default | Pass `--max-new-tokens` (or `maxNewTokens`) to keep a shorter length |
+| Evaluate and export refuse checkpoints or data reports changed after training (`CHECKPOINT_CHANGED`) | Evaluate the files the job produced, or train a new `--job` id |
 
 ## 0.6.0 - 2026-12-08
 

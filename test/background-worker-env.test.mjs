@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -89,4 +89,60 @@ test('a unit systemd does not know is not mistaken for a launch', linuxOnly, asy
   const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, TMF_BACKGROUND_LAUNCHER: 'systemd' };
   const run = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env });
   assert.notEqual(run.status, 0);
+});
+
+test('systemd worker gets the HF cache location and an absolute TMF_PYTHON, never HF credentials', linuxOnly, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tmf-worker-hfenv-'));
+  const fake = join(dir, 'systemd-run');
+  await writeFile(fake, '#!/bin/sh\nprintf "%s\\n" "$@" > "$TMF_TEST_ARGS"\n', { mode: 0o755 });
+  const code = `import { launchBackgroundWorker } from ${JSON.stringify(resolve('src/jobs/async-evaluate.mjs'))};
+    await launchBackgroundWorker('/tmp/worker.mjs','/tmp/request.json','/tmp/result.json','tmf-test-env','/tmp/worker.log');`;
+  const argsFile = join(dir, 'args');
+  const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, TMF_TEST_ARGS: argsFile,
+    TMF_BACKGROUND_LAUNCHER: 'systemd', TMF_PYTHON: 'venv/bin/python',
+    HF_HOME: '/srv/hf', HF_HUB_CACHE: '/srv/hf/hub', TRANSFORMERS_CACHE: '/srv/hf/tf',
+    HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1', HF_TOKEN: 'hf_must_not_forward' };
+  delete env.TMF_EVAL_LAUNCHER;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', cwd: dir, env });
+  assert.equal(run.status, 0, run.stderr);
+  const args = (await readFile(argsFile, 'utf8')).split('\n');
+  for (const expected of ['HF_HOME=/srv/hf', 'HF_HUB_CACHE=/srv/hf/hub', 'TRANSFORMERS_CACHE=/srv/hf/tf',
+    'HF_HUB_OFFLINE=1', 'TRANSFORMERS_OFFLINE=1', `TMF_PYTHON=${join(dir, 'venv/bin/python')}`]) {
+    assert.ok(args.includes(`--setenv=${expected}`), `${expected} in ${args.join(' ')}`);
+  }
+  assert.ok(!args.some((arg) => arg.includes('HF_TOKEN')));
+  // A bare command name stays a PATH lookup.
+  const bare = spawnSync(process.execPath, ['--input-type=module', '-e', code],
+    { encoding: 'utf8', cwd: dir, env: { ...env, TMF_PYTHON: 'python3.11' } });
+  assert.equal(bare.status, 0, bare.stderr);
+  assert.ok((await readFile(argsFile, 'utf8')).split('\n').includes('--setenv=TMF_PYTHON=python3.11'));
+});
+
+test('background train and evaluate requests hand the worker an absolute TMF_PYTHON', linuxOnly, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tmf-worker-pyreq-'));
+  const bin = join(dir, 'bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'systemd-run'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await writeFile(join(dir, 'tmf.json'), JSON.stringify({ format: 'tmf-config-v1', project: 'p', runRoot: '.tmf-run',
+    backend: 'builtin-js', mode: 'lora', seed: 's',
+    data: { datasets: [{ name: 'task', path: 'data/t.jsonl', format: 'jsonl', license: 'synthetic' }] } }));
+  const code = `import { startBackgroundEvaluation } from ${JSON.stringify(resolve('src/jobs/async-evaluate.mjs'))};
+    import { startBackgroundTraining } from ${JSON.stringify(resolve('src/jobs/async-train.mjs'))};
+    const e = await startBackgroundEvaluation({ baseDir: process.cwd(), configFile: 'tmf.json', jobId: 'j1' });
+    const t = await startBackgroundTraining({ baseDir: process.cwd(), configFile: 'tmf.json', jobId: 'j2' });
+    console.log(JSON.stringify([e, t]));`;
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMF_BACKGROUND_LAUNCHER: 'systemd', TMF_PYTHON: './venv/bin/python' };
+  delete env.TMF_EVAL_LAUNCHER;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', cwd: dir, env });
+  assert.equal(run.status, 0, run.stderr);
+  const requests = [];
+  async function walk(at) {
+    for (const entry of await readdir(at, { withFileTypes: true })) {
+      if (entry.isDirectory()) await walk(join(at, entry.name));
+      else if (entry.name === 'request.json' && /attempt-/.test(at)) requests.push(JSON.parse(await readFile(join(at, entry.name), 'utf8')));
+    }
+  }
+  await walk(join(dir, '.tmf-run'));
+  assert.equal(requests.length, 2, run.stdout);
+  for (const request of requests) assert.equal(request.pythonBin, join(dir, 'venv/bin/python'));
 });

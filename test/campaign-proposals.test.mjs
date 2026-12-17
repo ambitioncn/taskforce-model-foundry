@@ -328,3 +328,130 @@ test('a quality trial interrupted before an upgrade resumes from its earlier eva
   const legacy = JSON.parse(await fs.readFile(path.join(jobDir, 'eval-report.json')));
   assert.equal(adopted.reportDigest, legacy.reportDigest, 'the earlier report was adopted, not re-evaluated');
 });
+
+test('recorded proposal configFile works for status, evaluate and export (base config in a subdirectory)', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tmf-prop-export-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await synthesize({ baseDir: dir, taskCount: 100, pretrainCount: 100, includeNoise: false });
+  await fs.mkdir(path.join(dir, 'configs'));
+  await fs.writeFile(path.join(dir, 'configs/base.json'), JSON.stringify({
+    ...baseRaw, runRoot: '../.tmf-run',
+    data: { datasets: [
+      { name: 'task', path: '../data/tickets.jsonl', format: 'jsonl', license: 'synthetic' },
+      { name: 'pretrain', path: '../data/corpus.jsonl', format: 'jsonl', license: 'synthetic' }], config: {} },
+  }));
+  const planFile = path.join(dir, 'plan.json');
+  await fs.writeFile(planFile, JSON.stringify({ format: 'tmf-campaign-v1', id: 'exp',
+    proposal: { baseConfigFile: 'configs/base.json', strategy: 'best-neighbor', parameters: [{ path: 'hyper.lr', values: [0.001, 0.005] }] },
+    budget: { maxTrials: 2, maxTotalTrainSteps: 10, deadlineAt: '2099-01-01T00:00:00Z' },
+    policy: { stopOnTechnicalPass: false, rankMetric: 'tuned.holdout.loss', direction: 'min' } }));
+  const run = await runCampaign({ planFile });
+  assert.equal(run.result.status, 'technical_passed');
+  assert.deepEqual(run.result.trials.map((trial) => trial.id), ['p-1', 'p-0']);
+  const { status, evaluate, exportModel } = await import('../src/api.mjs');
+  // Run from an unrelated directory: only the recorded configFile is given.
+  const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), 'tmf-prop-elsewhere-'));
+  t.after(() => fs.rm(elsewhere, { recursive: true, force: true }));
+  assert.ok(run.result.trials.some((trial) => trial.configFile === run.result.selected.configFile));
+  for (const trial of run.result.trials) {
+    assert.equal(path.dirname(trial.configFile), path.join(dir, 'configs'));
+    const found = await status({ configFile: trial.configFile, baseDir: elsewhere, jobId: trial.jobId });
+    assert.equal(found.found, true, trial.id);
+    const { bundle } = await exportModel({ configFile: trial.configFile, baseDir: elsewhere, jobId: trial.jobId,
+      evalReport: trial.reportFile, outDir: path.join(dir, `export-${trial.id}`) });
+    assert.ok(bundle.manifest, trial.id);
+  }
+  // p-0 is not the baseline: its training input differs from base.json, so
+  // only its recorded config can evaluate it.
+  const p0 = run.result.trials.find((trial) => trial.id === 'p-0');
+  const { report } = await evaluate({ configFile: p0.configFile, baseDir: elsewhere, jobId: p0.jobId,
+    reportFile: path.join(dir, 'p-0-operator-report.json') });
+  assert.equal(report.lineage.jobId, p0.jobId);
+  await assert.rejects(() => evaluate({ configFile: path.join(dir, 'configs/base.json'), baseDir: elsewhere, jobId: 'exp--p-0' }),
+    (err) => err.code === 'JOB_INPUT_CHANGED');
+});
+
+test('a proposal campaign started before configs moved next to the base config still resumes', async (t) => {
+  const { dir, planFile } = await fixture(t);
+  const run = await runCampaign({ planFile });
+  const stateFile = path.join(dir, '.tmf-run', 'campaigns', 'proposal-run', 'state.json');
+  const state = JSON.parse(await fs.readFile(stateFile));
+  // Recreate an interrupted older campaign: trial-1 recorded the legacy file
+  // under the run root, the decision never ran.
+  const legacyDir = path.join(dir, '.tmf-run', 'campaigns', 'proposal-run', 'proposals');
+  await fs.mkdir(legacyDir, { recursive: true });
+  const legacyFile = path.join(legacyDir, 'p-1.json');
+  await fs.copyFile(run.result.trials[0].configFile, legacyFile);
+  await fs.rm(run.result.trials[0].configFile);
+  state.completedSteps = state.completedSteps.filter((step) => step.name !== 'decision');
+  state.completedSteps[0].output.configFile = legacyFile;
+  state.state = 'running';
+  await fs.writeFile(stateFile, JSON.stringify(state));
+  await fs.rm(path.join(dir, '.tmf-run', 'campaigns', 'proposal-run', 'result.json'), { force: true });
+  const resumed = await runCampaign({ planFile });
+  assert.equal(resumed.state, 'succeeded', JSON.stringify(resumed.error));
+  assert.equal(resumed.result.trials[0].configFile, path.join(dir, 'base+proposal-run+p-1.json'));
+  assert.equal(JSON.parse(await fs.readFile(resumed.result.trials[0].configFile)).hyper.lr, 0.005);
+  // The legacy file is still integrity-checked.
+  const legacy = JSON.parse(await fs.readFile(legacyFile));
+  legacy.hyper.lr = 0.01;
+  await fs.writeFile(legacyFile, JSON.stringify(legacy));
+  await assert.rejects(() => loadCampaign(planFile), /generated candidate file was changed/);
+});
+
+test('candidates skipped for the deadline or step budget are recorded once and never re-picked', async (t) => {
+  for (const strategy of ['best-neighbor', 'reflective']) {
+    const { dir, planFile } = await fixture(t);
+    // A trial whose training started but did not finish (a cancelled worker).
+    await fs.mkdir(path.join(dir, '.tmf-run', 'proposal-run--p-1'), { recursive: true });
+    await fs.writeFile(path.join(dir, '.tmf-run', 'proposal-run--p-1', 'state.json'),
+      JSON.stringify({ jobId: 'proposal-run--p-1', state: 'cancelled' }));
+    const plan = JSON.parse(await fs.readFile(planFile));
+    plan.proposal.strategy = strategy;
+    plan.budget = { maxTrials: 3, maxTotalTrainSteps: 100, deadlineAt: '2020-01-01T00:00:00Z' };
+    await fs.writeFile(planFile, JSON.stringify(plan));
+    const run = await runCampaign({ planFile });
+    const ids = run.result.trials.map((trial) => trial.id).filter(Boolean);
+    assert.equal(new Set(ids).size, ids.length, `${strategy}: ${JSON.stringify(run.result.trials)}`);
+    assert.equal(run.result.trials[0].id, 'p-1');
+    assert.equal(run.result.trials[0].state, 'skipped_deadline');
+    assert.equal(run.result.stepsCharged, 2, strategy);
+  }
+  const { planFile } = await fixture(t);
+  const plan = JSON.parse(await fs.readFile(planFile));
+  plan.budget = { maxTrials: 3, maxTotalTrainSteps: 2, deadlineAt: '2099-01-01T00:00:00Z' };
+  await fs.writeFile(planFile, JSON.stringify(plan));
+  const run = await runCampaign({ planFile });
+  assert.deepEqual(run.result.trials.map((trial) => [trial.id, trial.state]),
+    [['p-1', 'technical_passed'], ['p-0', 'skipped_step_budget'], ['p-2', 'skipped_step_budget']]);
+  assert.equal(run.result.stepsCharged, 2);
+});
+
+test('a null or non-object proposal is a validation error, not a crash', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tmf-prop-null-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const planFile = path.join(dir, 'plan.json');
+  for (const proposal of [null, false, 0, [], 'base.json']) {
+    await fs.writeFile(planFile, JSON.stringify({ format: 'tmf-campaign-v1', id: 'bad', proposal,
+      budget: { maxTrials: 1, maxTotalTrainSteps: 2, deadlineAt: '2099-01-01T00:00:00Z' },
+      policy: { stopOnTechnicalPass: true, rankMetric: 'tuned.holdout.loss', direction: 'min' } }));
+    await assert.rejects(() => loadCampaign(planFile), (err) => !(err instanceof TypeError) &&
+      /campaign\.proposal must be an object/.test(err.message), JSON.stringify(proposal));
+  }
+});
+
+test('generated config names cannot collide across base configs or campaigns', async () => {
+  const { generatedConfigFile } = await import('../src/controller/campaign.mjs');
+  // Ids may contain "." but never "+": with "." separators these two collided.
+  assert.notEqual(generatedConfigFile('/p/cfg.json', 'a.b', 'p-0'), generatedConfigFile('/p/cfg.a.json', 'b', 'p-0'));
+});
+
+test('proposal dimensions may include 0 for knobs where 0 means off', () => {
+  const raw = structuredClone(baseRaw);
+  raw.hyper.weightDecay = 0;
+  const built = buildProposalPool({ proposal: { baseConfigFile: 'base.json', strategy: 'best-neighbor',
+    parameters: [{ path: 'hyper.weightDecay', values: [0, 0.01, 0.1] }] }, baseRaw: raw, baseDir: '/tmp' });
+  assert.equal(built.pool.length, 3);
+  assert.throws(() => buildProposalPool({ proposal: { baseConfigFile: 'base.json', strategy: 'best-neighbor',
+    parameters: [{ path: 'hyper.lr', values: [0, 0.01] }] }, baseRaw, baseDir: '/tmp' }), /strictly increasing valid numbers/);
+});

@@ -47,6 +47,9 @@ export async function loadCampaign(planFile) {
   const hasCandidates = plan.candidates !== undefined;
   if (hasCandidates === (plan.proposal !== undefined)) throw new Error('campaign requires exactly one of candidates or proposal');
   if (hasCandidates && (!Array.isArray(plan.candidates) || plan.candidates.length === 0)) throw new Error('campaign.candidates must be a nonempty array');
+  if (!hasCandidates && (!plan.proposal || typeof plan.proposal !== 'object' || Array.isArray(plan.proposal))) {
+    throw new Error('campaign.proposal must be an object');
+  }
   exactKeys(plan.budget, ['maxTrials', 'maxTotalTrainSteps', 'deadlineAt'], 'campaign.budget');
   const maxTrials = positiveInt(plan.budget.maxTrials, 'campaign.budget.maxTrials');
   const maxTotalTrainSteps = positiveInt(plan.budget.maxTotalTrainSteps, 'campaign.budget.maxTotalTrainSteps');
@@ -125,9 +128,11 @@ export async function loadCampaign(planFile) {
       externalQuality: config.eval.externalQuality ?? null });
     baseConfigSha256 = await sha256File(baseConfigFile);
     for (const item of proposalPool.pool) {
-      const generatedFile = path.join(runRoot, 'campaigns', plan.id, 'proposals', `${item.id}.json`);
-      if (await exists(generatedFile) && sha256Json(await readJson(generatedFile)) !== item.configSha256) {
-        throw new Error(`${item.id}: generated candidate file was changed after proposal`);
+      for (const generatedFile of [generatedConfigFile(baseConfigFile, plan.id, item.id),
+        legacyGeneratedConfigFile(runRoot, plan.id, item.id)]) {
+        if (await exists(generatedFile) && sha256Json(await readJson(generatedFile)) !== item.configSha256) {
+          throw new Error(`${item.id}: generated candidate file was changed after proposal`);
+        }
       }
       snapshots.push({ ...item, jobId: `${plan.id}--${item.id}`,
         datasetDigests, gatesDigest: sha256Json(config.eval.gates),
@@ -150,7 +155,31 @@ export async function loadCampaign(planFile) {
   const input = proposalPool
     ? { planSha256, baseConfigSha256, snapshots: snapshots.map(({ raw, config, ...item }) => item), comparableDigest, qualityRunner }
     : { planSha256, snapshots, comparableDigest, qualityRunner };
-  return { file, baseDir, plan, snapshots, proposalPool, runRoot, input, qualityRunner };
+  return { file, baseDir, plan, snapshots, proposalPool, runRoot, input, qualityRunner,
+    baseConfigFile: proposalPool ? confinedFile(baseDir, plan.proposal.baseConfigFile, 'campaign.proposal.baseConfigFile') : null };
+}
+
+/**
+ * Where a generated proposal config is written: next to the base config, so
+ * loadConfig resolves runRoot, dataset and every other relative path exactly
+ * as it does for the base config. The file is byte-for-byte the candidate the
+ * campaign trained (dataset paths as written, so the training input digest
+ * matches), which makes the recorded configFile usable with tmf status,
+ * evaluate and export.
+ */
+// "+" cannot appear in a campaign or candidate id, so the last two "+"-fields
+// name them unambiguously: two base configs or campaigns can never map to the
+// same file (ids may contain ".", so a "."-separated name could collide).
+export function generatedConfigFile(baseConfigFile, campaignId, candidateId) {
+  const name = path.basename(baseConfigFile).replace(/\.json$/i, '');
+  return path.join(path.dirname(baseConfigFile), `${name}+${campaignId}+${candidateId}.json`);
+}
+
+// Campaigns started before generatedConfigFile wrote proposals under the run
+// root, where their relative paths resolve to the wrong place. Such files are
+// still verified (tampering is still refused) but no longer used.
+function legacyGeneratedConfigFile(runRoot, campaignId, candidateId) {
+  return path.join(runRoot, 'campaigns', campaignId, 'proposals', `${candidateId}.json`);
 }
 
 function previousCandidateOutputs(outputs, snapshots, index) {
@@ -183,9 +212,8 @@ async function adoptLegacyTrialReport({ runRoot, candidate, reportFile }) {
 
 async function materializeProposal(loaded, candidate) {
   if (!candidate.raw) return candidate.configFile;
-  const dir = path.join(loaded.runRoot, 'campaigns', loaded.plan.id, 'proposals');
-  await ensureDir(dir);
-  const file = path.join(dir, `${candidate.id}.json`);
+  const file = generatedConfigFile(loaded.baseConfigFile, loaded.plan.id, candidate.id);
+  await ensureDir(path.dirname(file));
   if (await exists(file)) {
     if (sha256Json(await readJson(file)) !== candidate.configSha256) {
       throw new Error(`${candidate.id}: generated candidate file was changed after proposal`);
@@ -223,18 +251,21 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
   const { plan, snapshots, proposalPool, runRoot, input, qualityRunner } = loaded;
 
   async function runTrial(candidate, previous) {
+    // A skipped candidate is recorded with its id, so proposal selection
+    // counts it as tried: it is never picked (and charged) again.
+    const skipped = (state, extra = {}) => ({ id: candidate.id, jobId: candidate.jobId, state, ...extra });
     if (plan.policy.stopOnTechnicalPass && previous.some((item) => item.state === (qualityRunner ? 'quality_passed' : 'technical_passed'))) {
-      return { state: 'skipped_goal_reached' };
+      return skipped('skipped_goal_reached');
     }
     const spent = previous.reduce((sum, item) => sum + (item.stepsCharged ?? 0), 0);
-    if (spent + candidate.steps > plan.budget.maxTotalTrainSteps) return { state: 'skipped_step_budget' };
+    if (spent + candidate.steps > plan.budget.maxTotalTrainSteps) return skipped('skipped_step_budget');
     if (Date.now() >= Date.parse(plan.budget.deadlineAt)) {
       // The deadline stops *starting* a candidate. One whose training already
       // finished in an interrupted attempt is still evaluated and recorded;
       // one whose training is partial is skipped but its spend is charged.
       const started = await readJobState(runRoot, candidate.jobId);
-      if (!started) return { state: 'skipped_deadline' };
-      if (started.state !== 'succeeded') return { state: 'skipped_deadline', stepsCharged: candidate.steps };
+      if (!started) return skipped('skipped_deadline');
+      if (started.state !== 'succeeded') return skipped('skipped_deadline', { stepsCharged: candidate.steps });
     }
     const configFile = await materializeProposal(loaded, candidate);
     // Train, evaluate and decide strictly on the snapshot taken at submission:
@@ -364,9 +395,19 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
       },
     }));
   steps.push({ name: 'decision', run: async ({ outputs }) => {
-    const trials = proposalPool
+    let trials = proposalPool
       ? Array.from({ length: plan.budget.maxTrials }, (_, i) => outputs[`trial-${i + 1}`])
       : snapshots.map((candidate) => outputs[`candidate-${candidate.id}`]);
+    if (proposalPool) {
+      // A trial recorded by an earlier version names the legacy proposals/
+      // file; report the usable file next to the base config instead (same
+      // verified content).
+      trials = await Promise.all(trials.map(async (item) => {
+        const candidate = item?.id && item.configFile && snapshots.find((entry) => entry.id === item.id);
+        if (!candidate || item.configFile !== legacyGeneratedConfigFile(runRoot, plan.id, item.id)) return item;
+        return { ...item, configFile: await materializeProposal(loaded, candidate) };
+      }));
+    }
     const passed = trials.filter((item) => item.state === (qualityRunner ? 'quality_passed' : 'technical_passed'));
     const ordered = passed.sort((a, b) => plan.policy.direction === 'min' ? a.score - b.score : b.score - a.score);
     const selected = ordered[0] ?? null;

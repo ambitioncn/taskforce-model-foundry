@@ -11,9 +11,16 @@ All notable changes to this project are recorded here. Releases before
   (each declared dataset assigned exactly once to `train`, `validation` or
   `holdout`) and a regex string for `hyper.lora.targets` on hf-peft; 0.6.0
   rejected both although the runtime supports them.
-- builtin-js `hyper.lora.targets` are checked against its layer names
-  (`attn.q`, `attn.k`, `attn.v`, `attn.o`, `ffn.in`, `ffn.out`): a regex string
-  or an unknown name passed validation and failed only at the train step.
+- In lora mode, builtin-js `hyper.lora.targets` are checked against its layer
+  names (`attn.q`, `attn.k`, `attn.v`, `attn.o`, `ffn.in`, `ffn.out`): an
+  unknown name passed validation and failed only at the train step. A string
+  target is refused for builtin-js, which matches layers by exact name.
+- An hf-peft regex string target must compile and contain regex syntax: PEFT
+  matches it against the full module path, so a plain name such as `"q_proj"`
+  matched nothing and failed at the train step (use `["q_proj"]`).
+- `split.datasetAssignments` must assign at least one dataset to `holdout`
+  unless `split.requireNonEmptyHoldout` is `false`, instead of failing at the
+  data step.
 
 ## 0.6.0 - 2026-12-08
 

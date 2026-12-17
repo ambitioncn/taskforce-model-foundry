@@ -49,3 +49,24 @@ test('builtin-js LoRA targets must be its own layer names, not a regex string', 
     assert.ok(validateConfig(c).errors.some((e) => e.at === 'hyper.lora.targets'), JSON.stringify(targets));
   }
 });
+test('builtin-js only checks LoRA targets it would use; hf-peft strings must be usable regexes', () => {
+  const pretrain = exampleConfig(); pretrain.mode = 'pretrain'; pretrain.hyper.lora = { targets: ['q_proj'] };
+  assert.equal(validateConfig(pretrain).ok, true, 'a leftover lora block outside lora mode is unused by builtin-js');
+  const hf = (targets) => { const c = { ...exampleConfig(), backend: 'hf-peft' }; c.model = { ...c.model, modelId: '/m' }; c.hyper.lora = { targets }; return validateConfig(c); };
+  for (const bad of ['q_proj', '(q_proj', '[q']) {
+    assert.ok(hf(bad).errors.some((e) => e.at === 'hyper.lora.targets'), bad);
+  }
+  for (const good of ['.*\\.(q_proj|v_proj)$', '.*(?P<proj>q_proj)$']) {
+    assert.equal(hf(good).ok, true, `${good}: ${JSON.stringify(hf(good).errors)}`);
+  }
+});
+test('fixed assignments need a holdout dataset unless an empty holdout is allowed', () => {
+  const c = exampleConfig(); c.data.config.split = { datasetAssignments: { tasks: 'train' } };
+  assert.ok(validateConfig(c).errors.some((e) => e.at === 'data.config.split.datasetAssignments' && /holdout/.test(e.message)));
+  c.data.config.split.requireNonEmptyHoldout = false;
+  assert.equal(validateConfig(c).ok, true, JSON.stringify(validateConfig(c).errors));
+});
+test('a non-string backend does not add a misleading builtin-js target error', () => {
+  const c = exampleConfig(); c.backend = null; c.hyper.lora = { targets: '.*q' };
+  assert.deepEqual(validateConfig(c).errors.map((e) => e.at), ['backend']);
+});

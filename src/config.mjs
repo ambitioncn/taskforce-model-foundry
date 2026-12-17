@@ -253,7 +253,7 @@ const HYPER_NUMBER_KEYS = ['steps', 'lr', 'batchSize', 'beta1', 'beta2', 'eps', 
 const HYPER_OBJECT_KEYS = ['lora'];
 const HYPER_KEYS = [...HYPER_NUMBER_KEYS, ...HYPER_OBJECT_KEYS];
 
-function validateHyper(errors, at, raw, { backend = null } = {}) {
+function validateHyper(errors, at, raw, { backend = null, mode = null } = {}) {
   const hyper = requireObject(errors, at, raw, {});
   const out = {};
   for (const [key, value] of Object.entries(hyper)) {
@@ -266,7 +266,7 @@ function validateHyper(errors, at, raw, { backend = null } = {}) {
         errors.add(`${at}.${key}`, 'must be an object');
         continue;
       }
-      out[key] = validateLora(errors, `${at}.${key}`, value, { backend });
+      out[key] = validateLora(errors, `${at}.${key}`, value, { backend, mode });
       continue;
     }
     if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
@@ -305,7 +305,7 @@ const LORA_KEYS = ['rank', 'alpha', 'dropout', 'targets'];
 // (TransformerBlock.linears() in src/model/transformer.mjs).
 export const BUILTIN_LORA_TARGETS = ['attn.q', 'attn.k', 'attn.v', 'attn.o', 'ffn.in', 'ffn.out'];
 
-function validateLora(errors, at, lora, { backend = null } = {}) {
+function validateLora(errors, at, lora, { backend = null, mode = null } = {}) {
   for (const [key, value] of Object.entries(lora)) {
     if (!LORA_KEYS.includes(key)) errors.add(`${at}.${key}`, `unknown LoRA key (allowed: ${LORA_KEYS.join(', ')})`);
     else if (key === 'rank' && !(Number.isInteger(value) && value > 0)) errors.add(`${at}.rank`, 'must be a positive integer');
@@ -314,13 +314,29 @@ function validateLora(errors, at, lora, { backend = null } = {}) {
     else if (key === 'targets' && !((typeof value === 'string' && value.trim()) || (Array.isArray(value) && value.length > 0 && value.every((t) => typeof t === 'string' && t.trim())))) {
       errors.add(`${at}.targets`, 'must be a non-empty regex string or array of module names');
     } else if (key === 'targets' && backend === 'builtin-js') {
-      // builtin-js attaches adapters by exact layer name: a regex string was
-      // iterated character by character and failed only at the train step.
+      // builtin-js attaches adapters by exact layer name, and only reads
+      // hyper.lora in lora mode (a leftover block in another mode is unused).
+      if (mode !== 'lora') continue;
       if (typeof value === 'string') {
         errors.add(`${at}.targets`, `builtin-js needs an array of layer names (${BUILTIN_LORA_TARGETS.join(', ')}), not a regex string`);
       } else {
         const unknown = value.filter((t) => !BUILTIN_LORA_TARGETS.includes(t));
         if (unknown.length) errors.add(`${at}.targets`, `unknown builtin-js LoRA target(s) ${unknown.join(', ')} (valid: ${BUILTIN_LORA_TARGETS.join(', ')})`);
+      }
+    } else if (key === 'targets' && typeof value === 'string') {
+      // PEFT treats a string as a regex that must match the whole module path
+      // (model.layers.0.self_attn.q_proj): a plain name like "q_proj" matches
+      // nothing and an invalid pattern fails, both only at the train step.
+      if (!/[\\^$.*+?()[\]{}|]/.test(value)) {
+        errors.add(`${at}.targets`, `a string is a regex over the full module path; use an array for module names (["${value.trim()}"])`);
+      } else if (!/\(\?P[<=]/.test(value)) {
+        // Python-only syntax ((?P<name>…), (?P=name)) is left to PEFT; any
+        // other pattern must also compile as a JavaScript regex.
+        try {
+          new RegExp(value); // eslint-disable-line no-new
+        } catch (err) {
+          errors.add(`${at}.targets`, `is not a valid regex: ${err.message}`);
+        }
       }
     }
   }
@@ -361,6 +377,12 @@ function validateDataConfig(errors, raw, datasets = []) {
             if (actual.size !== assigned.size || [...actual].some((name) => !assigned.has(name))) {
               errors.add(`${at}.${sub}`, 'must assign each declared dataset exactly once, without unknown names');
             }
+          }
+          // The pipeline refuses an empty holdout unless told otherwise; say
+          // so here instead of after the data step has run.
+          if (isPlainObject(subValue) && value.requireNonEmptyHoldout !== false &&
+              !Object.values(subValue).includes('holdout')) {
+            errors.add(`${at}.${sub}`, 'assigns no dataset to holdout (set split.requireNonEmptyHoldout: false to allow that)');
           }
           continue;
         }
@@ -545,7 +567,11 @@ export function validateConfig(raw, { baseDir = process.cwd() } = {}) {
     seed: requireString(errors, 'seed', raw.seed, CONFIG_DEFAULTS.seed),
     model,
     data: { datasets, config: validateDataConfig(errors, dataRaw.config, datasets) },
-    hyper: validateHyper(errors, 'hyper', raw.hyper, { backend: raw.backend ?? CONFIG_DEFAULTS.backend }),
+    hyper: validateHyper(errors, 'hyper', raw.hyper, {
+      // Only a valid backend name selects backend-specific checks.
+      backend: raw.backend === undefined ? CONFIG_DEFAULTS.backend : (typeof raw.backend === 'string' ? raw.backend : null),
+      mode,
+    }),
     budget: validateBudget(errors, 'budget', raw.budget),
     trainBudget: validateTrainBudget(errors, 'trainBudget', raw.trainBudget),
     eval: validateEval(errors, 'eval', raw.eval),

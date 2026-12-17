@@ -191,8 +191,15 @@ persists a campaign state, audit log, per-candidate job states and evaluation
 reports. If the worker exits unexpectedly, or is stopped by the system (a
 unit stop, logout or shutdown sends SIGTERM), `status` reports `interrupted`;
 run `start` again to continue from completed step receipts. Only `tmf campaign
-cancel` (or SIGINT) is an operator cancel, which needs `--resume-cancelled`. For a supervised
-foreground run use `tmf campaign run --plan campaign.json`.
+cancel` (or SIGINT) is an operator cancel, which needs `--resume-cancelled`.
+The first `start` records `TMF_DEVICE` (default `cpu`) and `TMF_PYTHON`
+(default `python3`, as written) and the worker trains every trial with them;
+a later `start` from a shell with different values is refused
+(`JOB_INPUT_CHANGED`, exit 2) instead of training the remaining trials on
+another device or interpreter. Use the same values, or a new campaign id.
+(Campaigns started before this was recorded are pinned at their next start.)
+For a supervised foreground run use `tmf campaign run --plan campaign.json`,
+which uses the current shell's environment.
 The direct fallback is not guaranteed to survive a host's cgroup shutdown;
 use a service manager for that durability requirement. A failed campaign is
 terminal and requires a new campaign id after the underlying issue is fixed.

@@ -78,6 +78,14 @@ All notable changes to this project are recorded here. Releases before
 - An unsafe job id for `tmf train --background`, `tmf evaluate --background`,
   `train-status` or `evaluate-status` is a usage error (`JOB_ID_INVALID`,
   exit 2) instead of an uncoded error with a stack trace.
+- `tmf campaign start` records `TMF_DEVICE` and `TMF_PYTHON` and its worker
+  trains every trial with them. A restart (after an interruption or with
+  `--resume-cancelled`) from a shell with other values is refused; before,
+  a campaign started on `cuda` and resumed without `TMF_DEVICE` trained its
+  remaining trials on CPU. Background campaign liveness accepts a systemd
+  unit that is `activating`/`reloading` (or unreadable) as alive, as
+  background train/evaluate requests already did, so a restart cannot start
+  a second worker beside one that is still starting.
 
 ### Behaviour changes
 
@@ -88,6 +96,7 @@ All notable changes to this project are recorded here. Releases before
 | Evaluate and export refuse checkpoints or data reports changed after training (`CHECKPOINT_CHANGED`) | Evaluate the files the job produced, or train a new `--job` id |
 | hf-peft: a prompt+completion record whose prompt ends in whitespace now trains (and is scored) on its whole completion; before, the first completion token was masked, often leaving only EOS supervised. Training on such data changes results, and a resumed job whose examples are affected trains differently from its earlier checkpoints | Retrain affected jobs under a new `--job` id to compare; holdout loss of such records is now measured over the whole completion and is not comparable with earlier reports |
 | A campaign candidate whose training diverges is recorded as `trial_failed` (with `reason`, steps charged) and the campaign continues; before, the whole campaign failed | Treat `trial_failed` like `technical_failed` when reading campaign results; lower the candidate's learning rate |
+| Restarting a background campaign with a different `TMF_DEVICE` or `TMF_PYTHON` than its first `start` is refused (`JOB_INPUT_CHANGED`, exit 2) | Restart from a shell with the original values, or use a new campaign id. Campaigns started before the upgrade are pinned at their next start |
 
 ## 0.6.0 - 2026-12-08
 

@@ -238,6 +238,74 @@ test('a system stop of the campaign worker is resumable by start; an operator ca
   assert.equal(again.state, 'cancelled', 'an operator cancel needs an explicit resumeCancelled');
 });
 
+test('a background campaign restart must use the device and interpreter it was started with', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const keys = ['TMF_BACKGROUND_LAUNCHER', 'TMF_DEVICE', 'TMF_PYTHON'];
+  const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  t.after(() => { for (const key of keys) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key]; });
+  process.env.TMF_BACKGROUND_LAUNCHER = 'direct';
+  delete process.env.TMF_DEVICE;
+  delete process.env.TMF_PYTHON;
+  const { startCampaign, backgroundCampaignStatus } = await import('../src/controller/background.mjs');
+  // An earlier worker, started on cuda, was stopped by the system.
+  const campaignDir = path.join(dir, '.tmf-run', 'campaigns', 'fixture');
+  const attemptDir = path.join(campaignDir, 'controller-attempt-1');
+  await fs.mkdir(attemptDir, { recursive: true });
+  await fs.writeFile(path.join(attemptDir, 'worker-result.json'), JSON.stringify({ state: 'interrupted', attempt: 1 }));
+  const launch = { launcher: 'direct', restartDurable: false, pid: 999999999, attempt: 1, requestId: 'x', campaignId: 'fixture',
+    runtime: { device: 'cuda', pythonBin: '/opt/venv/bin/python' }, startedAt: '2020-01-01T00:00:00.000Z',
+    workerResultFile: path.join(attemptDir, 'worker-result.json'), logFile: path.join(attemptDir, 'worker.log') };
+  const launchFile = path.join(campaignDir, 'controller-launch.json');
+  await fs.writeFile(launchFile, JSON.stringify(launch));
+  await assert.rejects(startCampaign({ planFile }), (err) => err.code === 'JOB_INPUT_CHANGED'
+    && /started with TMF_DEVICE=cuda, TMF_PYTHON=\/opt\/venv\/bin\/python, not TMF_DEVICE=cpu, TMF_PYTHON=python3/.test(err.message));
+  process.env.TMF_DEVICE = 'cuda';
+  await assert.rejects(startCampaign({ planFile }), /started with TMF_PYTHON=\/opt\/venv\/bin\/python, not TMF_PYTHON=python3/);
+  await assert.rejects(fs.stat(path.join(campaignDir, 'controller-attempt-2')), /ENOENT/, 'a refused restart starts nothing');
+  // A launch record from before runtimes were recorded stays resumable, and
+  // the restart is pinned from then on.
+  delete process.env.TMF_DEVICE;
+  const { runtime, ...legacy } = launch;
+  await fs.writeFile(launchFile, JSON.stringify(legacy));
+  const resumed = await startCampaign({ planFile });
+  assert.equal(resumed.reused, false);
+  assert.deepEqual(resumed.launch.runtime, { device: 'cpu', pythonBin: 'python3' });
+  const request = JSON.parse(await fs.readFile(path.join(campaignDir, 'controller-attempt-2', 'request.json')));
+  assert.equal(request.device, 'cpu');
+  assert.equal(request.pythonBin, 'python3');
+  const deadline = Date.now() + 90000;
+  let status;
+  while (Date.now() < deadline) {
+    status = await backgroundCampaignStatus({ planFile });
+    if (status.workerResult) break;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  assert.equal(status.workerResult?.state, 'succeeded', JSON.stringify(status.workerResult));
+});
+
+test('a campaign unit that systemd reports as activating is alive, as for train and evaluate requests', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const bin = path.join(dir, 'bin');
+  await fs.mkdir(bin);
+  // `systemctl is-active` prints the state and exits non-zero for anything but active.
+  await fs.writeFile(path.join(bin, 'systemctl'), '#!/bin/sh\necho activating\nexit 3\n', { mode: 0o755 });
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${bin}:${savedPath}`;
+  t.after(() => { process.env.PATH = savedPath; });
+  const campaignDir = path.join(dir, '.tmf-run', 'campaigns', 'fixture');
+  const attemptDir = path.join(campaignDir, 'controller-attempt-1');
+  await fs.mkdir(attemptDir, { recursive: true });
+  await fs.writeFile(path.join(campaignDir, 'controller-launch.json'), JSON.stringify({ launcher: 'systemd',
+    unit: 'tmf-campaign-test-1', restartDurable: true, attempt: 1, requestId: 'x', campaignId: 'fixture',
+    startedAt: '2020-01-01T00:00:00.000Z', workerResultFile: path.join(attemptDir, 'worker-result.json') }));
+  const { backgroundCampaignStatus, startCampaign } = await import('../src/controller/background.mjs');
+  const status = await backgroundCampaignStatus({ planFile });
+  assert.equal(status.workerActive, true);
+  assert.notEqual(status.state, 'interrupted');
+  const again = await startCampaign({ planFile });
+  assert.equal(again.reused, true, 'no second worker while the unit is starting');
+});
+
 test('the campaign charges the steps a candidate actually trains, not just hyper.steps', async (t) => {
   const { dir, planFile } = await fixture(t, { candidateCount: 1 });
   const file = path.join(dir, 'candidate-0.json');

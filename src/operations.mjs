@@ -75,7 +75,7 @@ const ACTIONS = {
     summary: 'Score base vs trained model on the independent holdout and apply gates.',
     params: ['configFile', 'jobId', 'gates', 'reportFile', 'maxNewTokens', 'background', 'retry'],
     compute: true,
-    handler: (ctx, p) => p.background
+    handler: (ctx, p) => (api.assertMaxNewTokens(p.maxNewTokens), p.background)
       ? startBackgroundEvaluation({ baseDir: ctx.baseDir, configFile: p.configFile ?? ctx.configFile ?? null, jobId: p.jobId, gates: p.gates ?? null, reportFile: p.reportFile ?? null, maxNewTokens: p.maxNewTokens ?? null, retry: p.retry ?? false })
       : api.evaluate({ baseDir: ctx.baseDir, configFile: p.configFile ?? ctx.configFile ?? null, jobId: p.jobId ?? null, gates: p.gates ?? null, reportFile: p.reportFile ?? null, maxNewTokens: p.maxNewTokens ?? null }),
   },

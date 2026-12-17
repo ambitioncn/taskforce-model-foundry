@@ -10,7 +10,7 @@ import path from 'node:path';
 import { copyFile, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { ensureDir, writeJson, writeFileAtomic, exists } from '../core/fsx.mjs';
 import { sha256File, sha256Json, stableStringify } from '../core/hash.mjs';
-import { DEFAULT_GATES } from '../eval/gates.mjs';
+import { DEFAULT_GATES, evaluateGates } from '../eval/gates.mjs';
 import { usesDemoGates } from '../config.mjs';
 import { VERSION } from '../version.mjs';
 import { assertReportIntegrity } from '../jobs/evaluate.mjs';
@@ -277,6 +277,16 @@ export function assertReportMatchesProject(report, { config, artifacts }) {
     throw new ExportBlockedError(
       'export blocked: the evaluation used gates that differ from the project\'s eval.gates policy; re-evaluate with the project gates',
       { status: 'gates_not_project_policy' },
+    );
+  }
+  // The report digest is an integrity check, not a signature: anyone who can
+  // write the file can recompute it. Re-derive the verdict from the reported
+  // metrics so a flipped verdict or gate result cannot be exported.
+  const recomputed = evaluateGates(report.metrics ?? {}, projectGates);
+  if (!recomputed.passed) {
+    throw new ExportBlockedError(
+      `export blocked: the report's metrics do not pass the project gates (${recomputed.summary}${recomputed.failed.length ? `: ${recomputed.failed.map((f) => f.reason).join('; ')}` : ''}), whatever its verdict says`,
+      { status: 'verdict_mismatch', failed: recomputed.failed.map((f) => f.id) },
     );
   }
   const reportJob = report.lineage?.jobId ?? null;

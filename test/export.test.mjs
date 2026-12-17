@@ -58,7 +58,7 @@ function passedReport(overrides = {}) {
     independence: { verdict: 'independent' },
     metrics: {
       baseline: { holdout: { loss: 2.4, exactMatch: { accuracy: 0.04 } } },
-      tuned: { holdout: { loss: 0.9, exactMatch: { accuracy: 0.5 } } },
+      tuned: { holdout: { loss: 0.9, exactMatch: { accuracy: 0.5, correct: 12, total: 24 } } },
       improvement: { holdoutLossRelative: 0.625, exactMatchAbsolute: 0.46, validationLossRelative: 0.6 },
     },
     gates: {

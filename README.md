@@ -81,6 +81,9 @@ objective; unfinished work must be continued or reported as blocked.
 | `tmf synth` | Generate a synthetic corpus |
 | `tmf train` | Run a real post-training job (resumable, cancellable with `Ctrl-C`) |
 | `tmf status <jobId>` | Durable job state and recent audit events |
+| `tmf evaluate --job <id>` | Independent baseline-vs-tuned evaluation on the holdout, gated (`--background` for a worker) |
+| `tmf train-status` / `evaluate-status` / `train-cancel` | Follow or cancel a background worker by request ID |
+| `tmf export --job <id>` | Package a deliverable bundle; refused unless the evaluation passed the project gates |
 | `tmf campaign start/status/cancel --plan <file>` | Independent background campaign lifecycle |
 | `tmf campaign run --plan <file>` | Supervised foreground campaign run |
 

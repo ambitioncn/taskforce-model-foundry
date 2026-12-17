@@ -98,6 +98,11 @@ All notable changes to this project are recorded here. Releases before
   are in the source checkout rather than the npm package, and the README says
   the test suite needs Node.js 22 (the toolkit itself still runs on 20).
 
+- Background workers: an HF cache path starting with `~` is expanded and one
+  containing `$` is passed on for huggingface_hub to expand, instead of being
+  made relative to the caller's directory. A background campaign's
+  `TMF_PYTHON` is pinned as the resolved interpreter path.
+
 ### Behaviour changes
 
 | Change | What to do |
@@ -105,7 +110,7 @@ All notable changes to this project are recorded here. Releases before
 | Generated proposal configs are written next to the base config as `<base>+<campaign id>+<candidate id>.json`, not under `<runRoot>/campaigns/<id>/proposals/`, and are kept as the campaign's record | Exclude the pattern from version control if needed. For a campaign that finished before the upgrade, copy its old generated file next to the base config under the new name to evaluate or export it |
 | Exact match generates up to `model.maxSeqLen` tokens by default | Pass `--max-new-tokens` (or `maxNewTokens`) to keep a shorter length |
 | Evaluate and export refuse checkpoints or data reports changed after training (`CHECKPOINT_CHANGED`) | Evaluate the files the job produced, or train a new `--job` id |
-| hf-peft: a prompt+completion record whose prompt ends in whitespace now trains (and is scored) on its whole completion; before, the first completion token was masked, often leaving only EOS supervised. Training on such data changes results, and a resumed job whose examples are affected trains differently from its earlier checkpoints | Retrain affected jobs under a new `--job` id to compare; holdout loss of such records is now measured over the whole completion and is not comparable with earlier reports |
+| hf-peft: a prompt+completion record whose prompt ends in whitespace now trains (and is scored) on its whole completion; before, the first completion token was masked, often leaving only EOS supervised. Training on such data changes results. The label encoding is part of the run binding, so an hf-peft job interrupted before the upgrade does not continue its old checkpoints: they are moved to `stale-checkpoints-*` and the train step starts over | Retrain affected jobs under a new `--job` id to compare; holdout loss of such records is now measured over the whole completion and is not comparable with earlier reports |
 | A campaign candidate whose training diverges is recorded as `trial_failed` (with `reason`, steps charged) and the campaign continues; before, the whole campaign failed | Treat `trial_failed` like `technical_failed` when reading campaign results; lower the candidate's learning rate |
 | Restarting a background campaign with a different `TMF_DEVICE` or `TMF_PYTHON` than its first `start` is refused (`JOB_INPUT_CHANGED`, exit 2) | Restart from a shell with the original values, or use a new campaign id. Campaigns started before the upgrade are pinned at their next start |
 

@@ -269,8 +269,10 @@ function validateHyper(errors, at, raw, { backend = null, mode = null } = {}) {
       out[key] = validateLora(errors, `${at}.${key}`, value, { backend, mode });
       continue;
     }
-    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-      errors.add(`${at}.${key}`, 'must be a finite number greater than 0');
+    // 0 turns weight decay, gradient clipping or warmup off.
+    const zeroAllowed = ['weightDecay', 'clipNorm', 'warmupRatio'].includes(key);
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || (value === 0 && !zeroAllowed)) {
+      errors.add(`${at}.${key}`, zeroAllowed ? 'must be a finite number of at least 0' : 'must be a finite number greater than 0');
       continue;
     }
     if ((key === 'steps' || key === 'batchSize') && !Number.isInteger(value)) {

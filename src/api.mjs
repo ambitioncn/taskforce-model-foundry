@@ -307,7 +307,7 @@ export async function evaluate({
   artifacts = null,
   gates = null,
   reportFile = null,
-  maxNewTokens = 48,
+  maxNewTokens = null,
 } = {}) {
   const resolved = config ?? (await loadConfig({ file: configFile, baseDir })).config;
   await ensureBackends();
@@ -340,7 +340,9 @@ export async function evaluate({
       externalQualityContractDigest: resolvedArtifacts.externalQuality ? sha256Json(resolvedArtifacts.externalQuality) : null,
     },
     reportFile: file,
-    maxNewTokens,
+    // Long enough for any completion the model can produce: a fixed 48 made
+    // every longer completion an exact-match miss whatever the model did.
+    maxNewTokens: maxNewTokens ?? resolved.model.maxSeqLen,
     jobId: resolvedArtifacts.jobId,
   });
   return { artifacts: resolvedArtifacts, report };

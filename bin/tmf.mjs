@@ -51,6 +51,7 @@ Options:
       --job <id>         Job id (train/evaluate/export/status)
       --out <dir>        Output directory (synth/init: default data; export: bundle dir)
       --report <file>    export: reuse an existing eval report instead of re-evaluating
+      --max-new-tokens <n>  evaluate: generation length for exact match (default: model.maxSeqLen)
       --quality-report <file>  export: predeclared external quality evidence
       --bundle-version <v>     export: version label written into the bundle
       --count <n>        Record count (synth/init, default: 160)
@@ -83,6 +84,13 @@ function parseArgs(argv) {
       case '--job': opts.job = next(); break;
       case '--out': opts.out = next(); break;
       case '--report': opts.report = next(); break;
+      case '--max-new-tokens': {
+        const raw = next();
+        const value = Number(raw);
+        if (!Number.isInteger(value) || value < 1) throw new UsageError(`--max-new-tokens must be a positive integer, got ${raw}`);
+        opts.maxNewTokens = value;
+        break;
+      }
       case '--quality-report': opts.qualityReport = next(); break;
       case '--bundle-version': opts.bundleVersion = next(); break;
       case '--count': {
@@ -295,6 +303,7 @@ async function cmdEvaluate(opts, baseDir) {
     if (!opts.job) throw new UsageError('background evaluation requires --job <stable-id>');
     const receipt = await startBackgroundEvaluation({
       baseDir, configFile: file, jobId: opts.job, reportFile: opts.report ? path.resolve(baseDir, opts.report) : null, retry: opts.retry,
+      maxNewTokens: opts.maxNewTokens ?? null,
     });
     out(opts, receipt, [`evaluation request ${receipt.requestId}: ${receipt.state}`, `status: tmf evaluate-status ${opts.job} ${receipt.requestId} --config ${file}`]);
     return receipt.state === 'failed' ? 1 : 0;
@@ -302,11 +311,12 @@ async function cmdEvaluate(opts, baseDir) {
   if (opts.retry) throw new UsageError('--retry requires --background');
   const { artifacts, report } = await evaluate({
     config, baseDir, jobId: opts.job ?? null, reportFile: opts.report ? path.resolve(baseDir, opts.report) : null,
+    maxNewTokens: opts.maxNewTokens ?? null,
   });
   const ok = report.verdict.status === 'passed';
   out(opts, { configFile: file, artifacts, report }, [
     `evaluation ${report.verdict.status}: ${report.verdict.summary}`,
-    `holdout records: ${report.inputs?.splits?.holdout ?? '?'}  leakage: ${report.independence?.leaked?.length ?? 0}`,
+    `holdout records: ${report.inputs?.splits?.holdout ?? '?'}  independent of train: ${report.independence?.ok === true ? 'yes' : 'no'}`,
     ...report.gates.results.map((g) => `  [${g.ok ? 'ok ' : 'FAIL'}] ${g.id}: ${gateLine(g)}`),
     `report: ${report.reportFile ?? '(not written)'}`,
   ]);
@@ -336,6 +346,10 @@ async function cmdExport(opts, baseDir) {
       evalReport = await readJson(reportFile);
     } catch (err) {
       throw new UsageError(`eval report ${reportFile} is not valid JSON: ${err.message}`);
+    }
+    // null/false/0 would otherwise read as "no report" and re-evaluate.
+    if (!evalReport || typeof evalReport !== 'object' || Array.isArray(evalReport)) {
+      throw new UsageError(`eval report ${reportFile} must be a JSON object`);
     }
   }
   try {
@@ -381,7 +395,7 @@ async function cmdStatus(opts, baseDir, rest) {
     `job ${jobId}: ${report.state.state} (attempt ${report.state.attempt ?? 1})`,
     `steps: ${stepNames(report.state.completedSteps).join(' -> ') || '(none)'}`,
     `audit events: ${report.auditCount}`,
-    ...report.audit.map((e) => `  ${e.at ?? ''} ${e.event}`),
+    ...report.audit.map((e) => `  ${e.ts ?? ''} ${e.event}`),
   ]);
   return 0;
 }
@@ -496,7 +510,7 @@ main(process.argv.slice(2)).then((code) => process.exit(code), (err) => {
   // foreign directory is a usage problem (2); a job held by another runner is
   // an operational one (1).
   const KNOWN = {
-    JOB_EXISTS: 2, JOB_INPUT_CHANGED: 2, EXPORT_TARGET_NOT_EMPTY: 2, JOB_TERMINAL: 2, REPORT_INVALID: 2,
+    JOB_EXISTS: 2, JOB_INPUT_CHANGED: 2, EXPORT_TARGET_NOT_EMPTY: 2, JOB_TERMINAL: 2, REPORT_INVALID: 2, JOB_ID_INVALID: 2,
     JOB_LOCKED: 1, JOB_NOT_FOUND: 1, JOB_NOT_SUCCEEDED: 1, SPLIT_CHANGED: 1, CHECKPOINT_CHANGED: 1,
   };
   if (Object.hasOwn(KNOWN, err?.code ?? '')) {

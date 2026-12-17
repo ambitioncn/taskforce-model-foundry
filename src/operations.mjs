@@ -76,8 +76,8 @@ const ACTIONS = {
     params: ['configFile', 'jobId', 'gates', 'reportFile', 'maxNewTokens', 'background', 'retry'],
     compute: true,
     handler: (ctx, p) => p.background
-      ? startBackgroundEvaluation({ baseDir: ctx.baseDir, configFile: p.configFile ?? ctx.configFile ?? null, jobId: p.jobId, gates: p.gates ?? null, reportFile: p.reportFile ?? null, maxNewTokens: p.maxNewTokens ?? 48, retry: p.retry ?? false })
-      : api.evaluate({ baseDir: ctx.baseDir, configFile: p.configFile ?? ctx.configFile ?? null, jobId: p.jobId ?? null, gates: p.gates ?? null, reportFile: p.reportFile ?? null, maxNewTokens: p.maxNewTokens ?? 48 }),
+      ? startBackgroundEvaluation({ baseDir: ctx.baseDir, configFile: p.configFile ?? ctx.configFile ?? null, jobId: p.jobId, gates: p.gates ?? null, reportFile: p.reportFile ?? null, maxNewTokens: p.maxNewTokens ?? null, retry: p.retry ?? false })
+      : api.evaluate({ baseDir: ctx.baseDir, configFile: p.configFile ?? ctx.configFile ?? null, jobId: p.jobId ?? null, gates: p.gates ?? null, reportFile: p.reportFile ?? null, maxNewTokens: p.maxNewTokens ?? null }),
   },
   evaluate_status: {
     summary: 'Read a durable background evaluation receipt without consuming compute.',
@@ -144,7 +144,7 @@ export const PARAM_SCHEMA = Object.freeze({
     },
   },
   reportFile: { type: 'string', description: 'Evaluation report path.' },
-  maxNewTokens: { type: 'integer', description: 'Generation budget per eval sample.' },
+  maxNewTokens: { type: 'integer', description: 'Generation budget per eval sample (default: model.maxSeqLen).' },
   background: { type: 'boolean', description: 'Run in an independent worker and return a request id.' },
   retry: { type: 'boolean', description: 'Explicitly retry a failed or interrupted request.' },
   requestId: { type: 'string', description: 'Background request id.' },

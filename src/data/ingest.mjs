@@ -78,6 +78,17 @@ async function listFiles(target) {
   return out;
 }
 
+// JSON.parse errors quote the input around the failure ("apiKey": sk-live…),
+// and ingest errors are kept in data-report.json, which ships in export
+// bundles: record only that the row was not valid JSON, never its text.
+function errorReason(err) {
+  if (err instanceof SyntaxError) {
+    const position = /position (\d+)/.exec(err.message)?.[1];
+    return position ? `invalid JSON at position ${position}` : 'invalid JSON';
+  }
+  return err.message;
+}
+
 function pickFields(obj, dataset) {
   const prompt = obj[dataset.promptField];
   const completion = obj[dataset.completionField];
@@ -128,7 +139,7 @@ export async function ingestDataset(descriptor, index = 0, { baseDir = process.c
           const fields = pickFields(JSON.parse(line), dataset);
           records.push(makeRecord(dataset, fields, sourceRecord(dataset, { file: relative, line: i + 1, rawSha256: sha256(line) })));
         } catch (err) {
-          errors.push({ file: relative, line: i + 1, reason: err.message });
+          errors.push({ file: relative, line: i + 1, reason: errorReason(err) });
         }
       }
     } else if (format === 'json') {
@@ -141,11 +152,11 @@ export async function ingestDataset(descriptor, index = 0, { baseDir = process.c
             const raw = JSON.stringify(item);
             records.push(makeRecord(dataset, fields, sourceRecord(dataset, { file: relative, line: i + 1, rawSha256: sha256(raw) })));
           } catch (err) {
-            errors.push({ file: relative, line: i + 1, reason: err.message });
+            errors.push({ file: relative, line: i + 1, reason: errorReason(err) });
           }
         });
       } catch (err) {
-        errors.push({ file: relative, line: 0, reason: `invalid json: ${err.message}` });
+        errors.push({ file: relative, line: 0, reason: errorReason(err) });
       }
     } else if (format === 'csv') {
       const delimiter = path.extname(file).toLowerCase() === '.tsv' ? '\t' : ',';
@@ -158,7 +169,7 @@ export async function ingestDataset(descriptor, index = 0, { baseDir = process.c
           const fields = pickFields(obj, dataset);
           records.push(makeRecord(dataset, fields, sourceRecord(dataset, { file: relative, line: i + 1, rawSha256: sha256(rows[i].join(delimiter)) })));
         } catch (err) {
-          errors.push({ file: relative, line: i + 1, reason: err.message });
+          errors.push({ file: relative, line: i + 1, reason: errorReason(err) });
         }
       }
     } else {

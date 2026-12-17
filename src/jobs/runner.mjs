@@ -168,15 +168,21 @@ export class JobBudget {
  * different directory (separators, `.`/`..`, NUL) is rejected rather than
  * joined into a path.
  */
+function jobIdInvalid(message) {
+  const err = new Error(message);
+  err.code = 'JOB_ID_INVALID';
+  return err;
+}
+
 export function assertJobIdConfined(root, jobId) {
   if (typeof jobId !== 'string' || jobId.length === 0 || jobId.length > 200 ||
       jobId === '.' || jobId === '..' || /[/\\\0]/.test(jobId)) {
-    throw new Error(`unsafe jobId ${JSON.stringify(jobId)}: a job id must name a single directory under the run root`);
+    throw jobIdInvalid(`unsafe jobId ${JSON.stringify(jobId)}: a job id must name a single directory under the run root`);
   }
   const base = path.resolve(root);
   const dir = path.resolve(base, jobId);
   if (path.dirname(dir) !== base) {
-    throw new Error(`unsafe jobId ${JSON.stringify(jobId)}: resolves outside the run root`);
+    throw jobIdInvalid(`unsafe jobId ${JSON.stringify(jobId)}: resolves outside the run root`);
   }
   return dir;
 }

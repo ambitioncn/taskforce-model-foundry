@@ -21,6 +21,19 @@ All notable changes to this project are recorded here. Releases before
 - `split.datasetAssignments` must assign at least one dataset to `holdout`
   unless `split.requireNonEmptyHoldout` is `false`, instead of failing at the
   data step.
+- A full-finetune or pretrain bundle's `inference.md` recipe loads
+  `weights/tuned.json`; it loaded the untrained base checkpoint.
+- Evaluate and export refuse a checkpoint or data report changed after
+  training (`CHECKPOINT_CHANGED`, exit 1): an edited adapter was evaluated and
+  exported under the original job's lineage.
+- Ingest errors no longer copy the offending input into `data-report.json`
+  (JSON parse errors quoted it, and the report ships in export bundles).
+- Exact match generates up to `model.maxSeqLen` tokens (was a fixed 48, so a
+  longer completion could never match); `tmf evaluate --max-new-tokens` sets it.
+- `hyper.weightDecay`, `clipNorm` and `warmupRatio` accept `0` (off).
+- `tmf export --report` refuses a report file that is not a JSON object
+  instead of re-evaluating; an unsafe job id is a usage error
+  (`JOB_ID_INVALID`, exit 2); `tmf status` prints audit timestamps.
 
 ## 0.6.0 - 2026-12-08
 

@@ -824,3 +824,13 @@ test('ingest treats JSON null fields as absent, not as the string "null"', async
   assert.equal(doc.prompt ?? null, null);
   assert.ok(!records.some((r) => r.prompt === 'null' || r.completion === 'null'));
 });
+
+test('ingest errors never record the offending input text', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'tmf-ingest-err-'));
+  const file = path.join(dir, 'rows.jsonl');
+  await writeFile(file, '{"text": "fine row about tickets"}\n{"text": "x", "apiKey": sk-live-abcdefghijklmnop}\n');
+  const { errors } = await ingestAll([{ name: 'rows', path: file, format: 'jsonl', license: 'synthetic' }], { baseDir: dir });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].reason, /invalid JSON/);
+  assert.doesNotMatch(JSON.stringify(errors), /sk-live|apiKey/);
+});

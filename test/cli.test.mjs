@@ -449,7 +449,7 @@ test('an exported bundle runs its own inference.md recipe and describes its data
   const code = recipe.match(/```js\n([\s\S]*?)```/)[1]
     .replace("from 'taskforce-model-foundry'", `from ${JSON.stringify(path.join(repo, 'src', 'index.mjs'))}`)
     .replace("'<your prompt>'", "'hello'") + '\nconsole.log(JSON.stringify({ ok: typeof out === "string" }));';
-  assert.match(code, /maxNewTokens: 48/);
+  assert.match(code, new RegExp(`maxNewTokens: ${config.model.maxSeqLen}`));
   const ran = await run(process.execPath, ['--input-type=module', '-e', code], { cwd: out });
   assert.equal(JSON.parse(ran.stdout.trim().split('\n').pop()).ok, true);
 
@@ -595,4 +595,86 @@ test('init with a config in a subdirectory, and data.config / hyper.lora validat
   assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
   await fs.writeFile(configFile, JSON.stringify({ ...config, data: { ...config.data, config: { split: { train: null } } } }));
   assert.notEqual((await tmf(['config', 'validate', '-C', dir, '-c', 'conf/tmf.config.json'])).code, 0, 'null must not override a default');
+});
+
+test('a full-finetune bundle\'s inference.md recipe serves the tuned weights', async () => {
+  const dir = await tmpdir('fullrecipe');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.mode = 'full-finetune';
+  config.hyper = { ...config.hyper, steps: 15 };
+  config.eval = { gates: [{ id: 'loss_finite', metric: 'tuned.holdout.loss', comparator: 'lte', threshold: 1000 }] };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'ff', '--json'])).code, 0);
+  assert.equal((await tmf(['evaluate', '-C', dir, '--job', 'ff', '--json'])).code, 0);
+  const out = path.join(dir, 'bundle');
+  const exported = await tmf(['export', '-C', dir, '--job', 'ff', '--out', out, '--json']);
+  assert.equal(exported.code, 0, exported.stdout + exported.stderr);
+  const recipe = await fs.readFile(path.join(out, 'inference.md'), 'utf8');
+  const entry = JSON.stringify(path.join(repo, 'src', 'index.mjs'));
+  const code = recipe.match(/```js\n([\s\S]*?)```/)[1]
+    .replace("from 'taskforce-model-foundry'", `from ${entry}`)
+    .replace("'<your prompt>'", "'route\\nsubject: billing refund'")
+    + `\nconst tuned = await backend.loadModel({ file: 'weights/tuned.json' });
+const direct = await backend.generate({ handle: tuned, prompt: 'route\\nsubject: billing refund', maxNewTokens: ${config.model.maxSeqLen} });
+console.log(JSON.stringify({ same: out === direct }));`;
+  assert.match(code, /weights\/tuned\.json/);
+  const ran = await run(process.execPath, ['--input-type=module', '-e', code], { cwd: out });
+  assert.equal(JSON.parse(ran.stdout.trim().split('\n').pop()).same, true, 'the recipe serves the tuned checkpoint');
+});
+
+test('evaluate and export refuse a checkpoint or data report edited after training', async () => {
+  const dir = await tmpdir('ckpt');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.hyper = { ...config.hyper, steps: 10 };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'c1', '--json'])).code, 0);
+  const adapter = path.join(dir, '.tmf-run', 'c1', 'model', 'adapter.json');
+  const original = await fs.readFile(adapter, 'utf8');
+  await fs.writeFile(adapter, original.replace(/"meta":\{/, '"meta":{"edited":true,'));
+  for (const args of [['evaluate', '--job', 'c1'], ['export', '--job', 'c1', '--out', path.join(dir, 'b')]]) {
+    const run = await tmf([...args, '-C', dir, '--json']);
+    assert.equal(run.code, 1, `${args[0]}: ${run.stdout}${run.stderr}`);
+    assert.equal(JSON.parse(run.stdout).code, 'CHECKPOINT_CHANGED');
+  }
+  await fs.writeFile(adapter, original);
+  const report = path.join(dir, '.tmf-run', 'c1', 'data', 'data-report.json');
+  const data = JSON.parse(await fs.readFile(report, 'utf8'));
+  data.report.accepted = (data.report.accepted ?? 0) + 1;
+  await fs.writeFile(report, JSON.stringify(data));
+  const evaluate = await tmf(['evaluate', '-C', dir, '--job', 'c1', '--json']);
+  assert.equal(JSON.parse(evaluate.stdout).code, 'CHECKPOINT_CHANGED', evaluate.stdout + evaluate.stderr);
+});
+
+test('CLI details: report objects, generation length, zero optimizer knobs, job id and status output', async () => {
+  const dir = await tmpdir('details');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  // 0 turns weight decay, clipping and warmup off.
+  config.hyper = { ...config.hyper, steps: 6, weightDecay: 0, clipNorm: 0, warmupRatio: 0 };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  const validate = await tmf(['config', 'validate', '-C', dir]);
+  assert.equal(validate.code, 0, validate.stdout + validate.stderr);
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'd1', '--json'])).code, 0);
+  // Exact match generates up to model.maxSeqLen unless told otherwise.
+  const evaluate = await tmf(['evaluate', '-C', dir, '--job', 'd1', '--json']);
+  assert.equal(JSON.parse(evaluate.stdout).report.execution.maxNewTokens, config.model.maxSeqLen);
+  const shorter = await tmf(['evaluate', '-C', dir, '--job', 'd1', '--max-new-tokens', '20', '--json']);
+  assert.equal(JSON.parse(shorter.stdout).report.execution.maxNewTokens, 20);
+  // A report file that is not an object is refused instead of re-evaluating.
+  await fs.writeFile(path.join(dir, 'null.json'), 'null');
+  const pinned = await tmf(['export', '-C', dir, '--job', 'd1', '--report', 'null.json', '--out', path.join(dir, 'b')]);
+  assert.equal(pinned.code, 2, pinned.stdout + pinned.stderr);
+  assert.match(pinned.stderr, /must be a JSON object/);
+  // An unsafe job id is a usage error.
+  const unsafe = await tmf(['status', '../x', '-C', dir, '--json']);
+  assert.equal(unsafe.code, 2, unsafe.stdout + unsafe.stderr);
+  assert.equal(JSON.parse(unsafe.stdout).code, 'JOB_ID_INVALID');
+  // tmf status shows audit timestamps.
+  const status = await tmf(['status', 'd1', '-C', dir]);
+  assert.match(status.stdout, /\n  \d{4}-\d{2}-\d{2}T[^ ]+ \S+/);
 });

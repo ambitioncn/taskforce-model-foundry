@@ -440,5 +440,10 @@ export function trainingArtifacts(job) {
     // Recorded by jobs trained since this field was added; null for older ones.
     datasets: data.datasets ?? null,
     splitDigests: data.splitDigests ?? null,
+    // What the steps recorded about their outputs, so evaluate/export can
+    // refuse files edited after training.
+    baseSha256: base.sha256 ?? null,
+    checkpointSha256: train.sha256 ?? null,
+    dataReportDigest: data.reportDigest ?? null,
   };
 }

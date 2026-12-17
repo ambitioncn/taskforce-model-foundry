@@ -117,3 +117,27 @@ test('register hands an OpenClaw host a provider bound to the same invoke', asyn
   // A host without the hook still gets a usable adapter back.
   assert.equal((await register(null, { baseDir: dir }).invoke('doctor')).ok, true);
 });
+
+// scripts/probe-openclaw-host.mjs normally needs an installed OpenClaw host.
+// A minimal stand-in for the two SDK entry points it imports checks that its
+// own assertions follow the manifest instead of a hard-coded tool count.
+test('the OpenClaw host probe accepts every manifest action', async (t) => {
+  const { spawnSync } = await import('node:child_process');
+  const root = await tmpDir();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, 'dist/plugin-sdk'), { recursive: true });
+  await fs.writeFile(path.join(root, 'dist/plugin-sdk/tool-plugin.js'), `
+export const defineToolPlugin = (entry) => entry;
+export const getToolPluginMetadata = (entry) => ({ tools: entry.tools().map(({ execute, ...tool }) => tool) });
+`);
+  await fs.mkdir(path.join(root, 'node_modules/typebox/build'), { recursive: true });
+  await fs.writeFile(path.join(root, 'node_modules/typebox/build/index.mjs'), `
+export const Type = { Object: (properties) => ({ type: 'object', properties }), Optional: (schema) => schema, Unknown: () => ({}) };
+`);
+  const run = spawnSync(process.execPath, [path.resolve('scripts/probe-openclaw-host.mjs')],
+    { encoding: 'utf8', env: { ...process.env, OPENCLAW_PACKAGE_ROOT: root } });
+  const out = JSON.parse(run.stdout);
+  assert.deepEqual(out.assertions.filter((item) => !item.pass), [], run.stderr);
+  assert.equal(run.status, 0);
+  assert.equal(out.steps.find((item) => item.name === 'sdk_metadata').detail.toolCount, manifest().actions.length);
+});

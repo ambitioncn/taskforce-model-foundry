@@ -261,7 +261,37 @@ async function resolveArtifacts({ artifacts, config, jobId }) {
     .map((step) => [step.name, step.output]));
   // The finalize step is the durable manifest. It includes the predeclared
   // external-quality contract, which is not a standalone step in the map.
-  return trainingArtifacts({ ...state, result: result.finalize ?? result });
+  const recorded = trainingArtifacts({ ...state, result: result.finalize ?? result });
+  await assertArtifactsAsRecorded(recorded);
+  return recorded;
+}
+
+// Evaluation and export read the checkpoints and data report back from disk:
+// one edited after training (an adapter's weights scaled, a report rewritten)
+// would be evaluated and shipped under the original job's lineage. Each is
+// checked against the digest its step recorded (absent for older jobs).
+async function assertArtifactsAsRecorded(artifacts) {
+  const changed = (what, file) => {
+    const err = new Error(`${what} ${file} changed after training (its digest differs from the one the job recorded)`);
+    err.code = 'CHECKPOINT_CHANGED';
+    return err;
+  };
+  const checks = [
+    ['base checkpoint', artifacts.baseCheckpoint, artifacts.baseSha256],
+    ['trained checkpoint', artifacts.adapterCheckpoint ?? artifacts.tunedCheckpoint, artifacts.checkpointSha256],
+  ];
+  for (const [what, file, recorded] of checks) {
+    if (recorded && file && (!(await exists(file)) || await sha256File(file) !== recorded)) throw changed(what, file);
+  }
+  if (artifacts.dataReportDigest && artifacts.dataReportFile) {
+    let report = null;
+    try {
+      report = (await readJson(artifacts.dataReportFile))?.report ?? null;
+    } catch {
+      report = null;
+    }
+    if (sha256Json(report) !== artifacts.dataReportDigest) throw changed('data report', artifacts.dataReportFile);
+  }
 }
 
 /**

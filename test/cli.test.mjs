@@ -623,3 +623,28 @@ console.log(JSON.stringify({ same: out === direct }));`;
   const ran = await run(process.execPath, ['--input-type=module', '-e', code], { cwd: out });
   assert.equal(JSON.parse(ran.stdout.trim().split('\n').pop()).same, true, 'the recipe serves the tuned checkpoint');
 });
+
+test('evaluate and export refuse a checkpoint or data report edited after training', async () => {
+  const dir = await tmpdir('ckpt');
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.hyper = { ...config.hyper, steps: 10 };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'c1', '--json'])).code, 0);
+  const adapter = path.join(dir, '.tmf-run', 'c1', 'model', 'adapter.json');
+  const original = await fs.readFile(adapter, 'utf8');
+  await fs.writeFile(adapter, original.replace(/"meta":\{/, '"meta":{"edited":true,'));
+  for (const args of [['evaluate', '--job', 'c1'], ['export', '--job', 'c1', '--out', path.join(dir, 'b')]]) {
+    const run = await tmf([...args, '-C', dir, '--json']);
+    assert.equal(run.code, 1, `${args[0]}: ${run.stdout}${run.stderr}`);
+    assert.equal(JSON.parse(run.stdout).code, 'CHECKPOINT_CHANGED');
+  }
+  await fs.writeFile(adapter, original);
+  const report = path.join(dir, '.tmf-run', 'c1', 'data', 'data-report.json');
+  const data = JSON.parse(await fs.readFile(report, 'utf8'));
+  data.report.accepted = (data.report.accepted ?? 0) + 1;
+  await fs.writeFile(report, JSON.stringify(data));
+  const evaluate = await tmf(['evaluate', '-C', dir, '--job', 'c1', '--json']);
+  assert.equal(JSON.parse(evaluate.stdout).code, 'CHECKPOINT_CHANGED', evaluate.stdout + evaluate.stderr);
+});

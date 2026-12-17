@@ -497,7 +497,7 @@ main(process.argv.slice(2)).then((code) => process.exit(code), (err) => {
   // an operational one (1).
   const KNOWN = {
     JOB_EXISTS: 2, JOB_INPUT_CHANGED: 2, EXPORT_TARGET_NOT_EMPTY: 2, JOB_TERMINAL: 2, REPORT_INVALID: 2,
-    JOB_LOCKED: 1, JOB_NOT_FOUND: 1, JOB_NOT_SUCCEEDED: 1, SPLIT_CHANGED: 1,
+    JOB_LOCKED: 1, JOB_NOT_FOUND: 1, JOB_NOT_SUCCEEDED: 1, SPLIT_CHANGED: 1, CHECKPOINT_CHANGED: 1,
   };
   if (Object.hasOwn(KNOWN, err?.code ?? '')) {
     if (process.argv.includes('--json')) console.log(JSON.stringify({ ok: false, code: err.code, message: err.message }));

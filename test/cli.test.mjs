@@ -703,6 +703,9 @@ test('evaluate and export refuse a removed split, an edited data-report provenan
   const flag = await tmf(['export', '-C', dir, '--job', 'i1', '--max-new-tokens', '4', '--out', path.join(dir, 'b2')]);
   assert.equal(flag.code, 2, flag.stdout + flag.stderr);
   assert.match(flag.stderr, /only applies to tmf evaluate/);
+  // The `eval` alias takes it like `evaluate`.
+  const alias = await tmf(['eval', '-C', dir, '--job', 'i1', '--max-new-tokens', '4', '--json']);
+  assert.equal(alias.code, 0, alias.stdout + alias.stderr);
 });
 
 test('api.evaluate rejects a non-positive or non-integer maxNewTokens', async () => {

@@ -33,7 +33,8 @@ All notable changes to this project are recorded here. Releases before
   release keep the older, report-only check.
 - Evaluate refuses a split file that was removed after training
   (`SPLIT_CHANGED`): a missing `train.jsonl` made the independence check pass
-  with nothing to compare against.
+  with nothing to compare against. (Jobs trained before split digests were
+  recorded cannot be checked this way.)
 - Export re-applies the project's gates to a supplied report's metrics and
   refuses one whose verdict says "passed" while its metrics do not
   (`verdict_mismatch`). The report digest is an integrity check, not a

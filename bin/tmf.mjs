@@ -473,7 +473,7 @@ async function main(argv) {
   if (opts.help) { console.log(USAGE); return 0; }
   if (opts.version) { console.log(VERSION); return 0; }
   const [command = 'help', ...rest] = opts._;
-  if (opts.maxNewTokens !== undefined && command !== 'evaluate') {
+  if (opts.maxNewTokens !== undefined && command !== 'evaluate' && command !== 'eval') {
     throw new UsageError(`--max-new-tokens only applies to tmf evaluate, not tmf ${command}`);
   }
   const baseDir = path.resolve(opts.cwd ?? process.cwd());

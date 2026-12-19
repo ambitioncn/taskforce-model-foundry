@@ -3,7 +3,7 @@
 All notable changes to this project are recorded here. Releases before
 0.5.0 are described in their [GitHub releases](https://github.com/ambitioncn/taskforce-model-foundry/releases).
 
-## Unreleased
+## 0.6.1 - 2026-12-20
 
 ### Fixes
 

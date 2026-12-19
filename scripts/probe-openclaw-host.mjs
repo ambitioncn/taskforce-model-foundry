@@ -22,7 +22,7 @@ step('manifest', { host: mf.host, contractVersion: mf.contractVersion, actions: 
 const adapter = oc.createOpenClawAdapter({ baseDir: '/tmp/tmf-oc-probe', allowCompute: false });
 
 const entry = defineToolPlugin({
-  manifest: { name: 'taskforce-model-foundry', version: mf.version, description: 'Taskforce Model Foundry' },
+  manifest: { name: 'taskforce-model-foundry', version: mf.toolkitVersion, description: 'Taskforce Model Foundry' },
   tools: () => defined = mf.actions.map((a) => ({
     name: `tmf_${a.name}`,
     description: a.summary,

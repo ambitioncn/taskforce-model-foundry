@@ -170,3 +170,13 @@ test('every relative link in README.md points at a file the npm package ships', 
   const missing = links.filter((link) => !covered(link) && !link.startsWith('docs/reports'));
   assert.deepEqual(missing, [], `README links outside the published files: ${missing.join(', ')}`);
 });
+
+test('README says which Node.js the test suite needs when it is newer than engines', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const minMajor = Number(/(\d+)/.exec(pkg.engines.node)[1]);
+  // `node --test "<glob>"` expands the glob itself only from Node.js 21.
+  if (minMajor >= 21 || !/node --test "[^"]*\*/.test(pkg.scripts.test)) return;
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const development = readme.slice(readme.indexOf('## Development'));
+  assert.match(development, /test suite needs Node\.js 2[2-9]/, 'README must say npm test needs a newer Node.js than engines allows');
+});

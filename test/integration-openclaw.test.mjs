@@ -127,7 +127,11 @@ test('the OpenClaw host probe accepts every manifest action', async (t) => {
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await fs.mkdir(path.join(root, 'dist/plugin-sdk'), { recursive: true });
   await fs.writeFile(path.join(root, 'dist/plugin-sdk/tool-plugin.js'), `
-export const defineToolPlugin = (entry) => entry;
+export const defineToolPlugin = (entry) => {
+  // A plugin manifest needs a version; manifest() names it toolkitVersion.
+  if (typeof entry.manifest?.version !== 'string' || !entry.manifest.version) throw new Error('plugin manifest.version must be a non-empty string');
+  return entry;
+};
 export const getToolPluginMetadata = (entry) => ({ tools: entry.tools().map(({ execute, ...tool }) => tool) });
 `);
   await fs.mkdir(path.join(root, 'node_modules/typebox/build'), { recursive: true });

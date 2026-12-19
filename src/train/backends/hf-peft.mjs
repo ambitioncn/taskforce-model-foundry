@@ -35,6 +35,9 @@ import { bundledWeightDir } from '../../core/weights.mjs';
 // that omitted them would report "available" for an environment that cannot
 // train. They are part of the required set.
 export const REQUIRED_PYTHON_PACKAGES = ['torch', 'transformers', 'peft', 'datasets', 'accelerate'];
+// Shared by checkpoint recovery and campaign scoring. Bump when the
+// supervised token span changes in hf_peft_runner.py.
+export const HF_LABEL_ENCODING = 2;
 
 const RUNNER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'hf_peft_runner.py');
 const RESULT_PREFIX = '__TMF_RESULT__';
@@ -147,14 +150,47 @@ function unavailable(method, probe) {
   return err;
 }
 
-function parseResult(result, op) {
-  const line = result.stdout.split('\n').reverse().find((l) => l.startsWith(RESULT_PREFIX));
+// Reads the worker's single result line. Every failure is coded: an uncoded
+// SyntaxError reached callers as an operational crash (a campaign then failed
+// as a whole instead of recording the trial).
+export function parseResult(result, op) {
+  const line = String(result.stdout ?? '').split('\n').reverse().find((l) => l.startsWith(RESULT_PREFIX));
+  const tail = (result.stderr || '').trim().slice(-400);
   if (!line) {
-    throw new Error(
-      `hf-peft ${op} produced no result line; last stderr: ${(result.stderr || '').trim().slice(-400)}`,
-    );
+    const err = new Error(`hf-peft ${op} produced no result line; last stderr: ${tail}`);
+    err.code = 'BACKEND_BAD_RESULT';
+    throw err;
   }
-  return JSON.parse(line.slice(RESULT_PREFIX.length).trim());
+  let payload;
+  try {
+    payload = JSON.parse(line.slice(RESULT_PREFIX.length).trim());
+  } catch (cause) {
+    const err = new Error(`hf-peft ${op} printed an unparsable result line (${cause.message}); last stderr: ${tail}`);
+    err.code = 'BACKEND_BAD_RESULT';
+    throw err;
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    const err = new Error(`hf-peft ${op} printed a result that is not a JSON object`);
+    err.code = 'BACKEND_BAD_RESULT';
+    throw err;
+  }
+  if (op === 'train' && payload.checkpointError) {
+    throw Object.assign(new Error(`hf-peft invalid checkpoint: ${payload.checkpointError}`),
+      { code: 'BACKEND_BAD_CHECKPOINT' });
+  }
+  // The worker reports NaN/Infinity as null plus their paths (strict JSON).
+  // A non-finite loss or parameter displacement means training diverged:
+  // the result is not a model, and the caller gets a coded failure it can
+  // record as that run's outcome.
+  if (Array.isArray(payload.nonFinite) && payload.nonFinite.length > 0) {
+    const what = op === 'train' ? 'training diverged' : `${op} produced non-finite values`;
+    const err = new Error(`hf-peft ${what} (non-finite ${payload.nonFinite.slice(0, 5).join(', ')}`
+      + `${payload.nonFinite.length > 5 ? ', ...' : ''}); lower the learning rate or check the data`);
+    err.code = 'BACKEND_NONFINITE';
+    err.nonFinite = payload.nonFinite;
+    throw err;
+  }
+  return payload;
 }
 
 // hf-peft trains this many steps when neither trainBudget.maxSteps nor
@@ -251,6 +287,11 @@ const BINDING_FILE = 'run-binding.json';
 // content of the examples. A checkpoint is only resumed by the run it belongs
 // to, so a different run sharing an outDir cannot continue foreign weights.
 export async function runBinding(spec) {
+  return (await scheduleBindings(spec)).binding;
+}
+
+// Hash the dataset once, including when checking an earlier schedule.
+async function scheduleBindings(spec) {
   // Stop conditions (token caps, wall clock, checkpoint cadence), resource
   // bounds (memory, CPU seconds, threads) and per-attempt ids do not change
   // the training trajectory, and a resume may legitimately change them; only
@@ -259,8 +300,24 @@ export async function runBinding(spec) {
     outDir, resumeFrom, examplesFile, op, attemptId, maxMemoryMb, maxCpuSeconds, threads,
     budget = {}, ...shape
   } = spec;
-  const { maxTokens, hardMaxTokens, maxSeconds, hardMaxSeconds, hardDeadlineAt, checkpointEvery, ...trajectory } = budget;
-  return sha256Json({ format: 'tmf-hf-run-binding-v1', ...shape, budget: trajectory, examplesSha256: await sha256File(examplesFile) });
+  const { maxTokens, hardMaxTokens, maxSeconds, hardMaxSeconds, hardDeadlineAt, checkpointEvery, stepBudgetSource, ...trajectory } = budget;
+  // labelEncoding: the runner's prompt/completion label masking. v2 supervises
+  // the whole completion when the prompt ends in whitespace; a checkpoint
+  // trained with the old masking is moved aside, not continued.
+  const recipe = { format: 'tmf-hf-run-binding-v1', labelEncoding: HF_LABEL_ENCODING, ...shape,
+    examplesSha256: await sha256File(examplesFile) };
+  function forSteps(maxSteps) {
+    const schedule = { ...trajectory, maxSteps };
+    const binding = sha256Json({ ...recipe, budget: schedule });
+    // The source is diagnostic only. Accept old digests with the exact same
+    // recipe and effective step count, including the former 20-step default.
+    const sources = ['trainBudget.maxSteps', 'hyper.steps'];
+    if (maxSteps === DEFAULT_HF_MAX_STEPS) sources.push('hf-peft-default');
+    const matches = (recorded) => recorded === binding || sources.some((source) =>
+      recorded === sha256Json({ ...recipe, budget: { ...schedule, stepBudgetSource: source } }));
+    return { binding, matches };
+  }
+  return { ...forSteps(trajectory.maxSteps), forSteps };
 }
 
 function jsonObjectReadable(file) {
@@ -280,37 +337,99 @@ const CHECKPOINT_TOKENS_FILE = 'tmf_tokens.json';
 // trainer_state.json before the on_save callback writes tmf_tokens.json, so a
 // kill in between leaves a checkpoint whose tokens are unknown; resuming it
 // would restart the per-run token count from zero and overrun maxTokens.
-function checkpointComplete(dir) {
-  if (!jsonObjectReadable(path.join(dir, 'trainer_state.json'))) return false;
+function checkpointComplete(dir, state = jsonObjectReadable(path.join(dir, 'trainer_state.json'))) {
+  if (!Number.isSafeInteger(state?.global_step) || state.global_step < 0
+      || path.basename(dir) !== `checkpoint-${state.global_step}`) return false;
   const tokens = jsonObjectReadable(path.join(dir, CHECKPOINT_TOKENS_FILE));
-  return Boolean(tokens) && Number.isFinite(Number(tokens.input)) && Number.isFinite(Number(tokens.supervised));
+  return Boolean(tokens) && [tokens.input, tokens.supervised].every((n) => Number.isSafeInteger(n) && n >= 0)
+    && tokens.supervised <= tokens.input
+    && (tokens.globalStep === undefined || tokens.globalStep === state.global_step);
 }
 
-// Returns the newest complete checkpoint of this run, or null. Checkpoints of
-// any other (or unrecorded) run are moved aside, never deleted, so they can
-// neither be resumed nor mixed into this run's checkpoint sequence.
-export async function bindResumeCheckpoint(outDir, binding) {
+// An explicit path selects a step, not a different dataset or label encoding.
+// Check the source directory before touching the destination's binding.
+function explicitCheckpoint(resume, spec, schedule) {
+  const dir = path.resolve(resume);
+  const state = jsonObjectReadable(path.join(dir, 'trainer_state.json'));
+  const source = jsonObjectReadable(path.join(path.dirname(dir), BINDING_FILE));
+  if (!checkpointComplete(dir, state) || !fs.lstatSync(dir).isDirectory() || state.global_step > spec.budget.maxSteps) {
+    throw Object.assign(new Error(`incomplete or invalid hf-peft checkpoint: ${dir}`), { code: 'BACKEND_BAD_CHECKPOINT' });
+  }
+  if (schedule.matches(source?.binding) && (state.max_steps == null || state.max_steps === spec.budget.maxSteps)) {
+    return { dir, step: state.global_step };
+  }
+  // The backend API also supports explicitly extending a finished run.
+  // Reconstruct its original schedule and require the entire old digest.
+  const steps = state.max_steps;
+  if (Number.isSafeInteger(steps) && steps > 0 && steps === state.global_step && steps < spec.budget.maxSteps) {
+    const original = schedule.forSteps(steps);
+    if (original.matches(source?.binding)) return { dir, step: steps, extendFrom: original.binding };
+  }
+  throw Object.assign(new Error(`hf-peft checkpoint does not match this run or label encoding: ${dir}`),
+    { code: 'JOB_INPUT_CHANGED' });
+}
+
+// An extension has a different LR schedule from both its source and a
+// from-scratch run with the larger budget. Never relabel either directory.
+// Repeating the same extension picks up its own committed steps.
+export async function prepareTrainingRun(spec, expectedBinding) {
+  let { outDir } = spec;
+  // The binding-only helper can select an automatic checkpoint without a spec.
+  const schedule = spec.examplesFile ? await scheduleBindings(spec)
+    : { binding: expectedBinding, matches: (value) => value === expectedBinding };
+  const { binding } = schedule;
+  if (!binding || (spec.resumeFrom && !spec.examplesFile) || (expectedBinding && !schedule.matches(expectedBinding))) {
+    throw Object.assign(new Error('hf-peft training inputs changed before resume'), { code: 'JOB_INPUT_CHANGED' });
+  }
+  const selected = spec.resumeFrom ? explicitCheckpoint(spec.resumeFrom, spec, schedule) : null;
+  if (selected) {
+    const parent = path.dirname(selected.dir);
+    // An explicit step inside an extension belongs to that extension, even
+    // when the caller passes the original output root again.
+    if (!selected.extendFrom && path.dirname(parent) === path.resolve(outDir)
+        && /^(extension|resume)-[a-f0-9]{24}$/.test(path.basename(parent))) outDir = parent;
+    // A rewind or import must not overwrite later steps or claim the
+    // destination's checkpoints before the worker validates the source.
+    const isolate = selected.extendFrom || parent !== path.resolve(outDir)
+      || fs.readdirSync(parent).some((name) => /^checkpoint-\d+$/.test(name) && Number(name.slice(11)) > selected.step);
+    if (isolate) {
+      const key = sha256Json({ source: selected.dir, from: selected.extendFrom ?? binding, to: binding });
+      outDir = path.join(outDir, `${selected.extendFrom ? 'extension' : 'resume'}-${key.slice(0, 24)}`);
+    }
+    if (fs.existsSync(outDir) && !fs.lstatSync(outDir).isDirectory()) {
+      throw Object.assign(new Error(`invalid hf-peft output directory: ${outDir}`), { code: 'BACKEND_BAD_CHECKPOINT' });
+    }
+  }
   await ensureDir(outDir);
   const bindingFile = path.join(outDir, BINDING_FILE);
-  let recorded = null;
-  try { recorded = JSON.parse(fs.readFileSync(bindingFile, 'utf8')).binding ?? null; } catch { recorded = null; }
+  const recorded = jsonObjectReadable(bindingFile)?.binding;
   const checkpoints = fs.readdirSync(outDir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && /^checkpoint-\d+$/.test(entry.name))
     .map((entry) => ({ step: Number(entry.name.slice('checkpoint-'.length)), name: entry.name, path: path.join(outDir, entry.name) }))
     .sort((a, b) => b.step - a.step);
-  if (recorded !== binding) {
+  if (!schedule.matches(recorded)) {
     if (checkpoints.length > 0) {
       const stale = path.join(outDir, `stale-checkpoints-${Date.now()}`);
       await ensureDir(stale);
       for (const checkpoint of checkpoints) fs.renameSync(checkpoint.path, path.join(stale, checkpoint.name));
     }
     await writeFileAtomic(bindingFile, `${JSON.stringify({ binding })}\n`);
-    return null;
+    return { outDir, resumeFrom: selected?.dir ?? null };
   }
+  if (selected && !selected.extendFrom) return { outDir, resumeFrom: selected.dir };
   // A kill while a checkpoint is written can leave trainer_state.json
   // truncated or tmf_tokens.json missing; such a checkpoint is skipped in
   // favour of the previous one (its steps are replayed).
-  return checkpoints.find((checkpoint) => checkpointComplete(checkpoint.path))?.path ?? null;
+  const latest = checkpoints.find((checkpoint) => {
+    const state = jsonObjectReadable(path.join(checkpoint.path, 'trainer_state.json'));
+    return (!selected || checkpoint.step > selected.step) && checkpointComplete(checkpoint.path, state) && (spec.budget == null ||
+      (checkpoint.step <= spec.budget.maxSteps && (state.max_steps == null || state.max_steps === spec.budget.maxSteps)));
+  });
+  return { outDir, resumeFrom: latest?.path ?? selected?.dir ?? null };
+}
+
+export async function bindResumeCheckpoint(outDir, binding, spec = {}) {
+  return (await prepareTrainingRun({ ...spec, outDir }, binding)).resumeFrom;
 }
 
 // Scratch space for one evaluate/generate call. A caller-supplied outDir is
@@ -529,11 +648,10 @@ const backend = {
       const prompt = typeof record?.prompt === 'string' ? record.prompt : '';
       const completion = typeof record?.completion === 'string' ? record.completion : '';
       const text = typeof record?.text === 'string' ? record.text : '';
-      // Whitespace is deliberately preserved. The worker derives the label mask
-      // from len(tokenize(prompt)) against tokenize(prompt + completion), so
-      // stripping the leading space off " eight" makes the boundary token
-      // ("to" + "eight") re-merge, the supervised span collapse to empty, and
-      // every step report loss 0 with zero parameter movement.
+      // Whitespace is deliberately preserved: the worker conditions on exactly
+      // the prompt ids generation feeds and supervises every completion token
+      // (split_prompt_completion in hf_peft_runner.py), so where the space sits
+      // (end of prompt or start of completion) is part of the training data.
       if (prompt.trim() && completion.trim()) {
         examples.push({ prompt, completion });
       } else if (text.trim()) {
@@ -672,15 +790,14 @@ const backend = {
     let trainFile = examplesFile;
     if (!trainFile && examples?.length) {
       await ensureDir(outDir);
-      trainFile = path.join(outDir, 'train-examples.jsonl');
+      // A rejected explicit request must not overwrite the original recipe's data.
+      trainFile = path.join(outDir, resume ? `train-examples-${sha256Json(examples).slice(0, 24)}.jsonl` : 'train-examples.jsonl');
       await writeFileAtomic(trainFile, `${examples.map((e) => JSON.stringify(e)).join('\n')}\n`);
     }
-    // A cancelled CLI job re-enters the train job-step without an explicit
-    // backend resume argument. Recover only a complete Trainer checkpoint that
-    // belongs to this exact run; anything after it is deliberately replayed.
-    if (!resume && probe.available && trainFile) {
-      const binding = await runBinding(trainSpec({ handle, examplesFile: trainFile, hyper, budget, outDir, mode, seed }));
-      resume = await bindResumeCheckpoint(outDir, binding);
+    // Explicit and automatic resume both need a complete, compatible checkpoint.
+    if (probe.available && trainFile) {
+      const spec = trainSpec({ handle, examplesFile: trainFile, hyper, budget, outDir, mode, seed, resumeFrom: resume });
+      ({ outDir, resumeFrom: resume } = await prepareTrainingRun(spec));
     }
     const rendered = await backend.renderTrainingScript({
       handle, examplesFile: trainFile, hyper, budget, outDir, mode, resumeFrom: resume, seed, attemptId,

@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { synthesize } from '../src/api.mjs';
+import { synthesize, train } from '../src/api.mjs';
 import { loadCampaign, runCampaign, campaignStatus } from '../src/controller/campaign.mjs';
+import { readAuditLog, readJobState, runJob } from '../src/jobs/runner.mjs';
 
 async function fixture(t, { candidateCount = 2, budgetSteps = 8 } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tmf-campaign-'));
@@ -47,6 +48,38 @@ test('campaign autonomously trains, evaluates and stops after technical success'
   assert.equal(replay.replayed, true);
   assert.deepEqual(replay.result, first.result);
   assert.equal((await campaignStatus({ planFile })).state.state, 'succeeded');
+});
+
+test('hf-peft campaigns cannot rank trials scored with different label encodings', async (t) => {
+  const { dir, planFile } = await fixture(t);
+  assert.ok(!Object.hasOwn((await loadCampaign(planFile)).input, 'hfLabelEncoding'),
+    'builtin-js campaigns keep their existing input digest');
+  const plan = JSON.parse(await fs.readFile(planFile));
+  plan.policy.stopOnTechnicalPass = false;
+  await fs.writeFile(planFile, JSON.stringify(plan));
+  for (const { configFile } of plan.candidates) {
+    const file = path.join(dir, configFile);
+    const config = JSON.parse(await fs.readFile(file));
+    await fs.writeFile(file, JSON.stringify({ ...config, backend: 'hf-peft' }));
+  }
+  const { input, runRoot } = await loadCampaign(planFile);
+  const { hfLabelEncoding, ...legacy } = input;
+  // A prior controller recorded the first score and stopped before the second.
+  const blocked = Object.assign(new Error('trial locked'), { code: 'JOB_LOCKED' });
+  await assert.rejects(runJob({ jobId: plan.id, root: path.join(runRoot, 'campaigns'), kind: 'campaign',
+    input: legacy, steps: [
+      { name: 'candidate-c0', run: async () => ({ id: 'c0', state: 'technical_passed', score: 0.1 }) },
+      { name: 'candidate-c1', run: async () => { throw blocked; } },
+      { name: 'decision', run: async () => null },
+    ] }), { code: 'JOB_LOCKED' });
+  await assert.rejects(runCampaign({ planFile }), { code: 'JOB_INPUT_CHANGED' });
+  assert.equal(hfLabelEncoding, 2);
+
+  delete plan.candidates;
+  plan.proposal = { baseConfigFile: 'candidate-0.json', strategy: 'best-neighbor',
+    parameters: [{ path: 'hyper.lr', values: [0.001, 0.005] }] };
+  await fs.writeFile(planFile, JSON.stringify(plan));
+  assert.equal((await loadCampaign(planFile)).input.hfLabelEncoding, hfLabelEncoding);
 });
 
 test('campaign rejects post-hoc gate or data edits and freezes the budget', async (t) => {
@@ -238,6 +271,109 @@ test('a system stop of the campaign worker is resumable by start; an operator ca
   assert.equal(again.state, 'cancelled', 'an operator cancel needs an explicit resumeCancelled');
 });
 
+test('a background campaign restart must use the device and interpreter it was started with', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const keys = ['TMF_BACKGROUND_LAUNCHER', 'TMF_DEVICE', 'TMF_PYTHON', 'PATH'];
+  const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  t.after(() => { for (const key of keys) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key]; });
+  process.env.TMF_BACKGROUND_LAUNCHER = 'direct';
+  delete process.env.TMF_DEVICE;
+  delete process.env.TMF_PYTHON;
+  const command = process.platform === 'win32' ? 'python3.exe' : 'python3';
+  const python = path.join(dir, 'venv-a', command);
+  const otherPython = path.join(dir, 'venv-b', command);
+  for (const file of [python, otherPython]) {
+    await fs.mkdir(path.dirname(file));
+    await fs.writeFile(file, '', { mode: 0o755 });
+  }
+  process.env.PATH = path.dirname(python);
+  const { startCampaign, backgroundCampaignStatus } = await import('../src/controller/background.mjs');
+  // An earlier worker, started on cuda, was stopped by the system.
+  const campaignDir = path.join(dir, '.tmf-run', 'campaigns', 'fixture');
+  const attemptDir = path.join(campaignDir, 'controller-attempt-1');
+  await fs.mkdir(attemptDir, { recursive: true });
+  await fs.writeFile(path.join(attemptDir, 'worker-result.json'), JSON.stringify({ state: 'interrupted', attempt: 1 }));
+  const launch = { launcher: 'direct', restartDurable: false, pid: 999999999, attempt: 1, requestId: 'x', campaignId: 'fixture',
+    runtime: { device: 'cuda', pythonBin: '/opt/venv/bin/python' }, startedAt: '2020-01-01T00:00:00.000Z',
+    workerResultFile: path.join(attemptDir, 'worker-result.json'), logFile: path.join(attemptDir, 'worker.log') };
+  const launchFile = path.join(campaignDir, 'controller-launch.json');
+  await fs.writeFile(launchFile, JSON.stringify(launch));
+  await assert.rejects(startCampaign({ planFile }), (err) => err.code === 'JOB_INPUT_CHANGED'
+    && err.message.includes(`started with TMF_DEVICE=cuda, TMF_PYTHON=/opt/venv/bin/python, not TMF_DEVICE=cpu, TMF_PYTHON=${python}`));
+  process.env.TMF_DEVICE = 'cuda';
+  await assert.rejects(startCampaign({ planFile }), (err) => err.message.includes(`not TMF_PYTHON=${python}`));
+  // Same command, different virtual environment after a PATH change.
+  await fs.writeFile(launchFile, JSON.stringify({ ...launch, runtime: { device: 'cuda', pythonBin: python } }));
+  process.env.PATH = path.dirname(otherPython);
+  await assert.rejects(startCampaign({ planFile }), (err) => err.code === 'JOB_INPUT_CHANGED'
+    && err.message.includes(`started with TMF_PYTHON=${python}, not TMF_PYTHON=${otherPython}`));
+  process.env.PATH = path.dirname(python);
+  // TMF_PYTHON is compared resolved: the same relative spelling from another
+  // directory is a different interpreter.
+  await fs.writeFile(launchFile, JSON.stringify({ ...launch, runtime: { device: 'cuda', pythonBin: 'venv/bin/python' } }));
+  process.env.TMF_PYTHON = 'venv/bin/python';
+  await assert.rejects(startCampaign({ planFile }), (err) => err.code === 'JOB_INPUT_CHANGED'
+    && err.message.includes(`not TMF_PYTHON=${path.resolve('venv/bin/python')}`));
+  delete process.env.TMF_PYTHON;
+  await fs.writeFile(launchFile, JSON.stringify(launch));
+  await assert.rejects(fs.stat(path.join(campaignDir, 'controller-attempt-2')), /ENOENT/, 'a refused restart starts nothing');
+  // A launch record from before runtimes were recorded stays resumable, and
+  // the restart is pinned from then on.
+  delete process.env.TMF_DEVICE;
+  const { runtime, ...legacy } = launch;
+  await fs.writeFile(launchFile, JSON.stringify(legacy));
+  const resumed = await startCampaign({ planFile });
+  assert.equal(resumed.reused, false);
+  assert.deepEqual(resumed.launch.runtime, { device: 'cpu', pythonBin: python });
+  const request = JSON.parse(await fs.readFile(path.join(campaignDir, 'controller-attempt-2', 'request.json')));
+  assert.equal(request.device, 'cpu');
+  assert.equal(request.pythonBin, python);
+  const deadline = Date.now() + 90000;
+  let status;
+  while (Date.now() < deadline) {
+    status = await backgroundCampaignStatus({ planFile });
+    if (status.workerResult) break;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  assert.equal(status.workerResult?.state, 'succeeded', JSON.stringify(status.workerResult));
+});
+
+test('hf-peft refuses to launch a campaign with an unresolved Python command', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const file = path.join(dir, 'candidate-0.json');
+  const config = JSON.parse(await fs.readFile(file));
+  await fs.writeFile(file, JSON.stringify({ ...config, backend: 'hf-peft' }));
+  const saved = process.env.TMF_PYTHON;
+  t.after(() => { if (saved === undefined) delete process.env.TMF_PYTHON; else process.env.TMF_PYTHON = saved; });
+  process.env.TMF_PYTHON = 'tmf-missing-interpreter';
+  const { startCampaign } = await import('../src/controller/background.mjs');
+  await assert.rejects(startCampaign({ planFile }), /cannot find TMF_PYTHON=tmf-missing-interpreter on PATH/);
+  await assert.rejects(fs.stat(path.join(dir, '.tmf-run', 'campaigns', 'fixture', 'controller-attempt-1')), /ENOENT/);
+});
+
+test('a campaign unit that systemd reports as activating is alive, as for train and evaluate requests', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const bin = path.join(dir, 'bin');
+  await fs.mkdir(bin);
+  // `systemctl is-active` prints the state and exits non-zero for anything but active.
+  await fs.writeFile(path.join(bin, 'systemctl'), '#!/bin/sh\necho activating\nexit 3\n', { mode: 0o755 });
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${bin}:${savedPath}`;
+  t.after(() => { process.env.PATH = savedPath; });
+  const campaignDir = path.join(dir, '.tmf-run', 'campaigns', 'fixture');
+  const attemptDir = path.join(campaignDir, 'controller-attempt-1');
+  await fs.mkdir(attemptDir, { recursive: true });
+  await fs.writeFile(path.join(campaignDir, 'controller-launch.json'), JSON.stringify({ launcher: 'systemd',
+    unit: 'tmf-campaign-test-1', restartDurable: true, attempt: 1, requestId: 'x', campaignId: 'fixture',
+    startedAt: '2020-01-01T00:00:00.000Z', workerResultFile: path.join(attemptDir, 'worker-result.json') }));
+  const { backgroundCampaignStatus, startCampaign } = await import('../src/controller/background.mjs');
+  const status = await backgroundCampaignStatus({ planFile });
+  assert.equal(status.workerActive, true);
+  assert.notEqual(status.state, 'interrupted');
+  const again = await startCampaign({ planFile });
+  assert.equal(again.reused, true, 'no second worker while the unit is starting');
+});
+
 test('the campaign charges the steps a candidate actually trains, not just hyper.steps', async (t) => {
   const { dir, planFile } = await fixture(t, { candidateCount: 1 });
   const file = path.join(dir, 'candidate-0.json');
@@ -293,6 +429,48 @@ test('a candidate exceeding its own job budget is a trial outcome; the campaign 
   assert.equal(run.result.selected.id, 'c1');
   const replay = await runCampaign({ planFile });
   assert.deepEqual(replay.result, run.result);
+});
+
+test('a candidate whose training diverges is a failed trial; it is charged and the campaign continues', async (t) => {
+  const { dir, planFile } = await fixture(t);
+  const first = path.join(dir, 'candidate-0.json');
+  const config = JSON.parse(await fs.readFile(first));
+  config.hyper.lr = 1e30; // c0's loss becomes non-finite
+  await fs.writeFile(first, JSON.stringify(config));
+  const run = await runCampaign({ planFile });
+  assert.equal(run.state, 'succeeded', 'the campaign itself does not fail');
+  assert.equal(run.result.trials[0].state, 'trial_failed');
+  assert.match(run.result.trials[0].reason, /BACKEND_NONFINITE: training diverged/);
+  assert.equal(run.result.trials[0].stepsCharged, 2);
+  assert.equal(run.result.trials[1].state, 'technical_passed', 'the next candidate still runs');
+  assert.equal(run.result.selected.id, 'c1');
+  assert.equal(run.result.stepsCharged, 4);
+  const replay = await runCampaign({ planFile });
+  assert.deepEqual(replay.result, run.result);
+});
+
+test('a diverged training job found on resume is recorded as a failed trial', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const configFile = path.join(dir, 'candidate-0.json');
+  const config = JSON.parse(await fs.readFile(configFile));
+  config.hyper.lr = 1e30;
+  await fs.writeFile(configFile, JSON.stringify(config));
+  // The trial's job failed in an attempt interrupted before the campaign
+  // recorded it: the resumed campaign gets the failed job back, not a throw.
+  const jobId = 'fixture--c0';
+  const root = path.join(dir, '.tmf-run');
+  await assert.rejects(() => train({ configFile, baseDir: dir, jobId, auditEveryStep: 1 }), { code: 'BACKEND_NONFINITE' });
+  const steps = (await readAuditLog(root, jobId)).filter((row) => row.event === 'train.step');
+  assert.deepEqual(steps.map((row) => row.step), [1, 2]);
+  assert.equal(steps[1].loss, null);
+  assert.ok(steps[1].tokens > steps[0].tokens, 'the diverging batch consumed tokens');
+  assert.equal((await readJobState(root, jobId)).budget.usage.tokens, steps[1].tokens);
+  const run = await runCampaign({ planFile });
+  assert.equal((await readJobState(root, jobId)).budget.usage.tokens, steps[1].tokens, 'no double charge on replay');
+  assert.equal(run.state, 'succeeded');
+  assert.equal(run.result.trials[0].state, 'trial_failed');
+  assert.equal(run.result.trials[0].stepsCharged, 2);
+  assert.equal(run.result.status, 'no_candidate_passed');
 });
 
 test('a trial whose job is locked by another runner leaves the campaign resumable, not failed', async (t) => {

@@ -20,15 +20,40 @@ construction and is reported as such.
 import json
 import math
 import os
-import resource
+from pathlib import Path
+import pickle
+import re
+import shutil
 import sys
+import tempfile
 import time
+import uuid
 
 RESULT_PREFIX = "__TMF_RESULT__"
 
 
+def finite_json(value, where, found):
+    """Replace NaN/Infinity by None, recording where each one was."""
+    if isinstance(value, float) and not math.isfinite(value):
+        found.append(where or "$")
+        return None
+    if isinstance(value, dict):
+        return {k: finite_json(v, f"{where}.{k}" if where else str(k), found) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [finite_json(v, f"{where}[{i}]", found) for i, v in enumerate(value)]
+    return value
+
+
 def emit(payload):
-    sys.stdout.write(RESULT_PREFIX + " " + json.dumps(payload) + "\n")
+    # json.dumps writes NaN/Infinity by default, which is not JSON: Node's
+    # JSON.parse rejected the whole result line. A diverged run is reported
+    # in strict JSON instead, its non-finite values as null and their paths in
+    # "nonFinite", which the Node side turns into BACKEND_NONFINITE.
+    found = []
+    clean = finite_json(payload, "", found)
+    if found:
+        clean["nonFinite"] = found
+    sys.stdout.write(RESULT_PREFIX + " " + json.dumps(clean, allow_nan=False) + "\n")
     sys.stdout.flush()
 
 
@@ -69,21 +94,61 @@ def write_training_progress(out_dir, step, max_steps, checkpoint_step=0, attempt
 CHECKPOINT_TOKENS_FILE = "tmf_tokens.json"
 
 
-def read_checkpoint_tokens(checkpoint_dir):
-    try:
-        with open(os.path.join(checkpoint_dir, CHECKPOINT_TOKENS_FILE), encoding="utf-8") as fh:
-            data = json.load(fh)
-        return {"input": int(data.get("input", 0)), "supervised": int(data.get("supervised", 0))}
-    except (OSError, ValueError, TypeError):
-        return None
+class InvalidCheckpoint(ValueError):
+    """An incomplete or inconsistent on-disk checkpoint."""
 
 
-def checkpoint_global_step(checkpoint_dir):
+class NonFiniteWeight(ValueError):
+    """A diverged model, distinct from an incomplete checkpoint."""
+
+
+def checkpoint_json(file):
+    if file.is_symlink():
+        raise InvalidCheckpoint(f"unexpected link for {file.name}")
     try:
-        with open(os.path.join(checkpoint_dir, "trainer_state.json"), encoding="utf-8") as fh:
-            return int(json.load(fh).get("global_step", 0))
-    except (OSError, ValueError, TypeError):
-        return None
+        data = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise InvalidCheckpoint(f"cannot read {file.name}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise InvalidCheckpoint(f"expected a JSON object in {file.name}")
+    return data
+
+
+def checkpoint_progress(directory, max_steps):
+    state = checkpoint_json(directory / "trainer_state.json")
+    tokens = checkpoint_json(directory / CHECKPOINT_TOKENS_FILE)
+    step = state.get("global_step")
+    if (type(step) is not int or not 0 <= step <= max_steps or directory.name != f"checkpoint-{step}"
+            or type(tokens.get("globalStep", step)) is not int or tokens.get("globalStep", step) != step):
+        raise InvalidCheckpoint("checkpoint step does not match its directory, budget or token record")
+    if (any(type(tokens.get(k)) is not int for k in ("input", "supervised"))
+            or not 0 <= tokens["supervised"] <= tokens["input"]):
+        raise InvalidCheckpoint("invalid cumulative checkpoint token counts")
+    original_steps = state.get("max_steps", max_steps)
+    if type(original_steps) is not int or (original_steps != max_steps and original_steps != step):
+        raise InvalidCheckpoint("only a finished checkpoint can change its step budget")
+    return step, tokens, original_steps < max_steps
+
+
+def align_extension_lr(scheduler, step):
+    """Use the new schedule at the next optimizer update without taking a step."""
+    # Trainer constructs the new schedule, then restores the old optimizer's
+    # terminal rates and scheduler cache. HF step schedules use LambdaLR.
+    # Metric-driven schedulers have no step function and retain their state.
+    scheduler = getattr(scheduler, "scheduler", scheduler)
+    functions = getattr(scheduler, "lr_lambdas", None)
+    if functions is None:
+        return
+    groups = scheduler.optimizer.param_groups
+    if (scheduler.last_epoch != step or len(functions) != len(groups)
+            or len(scheduler.base_lrs) != len(groups)):
+        raise InvalidCheckpoint("scheduler does not match the completed optimizer steps")
+    rates = [base * fn(step) for base, fn in zip(scheduler.base_lrs, functions)]
+    if not all(math.isfinite(rate) and rate >= 0 for rate in rates):
+        raise InvalidCheckpoint("invalid learning rate in extended schedule")
+    for group, rate in zip(groups, rates):
+        group["lr"] = rate
+    scheduler._last_lr = rates
 
 
 # Trainer bookkeeping inside a checkpoint, as opposed to the model/adapter
@@ -93,26 +158,123 @@ TRAINER_STATE_FILES = {
 }
 
 
-def reuse_finished_checkpoint(spec, checkpoint_dir, global_step, max_steps):
+def validate_training_state(directory):
+    for name in ("optimizer.pt", "scheduler.pt"):
+        file = directory / name
+        if file.is_symlink() or not file.is_file() or file.stat().st_size == 0:
+            raise InvalidCheckpoint(f"missing or empty {name} for continued training")
+
+
+def weight_files(directory, mode):
+    """A single weight file or one index whose weight_map covers every shard."""
+    adapter = mode == "lora"
+    checkpoint_json(directory / ("adapter_config.json" if adapter else "config.json"))
+    singles = ("adapter_model.safetensors", "adapter_model.bin") if adapter else ("model.safetensors", "pytorch_model.bin")
+    files = {p.name for p in directory.iterdir() if p.name not in TRAINER_STATE_FILES}
+    weights = {n for n in files if n.endswith((".safetensors", ".bin"))}
+    indexes = {n for n in files if n.endswith((".safetensors.index.json", ".bin.index.json"))}
+    if not indexes:
+        if len(weights) != 1 or not weights.issubset(singles):
+            raise InvalidCheckpoint("missing or ambiguous weights or missing shard index")
+        return {next(iter(weights)): None}
+    if len(indexes) != 1 or not indexes.issubset({n + ".index.json" for n in singles}):
+        raise InvalidCheckpoint("unexpected weight index")
+    index = indexes.pop()
+    mapping = checkpoint_json(directory / index).get("weight_map")
+    if not isinstance(mapping, dict) or not mapping:
+        raise InvalidCheckpoint(f"missing weight_map in {index}")
+    expected = {}
+    suffix = ".safetensors" if index.endswith(".safetensors.index.json") else ".bin"
+    for key, name in mapping.items():
+        # Only open actual directory entries, never paths supplied by the index.
+        if not key or not isinstance(name, str) or name not in weights or not name.endswith(suffix):
+            raise InvalidCheckpoint(f"invalid or missing shard {name!r} in {index}")
+        expected.setdefault(name, set()).add(key)
+    if weights != expected.keys():
+        raise InvalidCheckpoint(f"unindexed weights alongside {index}")
+    # A truncated map can omit both a shard and all its keys. Standard HF
+    # filenames provide an independent count even in that case.
+    numbers = [re.search(r"-(\d+)-of-(\d+)\.", name) for name in weights]
+    if any(numbers) and ({(int(m[1]), int(m[2])) for m in numbers if m}
+                         != {(i, len(weights)) for i in range(1, len(weights) + 1)}):
+        raise InvalidCheckpoint(f"incomplete shard sequence in {index}")
+    return expected
+
+
+def validate_weights(directory, mode):
+    """Validate structure and tensor contents before loading or publishing."""
+    files = weight_files(directory, mode)
+    import torch
+    from safetensors import safe_open, SafetensorError
+
+    def check(keys, get_tensor):
+        if not keys or (expected is not None and set(keys) != expected):
+            raise InvalidCheckpoint(f"unexpected or missing tensor keys in {name}")
+        for key in keys:
+            tensor = get_tensor(key)
+            if not torch.is_tensor(tensor):
+                raise InvalidCheckpoint(f"invalid tensor {name}:{key}")
+            # Bound temporary masks even for large embedding matrices.
+            for chunk in tensor.reshape(-1).split(1024 * 1024):
+                if not torch.isfinite(chunk).all().item():
+                    raise NonFiniteWeight(f"{name}:{key}")
+
+    for name, expected in files.items():
+        file = directory / name
+        if not file.is_file() or file.is_symlink():
+            raise InvalidCheckpoint(f"invalid weight file {name}")
+        if name.endswith(".safetensors"):
+            try:
+                with safe_open(file, framework="pt", device="cpu") as tensors:
+                    check(tensors.keys(), tensors.get_tensor)
+            except SafetensorError as exc:
+                raise InvalidCheckpoint(f"cannot read {name}: {exc}") from exc
+        else:
+            try:
+                tensors = torch.load(file, map_location="cpu", weights_only=True)
+            except (OSError, EOFError, ValueError, RuntimeError, IndexError, pickle.UnpicklingError) as exc:
+                raise InvalidCheckpoint(f"cannot read {name}: {exc}") from exc
+            if not isinstance(tensors, dict):
+                raise InvalidCheckpoint(f"invalid weight dictionary in {name}")
+            check(tensors.keys(), tensors.__getitem__)
+            del tensors
+
+
+def publish_training_result(spec, payload, write_weights):
+    """Only expose complete generations. Older handles keep their own bytes."""
+    found = []
+    finite_json(payload, "", found)
+    if found:
+        emit(payload)
+        return
+    root = Path(spec["outDir"])
+    with tempfile.TemporaryDirectory(dir=root, prefix=".tmf-save-") as scratch:
+        stage = Path(scratch) / "weights"
+        stage.mkdir()
+        write_weights(stage)
+        validate_weights(stage, spec.get("mode", "lora"))
+        target = root / "adapter"
+        if os.path.lexists(target):
+            target = root / f"adapter-{uuid.uuid4().hex}"
+        os.rename(stage, target)
+    emit({**payload, "adapterDir": str(target)})
+
+
+def reuse_finished_checkpoint(spec, checkpoint_dir, global_step, max_steps, tokens):
     """A run whose newest checkpoint already reached maxSteps is complete.
 
     Re-entering trainer.train() would run one more step past maxSteps (and
     charge its tokens), so the checkpoint's weights are published as the
     adapter directory instead, with no training in this attempt.
     """
-    import shutil
-
     out_dir = spec["outDir"]
-    adapter_dir = os.path.join(out_dir, "adapter")
-    if os.path.isdir(adapter_dir):
-        shutil.rmtree(adapter_dir)
-    os.makedirs(adapter_dir)
-    for name in sorted(os.listdir(checkpoint_dir)):
-        source = os.path.join(checkpoint_dir, name)
-        if name in TRAINER_STATE_FILES or name.startswith("rng_state") or not os.path.isfile(source):
-            continue
-        shutil.copy2(source, os.path.join(adapter_dir, name))
-    tokens = read_checkpoint_tokens(checkpoint_dir) or {"input": 0, "supervised": 0}
+    def copy_weights(stage):
+        for source in checkpoint_dir.iterdir():
+            if (source.name in TRAINER_STATE_FILES or source.name.startswith("rng_state")
+                    or source.is_symlink() or not source.is_file()):
+                continue
+            shutil.copy2(source, stage / source.name)
+
     write_training_progress(out_dir, global_step, max_steps, global_step, spec.get("attemptId"), {"input": 0, "supervised": 0})
     checkpoints = sorted(
         os.path.join(out_dir, d) for d in os.listdir(out_dir) if d.startswith("checkpoint-")
@@ -122,7 +284,7 @@ def reuse_finished_checkpoint(spec, checkpoint_dir, global_step, max_steps):
         "device": None,
         "peakCudaAllocatedMb": None,
         "mode": spec.get("mode", "lora"),
-        "resumedFrom": checkpoint_dir,
+        "resumedFrom": str(checkpoint_dir),
         "steps": 0,
         "startStep": global_step,
         "totalSteps": global_step,
@@ -143,17 +305,20 @@ def reuse_finished_checkpoint(spec, checkpoint_dir, global_step, max_steps):
         "stopReason": "already_complete",
         "unsupportedTrainerArgs": [],
     }
-    emit({
+    publish_training_result(spec, {
         "op": "train",
         "metrics": metrics,
         "history": [],
-        "adapterDir": adapter_dir,
         "checkpoints": checkpoints,
         "limits": spec.get("_appliedLimits"),
-    })
+    }, copy_weights)
 
 
 def apply_limits(spec):
+    # Only worker execution needs Unix resource limits. Keep the JSON and
+    # tokenization helpers importable on platforms without this module.
+    import resource
+
     applied = {}
     mem_mb = spec.get("maxMemoryMb")
     if mem_mb:
@@ -175,6 +340,8 @@ def apply_limits(spec):
 
 
 def peak_rss_mb():
+    import resource
+
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 3)
 
 
@@ -210,16 +377,45 @@ def encode_row(tok, row, max_len):
             ids.append(tok.eos_token_id)
         ids = ids[:max_len]
         return {"input_ids": ids, "labels": list(ids), "attention_mask": [1] * len(ids)}
-    prompt_ids = tok(row["prompt"], add_special_tokens=False)["input_ids"]
-    full_ids = tok(row["prompt"] + row.get("completion", ""), add_special_tokens=False)["input_ids"]
+    prompt_ids, completion_ids = split_prompt_completion(tok, row["prompt"], row.get("completion") or "")
+    full_ids = prompt_ids + completion_ids
     # A supervised completion needs an end target. Without EOS the model is
     # trained to emit the answer prefix but never to stop, while greedy exact
     # match expects the whole completion and marks every overlong answer wrong.
     if row.get("completion") and tok.eos_token_id is not None and len(full_ids) < max_len:
         full_ids.append(tok.eos_token_id)
     full_ids = full_ids[:max_len]
-    labels = [-100] * min(len(prompt_ids), len(full_ids)) + full_ids[min(len(prompt_ids), len(full_ids)):]
+    masked = min(len(prompt_ids), len(full_ids))
+    labels = [-100] * masked + full_ids[masked:]
     return {"input_ids": full_ids, "labels": labels, "attention_mask": [1] * len(full_ids)}
+
+
+def split_prompt_completion(tok, prompt, completion):
+    """Token ids of the prompt and of the completion, as trained and scored.
+
+    The prompt is always encoded on its own, exactly as generation encodes it
+    (tok(prompt) in op_generate, op_generate_batch and op_evaluate_bundle), so
+    training, loss evaluation and generation condition on the same prompt ids.
+
+    Masking len(tok(prompt)) positions of tok(prompt + completion) is wrong
+    whenever the two encodings disagree at the boundary: with a byte-level BPE
+    a prompt ending in a space ("Answer: " + "eight") encodes jointly as
+    "Answer:" "Ġeight", so that mask swallowed the completion's first token and
+    only EOS was supervised. Masking by character offsets instead would
+    supervise "Ġeight" after "Answer:", a prefix generation never feeds (it
+    feeds "Answer:" "Ġ"). So when the joint encoding does not start with the
+    prompt's own ids, the completion is encoded separately and concatenated:
+    every completion token is supervised, after exactly the prompt ids that
+    generation uses. When the joint encoding does start with them (the common
+    case, e.g. a completion with its own leading space) it is kept, so a
+    tokenizer that adds a word-start marker to a lone string cannot change it.
+    """
+    prompt_ids = list(tok(prompt, add_special_tokens=False)["input_ids"])
+    full_ids = list(tok(prompt + completion, add_special_tokens=False)["input_ids"])
+    if full_ids[:len(prompt_ids)] == prompt_ids:
+        return prompt_ids, full_ids[len(prompt_ids):]
+    completion_ids = tok(completion, add_special_tokens=False)["input_ids"] if completion else []
+    return prompt_ids, list(completion_ids)
 
 
 def lora_alpha(value):
@@ -333,14 +529,30 @@ def l2_delta(before, after, torch):
 
 
 def op_train(spec):
+    try:
+        train_or_resume(spec)
+    except NonFiniteWeight as exc:
+        emit({"op": "train", "nonFinite": [f"checkpoint.{exc}"]})
+    except InvalidCheckpoint as exc:
+        emit({"op": "train", "checkpointError": str(exc)})
+
+
+def train_or_resume(spec):
     budget = spec.get("budget") or {}
     max_steps = int(budget.get("maxSteps", 20))
     resume = spec.get("resumeFrom")
+    checkpoint_step = 0
+    extending = False
+    prior_tokens = {"input": 0, "supervised": 0}
     if resume:
-        finished_at = checkpoint_global_step(resume)
-        if finished_at is not None and finished_at >= max_steps:
-            reuse_finished_checkpoint(spec, resume, finished_at, max_steps)
+        directory = Path(resume)
+        checkpoint_step, prior_tokens, extending = checkpoint_progress(directory, max_steps)
+        # Validate before Trainer can load weights or consume the next batch.
+        validate_weights(directory, spec.get("mode", "lora"))
+        if checkpoint_step == max_steps:
+            reuse_finished_checkpoint(spec, directory, checkpoint_step, max_steps, prior_tokens)
             return
+        validate_training_state(directory)
 
     import torch
     from datasets import Dataset
@@ -376,11 +588,8 @@ def op_train(spec):
 
     out_dir = spec["outDir"]
     os.makedirs(out_dir, exist_ok=True)
-    checkpoint_step = int(os.path.basename(resume).removeprefix("checkpoint-")) if resume else 0
     start_step = checkpoint_step
     attempt_id = spec.get("attemptId")
-    # Tokens already in the resumed checkpoint's weights (0 for a fresh run).
-    prior_tokens = (read_checkpoint_tokens(resume) if resume else None) or {"input": 0, "supervised": 0}
     hard_max_seconds = budget.get("hardMaxSeconds")
     # Absolute deadline set by Node before this process started, so the
     # interpreter start and imports count against the job's wall clock.
@@ -390,6 +599,8 @@ def op_train(spec):
         """Cooperative stop: checked between steps, never mid-kernel."""
 
         def on_train_begin(self, args, state, control, **kwargs):
+            if extending:
+                align_extension_lr(kwargs["lr_scheduler"], start_step)
             # Runs after a resumed checkpoint's weights are loaded, so the
             # displacement measures this attempt only.
             snapshots["before"] = trainable_snapshot(model, torch)
@@ -418,14 +629,20 @@ def op_train(spec):
 
         def on_save(self, args, state, control, **kwargs):
             nonlocal checkpoint_step
-            checkpoint_step = int(state.global_step)
-            checkpoint_dir = os.path.join(args.output_dir, f"checkpoint-{checkpoint_step}")
-            if os.path.isdir(checkpoint_dir):
-                write_json_atomic(os.path.join(checkpoint_dir, CHECKPOINT_TOKENS_FILE), {
-                    "input": prior_tokens["input"] + token_counts["input"],
-                    "supervised": prior_tokens["supervised"] + token_counts["supervised"],
-                    "globalStep": checkpoint_step,
-                })
+            step = int(state.global_step)
+            directory = Path(args.output_dir) / f"checkpoint-{step}"
+            saved = checkpoint_json(directory / "trainer_state.json")
+            if saved.get("global_step") != step or saved.get("max_steps") != max_steps:
+                raise InvalidCheckpoint("saved trainer state does not match this step or schedule")
+            validate_training_state(directory)
+            validate_weights(directory, spec.get("mode", "lora"))
+            # tmf_tokens.json is the commit marker, always written last.
+            write_json_atomic(str(directory / CHECKPOINT_TOKENS_FILE), {
+                "input": prior_tokens["input"] + token_counts["input"],
+                "supervised": prior_tokens["supervised"] + token_counts["supervised"],
+                "globalStep": step,
+            })
+            checkpoint_step = step
             write_training_progress(out_dir, state.global_step, max_steps, checkpoint_step, attempt_id, token_counts)
             return control
 
@@ -506,6 +723,14 @@ def op_train(spec):
         """Raised before a micro-batch that would cross the soft token cap."""
 
     class BudgetedTrainer(Trainer):
+        def _save_checkpoint(self, *args, **kwargs):
+            # Replaying a step must never write into a torn checkpoint that
+            # still has its old token marker or shards from a previous save.
+            target = Path(out_dir) / f"checkpoint-{self.state.global_step}"
+            if target.exists():
+                target.rename(target.with_name(f"stale-{target.name}-{uuid.uuid4().hex}"))
+            return super()._save_checkpoint(*args, **kwargs)
+
         def training_step(self, model, inputs, *args, **kwargs):
             batch_tokens = int(inputs["attention_mask"].sum())
             would_use = token_counts["input"] + token_counts["pendingInput"] + batch_tokens
@@ -544,9 +769,10 @@ def op_train(spec):
         for e in trainer.state.log_history
         if "loss" in e and "step" in e and int(e["step"]) > start_step
     ]
-    adapter_dir = os.path.join(out_dir, "adapter")
-    model.save_pretrained(adapter_dir)
-    tok.save_pretrained(adapter_dir)
+    def save_weights(stage):
+        model.save_pretrained(stage)
+        tok.save_pretrained(stage)
+
     checkpoints = sorted(
         os.path.join(out_dir, d) for d in os.listdir(out_dir) if d.startswith("checkpoint-")
     )
@@ -581,14 +807,13 @@ def op_train(spec):
         "unsupportedTrainerArgs": dropped,
         "hyperOverrides": hyper_overrides,
     }
-    emit({
+    publish_training_result(spec, {
         "op": "train",
         "metrics": metrics,
         "history": history,
-        "adapterDir": adapter_dir,
         "checkpoints": checkpoints,
         "limits": spec.get("_appliedLimits"),
-    })
+    }, save_weights)
 
 
 def op_evaluate(spec):

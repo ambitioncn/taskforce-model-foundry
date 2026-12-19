@@ -136,12 +136,12 @@ test('campaign creates reviewable configs and evaluates new candidates within bu
   const generated = JSON.parse(await fs.readFile(generatedFile));
   generated.hyper.lr = 0.01;
   await fs.writeFile(generatedFile, JSON.stringify(generated));
-  await assert.rejects(() => runCampaign({ planFile }), /generated candidate file was changed/);
+  await assert.rejects(() => runCampaign({ planFile }), /generated candidate file .* does not match this proposal/);
   await fs.writeFile(generatedFile, JSON.stringify(first));
   const raw = JSON.parse(await fs.readFile(path.join(dir, 'base.json')));
   raw.eval.gates[0].threshold = 101;
   await fs.writeFile(path.join(dir, 'base.json'), JSON.stringify(raw));
-  await assert.rejects(() => runCampaign({ planFile }), /different input\/plan digest|generated candidate file was changed/);
+  await assert.rejects(() => runCampaign({ planFile }), /different input\/plan digest|generated candidate file .* does not match this proposal/);
 });
 
 test('failed campaign trials retain reflection, proposed action, and frozen gates', async (t) => {
@@ -396,7 +396,7 @@ test('a proposal campaign started before configs moved next to the base config s
   const legacy = JSON.parse(await fs.readFile(legacyFile));
   legacy.hyper.lr = 0.01;
   await fs.writeFile(legacyFile, JSON.stringify(legacy));
-  await assert.rejects(() => loadCampaign(planFile), /generated candidate file was changed/);
+  await assert.rejects(() => loadCampaign(planFile), /generated candidate file .* does not match this proposal/);
 });
 
 test('candidates skipped for the deadline or step budget are recorded once and never re-picked', async (t) => {
@@ -438,6 +438,23 @@ test('a null or non-object proposal is a validation error, not a crash', async (
     await assert.rejects(() => loadCampaign(planFile), (err) => !(err instanceof TypeError) &&
       /campaign\.proposal must be an object/.test(err.message), JSON.stringify(proposal));
   }
+});
+
+test('rerunning a campaign id after deleting its run root names the earlier generated file', async (t) => {
+  const { dir, planFile } = await fixture(t);
+  const run = await runCampaign({ planFile });
+  assert.equal(run.state, 'succeeded');
+  await fs.rm(path.join(dir, '.tmf-run'), { recursive: true });
+  const raw = JSON.parse(await fs.readFile(path.join(dir, 'base.json')));
+  raw.hyper.batchSize = 2; // an edited base config: every proposal differs now
+  await fs.writeFile(path.join(dir, 'base.json'), JSON.stringify(raw));
+  const earlier = path.join(dir, 'base+proposal-run+p-0.json');
+  await assert.rejects(() => runCampaign({ planFile }), (err) => {
+    assert.ok(err.message.includes(earlier), err.message);
+    assert.match(err.message, /from an earlier run of campaign proposal-run/);
+    assert.match(err.message, /Remove it .*or use a new campaign id/);
+    return true;
+  });
 });
 
 test('generated config names cannot collide across base configs or campaigns', async () => {

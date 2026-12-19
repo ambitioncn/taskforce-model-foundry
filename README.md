@@ -92,7 +92,8 @@ Two trainer backends ship: `builtin-js` (pure JS, CPU, no extra deps) and
 `hf-peft` (local transformers + PEFT subprocess, no downloads, no hosted API).
 `hf-peft` train / checkpoint-reload / independent baseline-vs-tuned evaluation
 / generation are exercised for real on CPU against a random-init local fixture
-(`scripts/make-tiny-hf-fixture.py` + `scripts/hf-peft-e2e.mjs`); CUDA and
+(`scripts/make-tiny-hf-fixture.py` + `scripts/hf-peft-e2e.mjs`, in the
+source checkout rather than the npm package); CUDA and
 reduced precision are **not** verified here, and its per-worker RLIMIT bounds
 are resource caps, not a sandbox. The capability table in
 [docs/tutorial.md](docs/tutorial.md) marks each item measured, unverified or
@@ -123,11 +124,13 @@ keeps the worker outside the calling CLI or Gateway process; a direct detached
 fallback is reported as `restartDurable: false`. `TMF_BACKGROUND_LAUNCHER`
 selects `systemd` (fail if it cannot start) or `direct`. A systemd unit does
 not inherit the caller's environment: only `TMF_DEVICE`, `TMF_PYTHON`,
-`TMF_HF_MAX_MEMORY_MB`, `TMF_CUDA_MEMORY_FRACTION` and the Hugging Face cache
-location (`HF_HOME`, `HF_HUB_CACHE`, `TRANSFORMERS_CACHE`, `HF_HUB_OFFLINE`,
-`TRANSFORMERS_OFFLINE`; never tokens) are passed to it. A relative
-`TMF_PYTHON` path is resolved against the caller's directory, since the unit
-starts in the home directory; request identity uses the value as written, so
+`TMF_HF_MAX_MEMORY_MB`, `TMF_CUDA_MEMORY_FRACTION`, `CUDA_VISIBLE_DEVICES`
+and the Hugging Face cache location (`HF_HOME`, `HF_HUB_CACHE`,
+`TRANSFORMERS_CACHE`, `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`; never tokens)
+are passed to it. A relative `TMF_PYTHON`, `HF_HOME`, `HF_HUB_CACHE` or
+`TRANSFORMERS_CACHE` path is resolved against the caller's directory for
+either launcher, since a worker does not run there; request identity uses
+`TMF_PYTHON` as written, so
 use an absolute `TMF_PYTHON` when starting or retrying the same job from
 different directories. `TMF_BACKGROUND_MEMORY_SWAP_MAX` (a systemd size such as `0`, `512M` or `2G`)
 sets the unit's `MemorySwapMax`. The direct fallback inherits the full
@@ -250,5 +253,9 @@ authorized operations and are never performed implicitly.
 ```bash
 npm test                  # the full suite
 ```
+
+The toolkit runs on Node.js 20+, but the test suite needs Node.js 22 (the
+version CI uses): `npm test` passes a quoted glob that `node --test` expands
+only from Node.js 21 on.
 
 MIT licensed.

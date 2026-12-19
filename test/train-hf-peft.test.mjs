@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import backend, { trainTimeoutMs, failureCode, bindResumeCheckpoint, runBinding } from '../src/train/backends/hf-peft.mjs';
+import backend, { trainTimeoutMs, failureCode, bindResumeCheckpoint, prepareTrainingRun, runBinding } from '../src/train/backends/hf-peft.mjs';
 
 const root = process.cwd();
 const modelId = path.join(root, '.tmf-run/fixtures/tiny-llama');
@@ -204,6 +204,8 @@ test('hf-peft resume reports only the steps of this attempt', { skip }, async ()
   const dir = await freshDir('resume-metrics');
   const first = await backend.train({ handle: base, examplesFile, mode: 'lora', outDir: dir, hyper: tokenHyper, budget: { ...tokenBudget, maxSteps: 2, checkpointEvery: 2 } });
   assert.equal(first.metrics.steps, 2);
+  const binding = fs.readFileSync(path.join(dir, 'run-binding.json'));
+  const fingerprint = backend.fingerprint(first.handle);
   const resumed = await backend.train({
     handle: base, examplesFile, mode: 'lora', outDir: dir, resume: path.join(dir, 'checkpoint-2'),
     hyper: tokenHyper, budget: { ...tokenBudget, maxSteps: 4, checkpointEvery: 2 },
@@ -212,6 +214,18 @@ test('hf-peft resume reports only the steps of this attempt', { skip }, async ()
   assert.equal(resumed.metrics.totalSteps, 4);
   assert.equal(resumed.metrics.steps, 2);
   assert.ok(resumed.history.length > 0 && resumed.history.every((h) => h.step > 2));
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'run-binding.json')), binding);
+  assert.equal(backend.fingerprint(first.handle), fingerprint);
+  for (const maxSteps of [4, 2]) {
+    const retry = await backend.train({
+      handle: base, examplesFile, mode: 'lora', outDir: dir, hyper: tokenHyper,
+      resume: maxSteps === 4 ? path.join(dir, 'checkpoint-2') : null,
+      budget: { ...tokenBudget, maxSteps, checkpointEvery: 2 },
+    });
+    assert.equal(retry.stopReason, 'already_complete');
+    assert.equal(retry.metrics.startStep, maxSteps);
+    assert.equal(retry.metrics.tokensSeen, 0);
+  }
 });
 
 // The rest of the contract is pure JS and runs without the Python stack.
@@ -245,7 +259,7 @@ test('hf-peft sets no hidden wall-clock kill and labels a timeout as one', () =>
 test('hf-peft resumes only its own checkpoints and skips a torn trainer state', async () => {
   const dir = path.join(runDir, 'binding');
   await fs.promises.rm(dir, { recursive: true, force: true });
-  const checkpoint = async (step, state = '{"global_step":1}', tokens = '{"input":1,"supervised":1}') => {
+  const checkpoint = async (step, state = JSON.stringify({ global_step: step }), tokens = '{"input":1,"supervised":1}') => {
     await fs.promises.mkdir(path.join(dir, `checkpoint-${step}`), { recursive: true });
     await fs.promises.writeFile(path.join(dir, `checkpoint-${step}`, 'trainer_state.json'), state);
     if (tokens !== null) await fs.promises.writeFile(path.join(dir, `checkpoint-${step}`, 'tmf_tokens.json'), tokens);
@@ -264,6 +278,118 @@ test('hf-peft resumes only its own checkpoints and skips a torn trainer state', 
   assert.equal(fs.existsSync(path.join(dir, 'checkpoint-2')), false);
 });
 
+test('explicit hf-peft resume validates the source binding before changing the destination', async (t) => {
+  const outDir = await freshDir('explicit');
+  const source = path.join(outDir, 'source');
+  const resume = path.join(source, 'checkpoint-2');
+  const file = path.join(outDir, 'data.jsonl');
+  fs.mkdirSync(resume, { recursive: true });
+  fs.writeFileSync(file, '{"text":"one two three"}\n');
+  fs.writeFileSync(path.join(resume, 'trainer_state.json'), '{"global_step":2,"max_steps":2}');
+  const tokens = path.join(resume, 'tmf_tokens.json');
+  fs.writeFileSync(tokens, '{"input":6,"supervised":4,"globalStep":2}');
+  const args = { handle: { modelId: 'tiny' }, outDir, examplesFile: file, budget: { maxSteps: 4 } };
+  const { spec } = await backend.renderTrainingScript({ ...args, resumeFrom: resume });
+  const bind = (value) => fs.writeFileSync(path.join(source, 'run-binding.json'), JSON.stringify({ binding: value }));
+  const outputBinding = path.join(outDir, 'run-binding.json');
+  const original = { ...spec, budget: { ...spec.budget, maxSteps: 2 } };
+  const originalBinding = await runBinding(original);
+  const binding = await runBinding(spec);
+  // Exercise the real train entry point without needing a Python installation.
+  t.mock.method(backend, 'probe', async () => ({ available: true }));
+  for (const foreign of [null, 'legacy', await runBinding({ ...original, lr: 0.1 })]) {
+    if (foreign) bind(foreign);
+    await assert.rejects(backend.train({ ...args, resume }), { code: 'JOB_INPUT_CHANGED' });
+    assert.equal(fs.existsSync(outputBinding), false);
+  }
+  bind(originalBinding);
+  const extension = await prepareTrainingRun(spec, binding);
+  assert.equal(extension.resumeFrom, resume, 'a finished run can be extended');
+  assert.equal(fs.existsSync(outputBinding), false, 'an extension never claims the ordinary four-step run');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(extension.outDir, 'run-binding.json'))).binding, binding);
+  const inPlace = { ...spec, outDir: source };
+  const prepared = await prepareTrainingRun(inPlace, binding);
+  assert.notEqual(prepared.outDir, source);
+  assert.equal(prepared.resumeFrom, resume);
+  // The worker never started. Both the original recipe and a retry still work.
+  assert.equal(await bindResumeCheckpoint(source, originalBinding, original), resume);
+  assert.deepEqual(await prepareTrainingRun(inPlace, binding), prepared);
+  const next = path.join(prepared.outDir, 'checkpoint-3');
+  fs.mkdirSync(next);
+  fs.writeFileSync(path.join(next, 'trainer_state.json'), '{"global_step":3,"max_steps":4}');
+  fs.writeFileSync(path.join(next, 'tmf_tokens.json'), '{"input":9,"supervised":6,"globalStep":3}');
+  assert.equal((await prepareTrainingRun(inPlace, binding)).resumeFrom, next, 'retry picks its own later step');
+  const explicitNext = { ...inPlace, resumeFrom: next };
+  assert.deepEqual(await prepareTrainingRun(explicitNext, binding), { outDir: prepared.outDir, resumeFrom: next });
+  const later = path.join(prepared.outDir, 'checkpoint-4');
+  fs.mkdirSync(later);
+  fs.writeFileSync(path.join(later, 'trainer_state.json'), '{"global_step":4,"max_steps":4}');
+  fs.writeFileSync(path.join(later, 'tmf_tokens.json'), '{"input":12,"supervised":8,"globalStep":4}');
+  const rewind = await prepareTrainingRun(explicitNext, binding);
+  assert.equal(rewind.resumeFrom, next);
+  assert.notEqual(rewind.outDir, prepared.outDir, 'a rewind leaves later steps alone');
+  assert.equal((await prepareTrainingRun(inPlace, binding)).resumeFrom, later);
+  const imported = await prepareTrainingRun({ ...original, outDir }, originalBinding);
+  assert.notEqual(imported.outDir, outDir);
+  assert.equal(imported.resumeFrom, resume);
+  assert.equal(fs.existsSync(outputBinding), false);
+  assert.equal(await bindResumeCheckpoint(source, originalBinding), resume);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(source, 'run-binding.json'))).binding, originalBinding);
+  assert.ok(fs.existsSync(tokens));
+  fs.writeFileSync(tokens, '{"input":null,"supervised":4}');
+  await assert.rejects(backend.train({ ...args, resume }), { code: 'BACKEND_BAD_CHECKPOINT' });
+});
+
+test('hf-peft binds the effective schedule across default, hyper and budget step sources', async () => {
+  const outDir = await freshDir('step-sources');
+  fs.mkdirSync(outDir, { recursive: true });
+  const file = path.join(outDir, 'data.jsonl');
+  fs.writeFileSync(file, '{"text":"one two three"}\n');
+  const render = async (args) => (await backend.renderTrainingScript({
+    handle: { modelId: 'tiny' }, outDir, examplesFile: file, ...args,
+  })).spec;
+  const original = await render({});
+  const byHyper = await render({ hyper: { steps: 20 } });
+  const byBudget = await render({ budget: { maxSteps: 20 } });
+  const source = await prepareTrainingRun(original);
+  const binding = await runBinding(original);
+  assert.equal(await runBinding(byHyper), binding);
+  assert.equal(await runBinding(byBudget), binding);
+  const checkpoint = path.join(source.outDir, 'checkpoint-20');
+  fs.mkdirSync(checkpoint);
+  const state = path.join(checkpoint, 'trainer_state.json');
+  fs.writeFileSync(state, '{"global_step":20,"max_steps":20}');
+  fs.writeFileSync(path.join(checkpoint, 'tmf_tokens.json'), '{"input":100,"supervised":40,"globalStep":20}');
+  const extension = await render({ resumeFrom: checkpoint, budget: { maxSteps: 22 } });
+  const expected = await prepareTrainingRun(extension);
+  assert.equal(expected.resumeFrom, checkpoint);
+  assert.notEqual(expected.outDir, outDir);
+  const viaHyper = await render({ resumeFrom: checkpoint, hyper: { steps: 22 } });
+  assert.deepEqual(await prepareTrainingRun(viaHyper), expected);
+
+  // Recreate the hashes written before the step source became diagnostic.
+  const { sha256File, sha256Json } = await import('../src/core/hash.mjs');
+  const { outDir: _dir, resumeFrom, examplesFile: _file, op, attemptId, maxMemoryMb, maxCpuSeconds, threads,
+    budget: { maxTokens, hardMaxTokens, maxSeconds, hardMaxSeconds, hardDeadlineAt, checkpointEvery, ...trajectory },
+    ...shape } = original;
+  const recipe = { format: 'tmf-hf-run-binding-v1', labelEncoding: 2, ...shape, examplesSha256: await sha256File(file) };
+  const marker = path.join(outDir, 'run-binding.json');
+  for (const spec of [original, byHyper, byBudget]) {
+    const legacy = sha256Json({ ...recipe, budget: { ...trajectory, stepBudgetSource: spec.budget.stepBudgetSource } });
+    fs.writeFileSync(marker, JSON.stringify({ binding: legacy }));
+    assert.equal((await prepareTrainingRun(byBudget)).resumeFrom, checkpoint);
+    assert.equal((await prepareTrainingRun({ ...byHyper, resumeFrom: checkpoint })).resumeFrom, checkpoint);
+    assert.deepEqual(await prepareTrainingRun(extension), expected);
+    assert.equal(JSON.parse(fs.readFileSync(marker)).binding, legacy);
+  }
+  await assert.rejects(prepareTrainingRun({ ...extension, lr: 0.1 }), { code: 'JOB_INPUT_CHANGED' });
+  fs.writeFileSync(state, '{"global_step":20,"max_steps":21}');
+  await assert.rejects(prepareTrainingRun(extension), { code: 'JOB_INPUT_CHANGED' });
+  fs.writeFileSync(state, '{"global_step":20,"max_steps":20}');
+  fs.appendFileSync(file, '{"text":"changed"}\n');
+  await assert.rejects(prepareTrainingRun(extension), { code: 'JOB_INPUT_CHANGED' });
+});
+
 test('hf-peft does not resume a checkpoint whose token record is missing or torn', async () => {
   // The Trainer writes trainer_state.json before the on_save callback writes
   // tmf_tokens.json; a kill in between leaves the token count unknown.
@@ -278,6 +404,10 @@ test('hf-peft does not resume a checkpoint whose token record is missing or torn
   await checkpoint(2, '{"input":10,"supervised":5,"globalStep":2}');
   await checkpoint(4, '{"inp');
   await checkpoint(6, null);
+  await checkpoint(7, '{"input":7,"supervised":8,"globalStep":7}');
+  await checkpoint(8, '{"input":8,"supervised":2,"globalStep":7}');
+  await checkpoint(9, '{"input":9,"supervised":2}');
+  fs.writeFileSync(path.join(dir, 'checkpoint-9', 'trainer_state.json'), '{"global_step":8}');
   assert.equal(await bindResumeCheckpoint(dir, 'run-a'), path.join(dir, 'checkpoint-2'));
   await fs.promises.rm(dir, { recursive: true, force: true });
 });
@@ -371,6 +501,13 @@ test('the hf-peft run binding ignores stop conditions so a tightened resume keep
   assert.notEqual(await runBinding(spec({}, { lr: 0.002 })), base);
   fs.writeFileSync(examplesFile, '{"prompt":"a","completion":"c"}\n');
   assert.notEqual(await runBinding(spec({})), base, 'different data is a different run');
+  // A checkpoint written before the label-masking change carries the old
+  // binding, so it is moved aside rather than continued with the new masking.
+  const { sha256Json } = await import('../src/core/hash.mjs');
+  const { outDir, resumeFrom, examplesFile: _e, op, budget: { maxTokens, hardMaxTokens, maxSeconds, checkpointEvery, ...trajectory }, ...shape } = spec({});
+  const before = sha256Json({ format: 'tmf-hf-run-binding-v1', ...shape, budget: trajectory,
+    examplesSha256: crypto.createHash('sha256').update(fs.readFileSync(examplesFile)).digest('hex') });
+  assert.notEqual(await runBinding(spec({})), before, 'the label encoding is part of the run binding');
 });
 
 // ---- Round-2 review: resume accounting, finished reruns, wall clock ------
@@ -556,4 +693,20 @@ test('hf-peft trains with every campaign hyperparameter and a fractional LoRA al
   assert.deepEqual(trained.metrics.hyperOverrides.sort(), ['model.hf.lrScheduler<-hyper.minLrRatio',
     'model.hf.maxGradNorm<-hyper.clipNorm', 'model.hf.warmupSteps<-hyper.warmupRatio']);
   assert.ok(trained.metrics.parameterL2Delta > 0, 'a 0.5 alpha still trains (int() made it 0)');
+});
+
+test('a diverged hf-peft run fails as BACKEND_NONFINITE, not as an unparsable result', { skip }, async () => {
+  const base = await backend.createModel({ modelId, outDir: runDir });
+  const outDir = await freshDir('diverged');
+  // An absurd learning rate (clipping off) drives the weights non-finite; the
+  // worker's NaN/Infinity used to be printed as invalid JSON.
+  await assert.rejects(() => backend.train({
+    handle: base, mode: 'lora', examplesFile, outDir,
+    hyper: { ...tokenHyper, lr: 1e30, clipNorm: 1e30 }, budget: { ...tokenBudget, maxSteps: 2 },
+  }), (err) => {
+    assert.equal(err.code, 'BACKEND_NONFINITE', err.message);
+    assert.match(err.message, /training diverged/);
+    assert.ok(err.attemptId && err.progressFile, 'the job can still charge the attempt');
+    return true;
+  });
 });

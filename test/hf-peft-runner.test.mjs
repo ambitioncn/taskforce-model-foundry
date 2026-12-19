@@ -1,7 +1,6 @@
 // Unit tests of the hf-peft Python runner's helpers, run in the configured
-// interpreter (TMF_PYTHON). They need the hf-peft Python stack (a local
-// byte-level BPE tokenizer is built in-process; no model is loaded) and skip
-// with a concrete reason only when it is unavailable.
+// interpreter (TMF_PYTHON). Tests that need the training stack build local
+// fixtures and skip with a concrete reason when it is unavailable.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -54,6 +53,72 @@ print(json.dumps(cases))
   // mask hid the whole answer and supervised only EOS.
   assert.deepEqual(out.eight, { supervised: 'eight</s>', eos: true, promptIdsAsGenerated: true, maskedIsPrompt: true });
   assert.deepEqual(out[' eight'], { supervised: ' eight</s>', eos: true, promptIdsAsGenerated: true, maskedIsPrompt: true });
+});
+
+test('extension rates use each new schedule at the restored step without advancing it', () => {
+  runPython(`
+from types import SimpleNamespace
+groups = [{"lr": 0.0}, {"lr": 0.05}]
+scheduler = SimpleNamespace(optimizer=SimpleNamespace(param_groups=groups),
+    base_lrs=[0.9, 0.2], lr_lambdas=[lambda step: (3 - step) / 3, lambda step: step / 4],
+    _last_lr=[0.0, 0.05], last_epoch=2, _step_count=3)
+r.align_extension_lr(SimpleNamespace(scheduler=scheduler), 2)
+assert [g["lr"] for g in groups] == scheduler._last_lr == [0.3, 0.1]
+assert scheduler.last_epoch == 2 and scheduler._step_count == 3
+for step in (1, 3):
+    try:
+        r.align_extension_lr(scheduler, step)
+    except r.InvalidCheckpoint:
+        pass
+    else:
+        raise AssertionError("accepted a misaligned scheduler")
+assert [g["lr"] for g in groups] == [0.3, 0.1]
+`);
+});
+
+test('one extra step updates LoRA and full weights and charges just that step', { skip }, () => {
+  runPython(`
+import os, runpy, tempfile
+from pathlib import Path
+from torch.optim.optimizer import register_optimizer_step_pre_hook
+os.environ["TMF_DEVICE"] = "cpu"
+fixture = runpy.run_path("scripts/make-tiny-hf-fixture.py")
+r.peak_rss_mb = lambda: 0  # no Unix resource module needed for this check
+results = []
+r.emit = results.append
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    model = root / "tiny"
+    model.mkdir()
+    _, size = fixture["build_tokenizer"](str(model))
+    fixture["build_model"](str(model), size)
+    data = root / "data.jsonl"
+    fixture["build_data"](str(data))
+    for mode, weight in (("lora", "adapter_model.safetensors"), ("full-finetune", "model.safetensors")):
+        run = root / mode
+        spec = dict(modelId=str(model), examplesFile=str(data), mode=mode, batchSize=1, lr=0.001,
+                    outDir=str(run), budget=dict(maxSteps=2, checkpointEvery=1))
+        r.op_train(spec)
+        first = results.pop()
+        original = (Path(first["adapterDir"]) / weight).read_bytes()
+        extended = run / "extended"
+        # Measure the rate actually used. Some Trainer versions log the
+        # following step's rate after advancing the scheduler.
+        rates = []
+        hook = register_optimizer_step_pre_hook(lambda opt, *_: rates.append(opt.param_groups[0]["lr"]))
+        try:
+            r.op_train(dict(spec, resumeFrom=str(run / "checkpoint-2"), outDir=str(extended),
+                            budget=dict(maxSteps=3, checkpointEvery=1)))
+        finally:
+            hook.remove()
+        result = results.pop()
+        m = result["metrics"]
+        assert (m["startStep"], m["steps"], m["totalSteps"]) == (2, 1, 3)
+        assert m["tokensSeen"] == 5 and m["runTokensSeen"] == 15
+        assert m["parameterL2Delta"] > 0 and (Path(result["adapterDir"]) / weight).read_bytes() != original
+        assert (Path(first["adapterDir"]) / weight).read_bytes() == original
+        assert len(rates) == 1 and abs(rates[0] - spec["lr"] / 3) < 1e-10, rates
+`);
 });
 
 test('missing shards, invalid indexes and bad progress fail before loading the model', () => {

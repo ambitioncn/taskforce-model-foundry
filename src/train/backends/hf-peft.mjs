@@ -287,6 +287,11 @@ const BINDING_FILE = 'run-binding.json';
 // content of the examples. A checkpoint is only resumed by the run it belongs
 // to, so a different run sharing an outDir cannot continue foreign weights.
 export async function runBinding(spec) {
+  return (await scheduleBindings(spec)).binding;
+}
+
+// Hash the dataset once, including when checking an earlier schedule.
+async function scheduleBindings(spec) {
   // Stop conditions (token caps, wall clock, checkpoint cadence), resource
   // bounds (memory, CPU seconds, threads) and per-attempt ids do not change
   // the training trajectory, and a resume may legitimately change them; only
@@ -295,11 +300,24 @@ export async function runBinding(spec) {
     outDir, resumeFrom, examplesFile, op, attemptId, maxMemoryMb, maxCpuSeconds, threads,
     budget = {}, ...shape
   } = spec;
-  const { maxTokens, hardMaxTokens, maxSeconds, hardMaxSeconds, hardDeadlineAt, checkpointEvery, ...trajectory } = budget;
+  const { maxTokens, hardMaxTokens, maxSeconds, hardMaxSeconds, hardDeadlineAt, checkpointEvery, stepBudgetSource, ...trajectory } = budget;
   // labelEncoding: the runner's prompt/completion label masking. v2 supervises
   // the whole completion when the prompt ends in whitespace; a checkpoint
   // trained with the old masking is moved aside, not continued.
-  return sha256Json({ format: 'tmf-hf-run-binding-v1', labelEncoding: HF_LABEL_ENCODING, ...shape, budget: trajectory, examplesSha256: await sha256File(examplesFile) });
+  const recipe = { format: 'tmf-hf-run-binding-v1', labelEncoding: HF_LABEL_ENCODING, ...shape,
+    examplesSha256: await sha256File(examplesFile) };
+  function forSteps(maxSteps) {
+    const schedule = { ...trajectory, maxSteps };
+    const binding = sha256Json({ ...recipe, budget: schedule });
+    // The source is diagnostic only. Accept old digests with the exact same
+    // recipe and effective step count, including the former 20-step default.
+    const sources = ['trainBudget.maxSteps', 'hyper.steps'];
+    if (maxSteps === DEFAULT_HF_MAX_STEPS) sources.push('hf-peft-default');
+    const matches = (recorded) => recorded === binding || sources.some((source) =>
+      recorded === sha256Json({ ...recipe, budget: { ...schedule, stepBudgetSource: source } }));
+    return { binding, matches };
+  }
+  return { ...forSteps(trajectory.maxSteps), forSteps };
 }
 
 function jsonObjectReadable(file) {
@@ -330,22 +348,22 @@ function checkpointComplete(dir, state = jsonObjectReadable(path.join(dir, 'trai
 
 // An explicit path selects a step, not a different dataset or label encoding.
 // Check the source directory before touching the destination's binding.
-async function explicitCheckpoint(resume, spec, binding) {
+function explicitCheckpoint(resume, spec, schedule) {
   const dir = path.resolve(resume);
   const state = jsonObjectReadable(path.join(dir, 'trainer_state.json'));
   const source = jsonObjectReadable(path.join(path.dirname(dir), BINDING_FILE));
   if (!checkpointComplete(dir, state) || !fs.lstatSync(dir).isDirectory() || state.global_step > spec.budget.maxSteps) {
     throw Object.assign(new Error(`incomplete or invalid hf-peft checkpoint: ${dir}`), { code: 'BACKEND_BAD_CHECKPOINT' });
   }
-  if (source?.binding === binding && (state.max_steps == null || state.max_steps === spec.budget.maxSteps)) {
+  if (schedule.matches(source?.binding) && (state.max_steps == null || state.max_steps === spec.budget.maxSteps)) {
     return { dir, step: state.global_step };
   }
   // The backend API also supports explicitly extending a finished run.
   // Reconstruct its original schedule and require the entire old digest.
   const steps = state.max_steps;
-  if (Number.isSafeInteger(steps) && steps > 0 && steps === state.global_step && steps < spec.budget.maxSteps
-      && source?.binding === await runBinding({ ...spec, budget: { ...spec.budget, maxSteps: steps } })) {
-    return { dir, step: steps, extendFrom: source.binding };
+  if (Number.isSafeInteger(steps) && steps > 0 && steps === state.global_step && steps < spec.budget.maxSteps) {
+    const original = schedule.forSteps(steps);
+    if (original.matches(source?.binding)) return { dir, step: steps, extendFrom: original.binding };
   }
   throw Object.assign(new Error(`hf-peft checkpoint does not match this run or label encoding: ${dir}`),
     { code: 'JOB_INPUT_CHANGED' });
@@ -354,9 +372,16 @@ async function explicitCheckpoint(resume, spec, binding) {
 // An extension has a different LR schedule from both its source and a
 // from-scratch run with the larger budget. Never relabel either directory.
 // Repeating the same extension picks up its own committed steps.
-export async function prepareTrainingRun(spec, binding) {
+export async function prepareTrainingRun(spec, expectedBinding) {
   let { outDir } = spec;
-  const selected = spec.resumeFrom ? await explicitCheckpoint(spec.resumeFrom, spec, binding) : null;
+  // The binding-only helper can select an automatic checkpoint without a spec.
+  const schedule = spec.examplesFile ? await scheduleBindings(spec)
+    : { binding: expectedBinding, matches: (value) => value === expectedBinding };
+  const { binding } = schedule;
+  if (!binding || (spec.resumeFrom && !spec.examplesFile) || (expectedBinding && !schedule.matches(expectedBinding))) {
+    throw Object.assign(new Error('hf-peft training inputs changed before resume'), { code: 'JOB_INPUT_CHANGED' });
+  }
+  const selected = spec.resumeFrom ? explicitCheckpoint(spec.resumeFrom, spec, schedule) : null;
   if (selected) {
     const parent = path.dirname(selected.dir);
     // An explicit step inside an extension belongs to that extension, even
@@ -382,7 +407,7 @@ export async function prepareTrainingRun(spec, binding) {
     .filter((entry) => entry.isDirectory() && /^checkpoint-\d+$/.test(entry.name))
     .map((entry) => ({ step: Number(entry.name.slice('checkpoint-'.length)), name: entry.name, path: path.join(outDir, entry.name) }))
     .sort((a, b) => b.step - a.step);
-  if (recorded !== binding) {
+  if (!schedule.matches(recorded)) {
     if (checkpoints.length > 0) {
       const stale = path.join(outDir, `stale-checkpoints-${Date.now()}`);
       await ensureDir(stale);
@@ -772,7 +797,7 @@ const backend = {
     // Explicit and automatic resume both need a complete, compatible checkpoint.
     if (probe.available && trainFile) {
       const spec = trainSpec({ handle, examplesFile: trainFile, hyper, budget, outDir, mode, seed, resumeFrom: resume });
-      ({ outDir, resumeFrom: resume } = await prepareTrainingRun(spec, await runBinding(spec)));
+      ({ outDir, resumeFrom: resume } = await prepareTrainingRun(spec));
     }
     const rendered = await backend.renderTrainingScript({
       handle, examplesFile: trainFile, hyper, budget, outDir, mode, resumeFrom: resume, seed, attemptId,

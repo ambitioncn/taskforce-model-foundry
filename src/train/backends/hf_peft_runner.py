@@ -124,7 +124,31 @@ def checkpoint_progress(directory, max_steps):
     if (any(type(tokens.get(k)) is not int for k in ("input", "supervised"))
             or not 0 <= tokens["supervised"] <= tokens["input"]):
         raise InvalidCheckpoint("invalid cumulative checkpoint token counts")
-    return step, tokens
+    original_steps = state.get("max_steps", max_steps)
+    if type(original_steps) is not int or (original_steps != max_steps and original_steps != step):
+        raise InvalidCheckpoint("only a finished checkpoint can change its step budget")
+    return step, tokens, original_steps < max_steps
+
+
+def align_extension_lr(scheduler, step):
+    """Use the new schedule at the next optimizer update without taking a step."""
+    # Trainer constructs the new schedule, then restores the old optimizer's
+    # terminal rates and scheduler cache. HF step schedules use LambdaLR.
+    # Metric-driven schedulers have no step function and retain their state.
+    scheduler = getattr(scheduler, "scheduler", scheduler)
+    functions = getattr(scheduler, "lr_lambdas", None)
+    if functions is None:
+        return
+    groups = scheduler.optimizer.param_groups
+    if (scheduler.last_epoch != step or len(functions) != len(groups)
+            or len(scheduler.base_lrs) != len(groups)):
+        raise InvalidCheckpoint("scheduler does not match the completed optimizer steps")
+    rates = [base * fn(step) for base, fn in zip(scheduler.base_lrs, functions)]
+    if not all(math.isfinite(rate) and rate >= 0 for rate in rates):
+        raise InvalidCheckpoint("invalid learning rate in extended schedule")
+    for group, rate in zip(groups, rates):
+        group["lr"] = rate
+    scheduler._last_lr = rates
 
 
 # Trainer bookkeeping inside a checkpoint, as opposed to the model/adapter
@@ -518,10 +542,11 @@ def train_or_resume(spec):
     max_steps = int(budget.get("maxSteps", 20))
     resume = spec.get("resumeFrom")
     checkpoint_step = 0
+    extending = False
     prior_tokens = {"input": 0, "supervised": 0}
     if resume:
         directory = Path(resume)
-        checkpoint_step, prior_tokens = checkpoint_progress(directory, max_steps)
+        checkpoint_step, prior_tokens, extending = checkpoint_progress(directory, max_steps)
         # Validate before Trainer can load weights or consume the next batch.
         validate_weights(directory, spec.get("mode", "lora"))
         if checkpoint_step == max_steps:
@@ -574,6 +599,8 @@ def train_or_resume(spec):
         """Cooperative stop: checked between steps, never mid-kernel."""
 
         def on_train_begin(self, args, state, control, **kwargs):
+            if extending:
+                align_extension_lr(kwargs["lr_scheduler"], start_step)
             # Runs after a resumed checkpoint's weights are loaded, so the
             # displacement measures this attempt only.
             snapshots["before"] = trainable_snapshot(model, torch)

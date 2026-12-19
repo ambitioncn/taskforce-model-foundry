@@ -7,6 +7,9 @@ All notable changes to this project are recorded here. Releases before
 
 ### Fixes
 
+- Extending a completed HF-PEFT run applies the longer schedule on the
+  first additional step. Checkpoint matching uses the effective step count
+  across defaults, `hyper.steps` and `trainBudget.maxSteps`.
 - HF-PEFT validates checkpoint shards and tensor values before resuming or
   publishing. Extending a finished run keeps the original schedule and
   checkpoints available. Failed saves preserve previously returned models.

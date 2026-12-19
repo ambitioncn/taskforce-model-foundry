@@ -340,6 +340,56 @@ test('explicit hf-peft resume validates the source binding before changing the d
   await assert.rejects(backend.train({ ...args, resume }), { code: 'BACKEND_BAD_CHECKPOINT' });
 });
 
+test('hf-peft binds the effective schedule across default, hyper and budget step sources', async () => {
+  const outDir = await freshDir('step-sources');
+  fs.mkdirSync(outDir, { recursive: true });
+  const file = path.join(outDir, 'data.jsonl');
+  fs.writeFileSync(file, '{"text":"one two three"}\n');
+  const render = async (args) => (await backend.renderTrainingScript({
+    handle: { modelId: 'tiny' }, outDir, examplesFile: file, ...args,
+  })).spec;
+  const original = await render({});
+  const byHyper = await render({ hyper: { steps: 20 } });
+  const byBudget = await render({ budget: { maxSteps: 20 } });
+  const source = await prepareTrainingRun(original);
+  const binding = await runBinding(original);
+  assert.equal(await runBinding(byHyper), binding);
+  assert.equal(await runBinding(byBudget), binding);
+  const checkpoint = path.join(source.outDir, 'checkpoint-20');
+  fs.mkdirSync(checkpoint);
+  const state = path.join(checkpoint, 'trainer_state.json');
+  fs.writeFileSync(state, '{"global_step":20,"max_steps":20}');
+  fs.writeFileSync(path.join(checkpoint, 'tmf_tokens.json'), '{"input":100,"supervised":40,"globalStep":20}');
+  const extension = await render({ resumeFrom: checkpoint, budget: { maxSteps: 22 } });
+  const expected = await prepareTrainingRun(extension);
+  assert.equal(expected.resumeFrom, checkpoint);
+  assert.notEqual(expected.outDir, outDir);
+  const viaHyper = await render({ resumeFrom: checkpoint, hyper: { steps: 22 } });
+  assert.deepEqual(await prepareTrainingRun(viaHyper), expected);
+
+  // Recreate the hashes written before the step source became diagnostic.
+  const { sha256File, sha256Json } = await import('../src/core/hash.mjs');
+  const { outDir: _dir, resumeFrom, examplesFile: _file, op, attemptId, maxMemoryMb, maxCpuSeconds, threads,
+    budget: { maxTokens, hardMaxTokens, maxSeconds, hardMaxSeconds, hardDeadlineAt, checkpointEvery, ...trajectory },
+    ...shape } = original;
+  const recipe = { format: 'tmf-hf-run-binding-v1', labelEncoding: 2, ...shape, examplesSha256: await sha256File(file) };
+  const marker = path.join(outDir, 'run-binding.json');
+  for (const spec of [original, byHyper, byBudget]) {
+    const legacy = sha256Json({ ...recipe, budget: { ...trajectory, stepBudgetSource: spec.budget.stepBudgetSource } });
+    fs.writeFileSync(marker, JSON.stringify({ binding: legacy }));
+    assert.equal((await prepareTrainingRun(byBudget)).resumeFrom, checkpoint);
+    assert.equal((await prepareTrainingRun({ ...byHyper, resumeFrom: checkpoint })).resumeFrom, checkpoint);
+    assert.deepEqual(await prepareTrainingRun(extension), expected);
+    assert.equal(JSON.parse(fs.readFileSync(marker)).binding, legacy);
+  }
+  await assert.rejects(prepareTrainingRun({ ...extension, lr: 0.1 }), { code: 'JOB_INPUT_CHANGED' });
+  fs.writeFileSync(state, '{"global_step":20,"max_steps":21}');
+  await assert.rejects(prepareTrainingRun(extension), { code: 'JOB_INPUT_CHANGED' });
+  fs.writeFileSync(state, '{"global_step":20,"max_steps":20}');
+  fs.appendFileSync(file, '{"text":"changed"}\n');
+  await assert.rejects(prepareTrainingRun(extension), { code: 'JOB_INPUT_CHANGED' });
+});
+
 test('hf-peft does not resume a checkpoint whose token record is missing or torn', async () => {
   // The Trainer writes trainer_state.json before the on_save callback writes
   // tmf_tokens.json; a kill in between leaves the token count unknown.

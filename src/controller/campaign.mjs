@@ -12,6 +12,7 @@ import { verifyExternalQuality } from '../eval/external-quality.mjs';
 import { readMetric } from '../eval/gates.mjs';
 import { assertReportIntegrity } from '../jobs/evaluate.mjs';
 import { runJob, readJobState, readAuditLog } from '../jobs/runner.mjs';
+import { HF_LABEL_ENCODING } from '../train/backends/hf-peft.mjs';
 import { buildProposalPool, chooseNextProposal, chooseReflectiveProposal, reflectOnFailedTrial, gateFailureSeverity, campaignSteps } from './proposals.mjs';
 
 export const CAMPAIGN_FORMAT = 'tmf-campaign-v1';
@@ -75,6 +76,7 @@ export async function loadCampaign(planFile) {
   const seen = new Set();
   const snapshots = [];
   let comparableDigest = null;
+  let backendId;
   let runRoot = null;
   for (const [index, candidate] of (plan.candidates ?? []).entries()) {
     exactKeys(candidate, ['id', 'configFile'], `campaign.candidates[${index}]`);
@@ -99,6 +101,7 @@ export async function loadCampaign(planFile) {
     if (comparableDigest && comparableDigest !== comparable) throw new Error(`${candidate.id}: candidates must share project, base model, datasets and frozen gates`);
     if (runRoot && runRoot !== config.runRootAbsolute) throw new Error(`${candidate.id}: candidates must share runRoot`);
     comparableDigest = comparable;
+    backendId = config.backend;
     runRoot = config.runRootAbsolute;
     snapshots.push({ id: candidate.id, configFile, configSha256: await sha256File(configFile),
       datasetDigests, steps, jobId: `${plan.id}--${candidate.id}`,
@@ -125,6 +128,7 @@ export async function loadCampaign(planFile) {
     // directory (as loadConfig does), not the plan's, or data paths and
     // runRoot differ between the campaign and the trials it runs.
     proposalPool = buildProposalPool({ proposal: plan.proposal, baseRaw, baseDir: path.dirname(baseConfigFile) });
+    backendId = config.backend;
     if (maxTrials > proposalPool.pool.length) throw new Error('campaign.budget.maxTrials exceeds proposal combinations');
     runRoot = config.runRootAbsolute;
     comparableDigest = sha256Json({ project: config.project, backend: config.backend, mode: config.mode,
@@ -159,6 +163,9 @@ export async function loadCampaign(planFile) {
   const input = proposalPool
     ? { planSha256, baseConfigSha256, snapshots: snapshots.map(({ raw, config, ...item }) => item), comparableDigest, qualityRunner }
     : { planSha256, snapshots, comparableDigest, qualityRunner };
+  // Completed trial scores are replayed without re-evaluation. Refuse to
+  // mix losses measured over different labels, including in proposal search.
+  if (backendId === 'hf-peft') input.hfLabelEncoding = HF_LABEL_ENCODING;
   return { file, baseDir, plan, snapshots, proposalPool, runRoot, input, qualityRunner,
     baseConfigFile: proposalPool ? confinedFile(baseDir, plan.proposal.baseConfigFile, 'campaign.proposal.baseConfigFile') : null };
 }

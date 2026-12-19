@@ -20,7 +20,6 @@ construction and is reported as such.
 import json
 import math
 import os
-import resource
 import sys
 import time
 
@@ -174,6 +173,10 @@ def reuse_finished_checkpoint(spec, checkpoint_dir, global_step, max_steps):
 
 
 def apply_limits(spec):
+    # Only worker execution needs Unix resource limits. Keep the JSON and
+    # tokenization helpers importable on platforms without this module.
+    import resource
+
     applied = {}
     mem_mb = spec.get("maxMemoryMb")
     if mem_mb:
@@ -195,6 +198,8 @@ def apply_limits(spec):
 
 
 def peak_rss_mb():
+    import resource
+
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 3)
 
 

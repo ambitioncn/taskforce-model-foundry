@@ -276,19 +276,19 @@ const backend = {
         lastLoss = batchLoss / batch.length;
         tokensSeen += batchTokens;
         step += 1;
-        // A non-finite loss (or, below, displacement) is a diverged run, not a
-        // model: fail with a code callers can record as this run's outcome
-        // instead of reporting null metrics that later read as "no change".
-        if (!Number.isFinite(lastLoss)) throw nonFiniteError(`loss at step ${step}`);
-
+        const finiteLoss = Number.isFinite(lastLoss);
         const entry = {
           step,
-          loss: Number(lastLoss.toFixed(6)),
+          loss: finiteLoss ? Number(lastLoss.toFixed(6)) : null,
           lr: Number(lr.toFixed(8)),
           gradNorm: Number(applied.gradNorm.toFixed(6)),
           tokens: tokensSeen,
           elapsedMs: Date.now() - startedAt,
         };
+        // The optimizer already consumed this batch. Charge it even when
+        // the loss diverged, before failing the job.
+        await hooks.onStep?.(entry, { optimizer, model, handle });
+        if (!finiteLoss) throw nonFiniteError(`loss at step ${step}`);
         history.push(entry);
         emaLoss = emaLoss === null ? lastLoss : emaLoss + emaAlpha * (lastLoss - emaLoss);
         if (step > warmupSteps && step % snapshotEvery === 0 && (bestEmaLoss === null || emaLoss < bestEmaLoss)) {
@@ -296,8 +296,6 @@ const backend = {
           bestSnapshot = snapshotParams(params);
           bestSnapshotStep = step;
         }
-        await hooks.onStep?.(entry, { optimizer, model, handle });
-
         if (limits.targetLoss !== null && limits.targetLoss !== undefined && lastLoss <= limits.targetLoss) {
           stopReason = 'target_loss';
           break outer;

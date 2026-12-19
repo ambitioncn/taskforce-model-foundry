@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { synthesize, train } from '../src/api.mjs';
 import { loadCampaign, runCampaign, campaignStatus } from '../src/controller/campaign.mjs';
+import { readAuditLog, readJobState, runJob } from '../src/jobs/runner.mjs';
 
 async function fixture(t, { candidateCount = 2, budgetSteps = 8 } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tmf-campaign-'));
@@ -47,6 +48,38 @@ test('campaign autonomously trains, evaluates and stops after technical success'
   assert.equal(replay.replayed, true);
   assert.deepEqual(replay.result, first.result);
   assert.equal((await campaignStatus({ planFile })).state.state, 'succeeded');
+});
+
+test('hf-peft campaigns cannot rank trials scored with different label encodings', async (t) => {
+  const { dir, planFile } = await fixture(t);
+  assert.ok(!Object.hasOwn((await loadCampaign(planFile)).input, 'hfLabelEncoding'),
+    'builtin-js campaigns keep their existing input digest');
+  const plan = JSON.parse(await fs.readFile(planFile));
+  plan.policy.stopOnTechnicalPass = false;
+  await fs.writeFile(planFile, JSON.stringify(plan));
+  for (const { configFile } of plan.candidates) {
+    const file = path.join(dir, configFile);
+    const config = JSON.parse(await fs.readFile(file));
+    await fs.writeFile(file, JSON.stringify({ ...config, backend: 'hf-peft' }));
+  }
+  const { input, runRoot } = await loadCampaign(planFile);
+  const { hfLabelEncoding, ...legacy } = input;
+  // A prior controller recorded the first score and stopped before the second.
+  const blocked = Object.assign(new Error('trial locked'), { code: 'JOB_LOCKED' });
+  await assert.rejects(runJob({ jobId: plan.id, root: path.join(runRoot, 'campaigns'), kind: 'campaign',
+    input: legacy, steps: [
+      { name: 'candidate-c0', run: async () => ({ id: 'c0', state: 'technical_passed', score: 0.1 }) },
+      { name: 'candidate-c1', run: async () => { throw blocked; } },
+      { name: 'decision', run: async () => null },
+    ] }), { code: 'JOB_LOCKED' });
+  await assert.rejects(runCampaign({ planFile }), { code: 'JOB_INPUT_CHANGED' });
+  assert.equal(hfLabelEncoding, 2);
+
+  delete plan.candidates;
+  plan.proposal = { baseConfigFile: 'candidate-0.json', strategy: 'best-neighbor',
+    parameters: [{ path: 'hyper.lr', values: [0.001, 0.005] }] };
+  await fs.writeFile(planFile, JSON.stringify(plan));
+  assert.equal((await loadCampaign(planFile)).input.hfLabelEncoding, hfLabelEncoding);
 });
 
 test('campaign rejects post-hoc gate or data edits and freezes the budget', async (t) => {
@@ -397,8 +430,16 @@ test('a diverged training job found on resume is recorded as a failed trial', as
   await fs.writeFile(configFile, JSON.stringify(config));
   // The trial's job failed in an attempt interrupted before the campaign
   // recorded it: the resumed campaign gets the failed job back, not a throw.
-  await assert.rejects(() => train({ configFile, baseDir: dir, jobId: 'fixture--c0' }), (err) => err.code === 'BACKEND_NONFINITE');
+  const jobId = 'fixture--c0';
+  const root = path.join(dir, '.tmf-run');
+  await assert.rejects(() => train({ configFile, baseDir: dir, jobId, auditEveryStep: 1 }), { code: 'BACKEND_NONFINITE' });
+  const steps = (await readAuditLog(root, jobId)).filter((row) => row.event === 'train.step');
+  assert.deepEqual(steps.map((row) => row.step), [1, 2]);
+  assert.equal(steps[1].loss, null);
+  assert.ok(steps[1].tokens > steps[0].tokens, 'the diverging batch consumed tokens');
+  assert.equal((await readJobState(root, jobId)).budget.usage.tokens, steps[1].tokens);
   const run = await runCampaign({ planFile });
+  assert.equal((await readJobState(root, jobId)).budget.usage.tokens, steps[1].tokens, 'no double charge on replay');
   assert.equal(run.state, 'succeeded');
   assert.equal(run.result.trials[0].state, 'trial_failed');
   assert.equal(run.result.trials[0].stepsCharged, 2);

@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import backend, { parseResult } from '../src/train/backends/hf-peft.mjs';
 
-const python = process.env.TMF_PYTHON || 'python3';
+const python = process.env.TMF_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
 const runnerDir = fileURLToPath(new URL('../src/train/backends/', import.meta.url));
 const probe = await backend.probe();
 const skip = probe.available ? false : `hf-peft unavailable: ${probe.reason}`;

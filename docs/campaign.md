@@ -9,6 +9,10 @@ base model or quality gates, export, publish or claim business acceptance.
 
 ## Manifest
 
+An hf-peft campaign freezes the label encoding used for training and scoring.
+If an upgrade changes that encoding, use a new campaign id. Earlier trials
+may have measured loss on a different set of tokens.
+
 Write a `campaign.json` beside all candidate configs and their datasets. An
 explicit-candidate campaign looks like this:
 

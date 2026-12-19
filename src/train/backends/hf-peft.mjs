@@ -35,6 +35,9 @@ import { bundledWeightDir } from '../../core/weights.mjs';
 // that omitted them would report "available" for an environment that cannot
 // train. They are part of the required set.
 export const REQUIRED_PYTHON_PACKAGES = ['torch', 'transformers', 'peft', 'datasets', 'accelerate'];
+// Shared by checkpoint recovery and campaign scoring. Bump when the
+// supervised token span changes in hf_peft_runner.py.
+export const HF_LABEL_ENCODING = 2;
 
 const RUNNER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'hf_peft_runner.py');
 const RESULT_PREFIX = '__TMF_RESULT__';
@@ -292,7 +295,7 @@ export async function runBinding(spec) {
   // labelEncoding: the runner's prompt/completion label masking. v2 supervises
   // the whole completion when the prompt ends in whitespace; a checkpoint
   // trained with the old masking is moved aside, not continued.
-  return sha256Json({ format: 'tmf-hf-run-binding-v1', labelEncoding: 2, ...shape, budget: trajectory, examplesSha256: await sha256File(examplesFile) });
+  return sha256Json({ format: 'tmf-hf-run-binding-v1', labelEncoding: HF_LABEL_ENCODING, ...shape, budget: trajectory, examplesSha256: await sha256File(examplesFile) });
 }
 
 function jsonObjectReadable(file) {

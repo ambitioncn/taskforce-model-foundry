@@ -7,6 +7,10 @@ All notable changes to this project are recorded here. Releases before
 
 ### Fixes
 
+- Background training keeps launch metadata separate from worker status.
+  Concurrent starts, including those from Node worker threads, respect the
+  same lease. Recovery cannot overwrite a newer receipt, and cancellation
+  targets only the attempt first observed by the caller.
 - Evaluate and export verify the training job's recorded digests even when
   callers pass `artifacts` directly. New jobs cover all of `data-report.json`,
   including provenance. Export also checks the staged copy. Older jobs keep

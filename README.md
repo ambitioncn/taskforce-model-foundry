@@ -201,6 +201,11 @@ stopped by the system (SIGTERM without `train-cancel`, e.g. a unit stop or
 logout) is recorded as `interrupted`, and `--retry` continues it from its
 completed step receipts; only `train-cancel` records an operator cancel.
 
+Use `train-status` to read the current attempt. It combines the worker's
+status with launch details from that attempt's `launch.json`. A late
+launcher cannot return a running job to the queue, and an earlier attempt
+cannot update the receipt or cancel a worker after a retry.
+
 Cancel and resume are stated at the precision the evidence supports.
 `Ctrl-C` or `SIGTERM` during `tmf train` aborts the job's `AbortSignal`: the
 job stops between steps, persists `cancelled` with the steps it did finish,

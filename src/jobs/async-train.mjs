@@ -1,12 +1,13 @@
 // Durable CLI/host training request, outside the caller's process lifetime.
-import { mkdir, stat } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../config.mjs';
 import { ensureDir, exists, readJsonIfExists, writeJson } from '../core/fsx.mjs';
 import { sha256File, sha256Json } from '../core/hash.mjs';
 import { status as trainingStatus } from '../api.mjs';
-import { launchBackgroundWorker, requireJobId, reconcileQueued, workerPythonBin } from './async-evaluate.mjs';
+import { launchBackgroundWorker, requireJobId, queuedOutcome, workerPythonBin } from './async-evaluate.mjs';
+import { updateTrainingAttempt, withTrainingStatus } from './training-status.mjs';
 
 const workerFile = fileURLToPath(new URL('./async-train-worker.mjs', import.meta.url));
 
@@ -55,103 +56,123 @@ export async function startBackgroundTraining({
   const requestId = sha256Json({ ...request, resumeCancelled: undefined }).slice(0, 24);
   const loc = await location({ baseDir, configFile: file, jobId, requestId });
   await ensureDir(loc.root);
-  // A jobId is immutable, so it belongs to one background request for its
-  // lifetime. mkdir is atomic across concurrent callers; changed config or
-  // device needs a new jobId rather than racing two workers on the same state.
-  const activeDir = path.join(loc.root, 'active.lock');
-  const activeFile = path.join(activeDir, 'request.json');
-  try {
-    await mkdir(activeDir);
-    await writeJson(activeFile, { requestId });
-  } catch (err) {
-    if (err.code !== 'EEXIST') throw err;
+  const reservation = await withTrainingStatus(loc.statusFile, requestId, async (current, save) => {
+    // The active binding outlives individual attempts. Serializing its creation
+    // also prevents a duplicate caller seeing a half-written active.lock.
+    const activeFile = path.join(loc.root, 'active.lock', 'request.json');
     const active = await readJsonIfExists(activeFile);
-    if (!active?.requestId) throw new Error('background training job launch is initializing; retry status shortly');
-    if (active.requestId !== requestId) throw new Error(`training job ${jobId} is bound to request ${active.requestId}; use a new jobId for changed inputs`);
-  }
-  let attempt = 1;
-  try {
-    await mkdir(loc.dir);
-  } catch (err) {
-    if (err.code !== 'EEXIST') throw err;
-    const prior = await backgroundTrainingStatus({ baseDir, configFile: file, jobId, requestId });
-    const canResumeCancelled = prior.state === 'cancelled' && resumeCancelled;
-    if (!canResumeCancelled && (!retry || !['failed', 'interrupted'].includes(prior.state))) return prior;
-    // A failure the runner recorded (a step error, an exhausted budget) is a
-    // terminal job state: a new worker would only replay it. Only a launch
-    // that never reached the runner, or an interruption, can be retried.
-    if (prior.state === 'failed') {
-      const durable = await trainingStatus({ baseDir, configFile: file, jobId });
-      if (durable.found && ['failed', 'budget_exceeded'].includes(durable.state?.state)) {
-        const err = new Error(`training job ${jobId} ended ${durable.state.state}; its durable state cannot be retried, use a new jobId`);
-        err.code = 'JOB_TERMINAL';
-        throw err;
-      }
+    if (!active) await writeJson(activeFile, { requestId });
+    else if (active.requestId !== requestId) {
+      throw new Error(`training job ${jobId} is bound to request ${active.requestId}; use a new jobId for changed inputs`);
     }
-    // A system stop leaves the durable job `cancelled`; retrying that
-    // interruption continues it like an explicit --resume-cancelled.
-    if (prior.state === 'interrupted') request.resumeCancelled = true;
-    attempt = (prior.attempt ?? 1) + 1;
-  }
-  const attemptDir = path.join(loc.dir, `attempt-${attempt}`);
-  try {
-    await mkdir(attemptDir);
-  } catch (err) {
-    if (err.code !== 'EEXIST') throw err;
-    return backgroundTrainingStatus({ baseDir, configFile: file, jobId, requestId });
-  }
-  const requestFile = path.join(attemptDir, 'request.json');
-  // The request id keeps TMF_PYTHON as written (an existing job keeps its
-  // binding); the worker gets it resolved against this process's cwd.
-  await writeJson(requestFile, { ...request, pythonBin: workerPythonBin(request.pythonBin), requestId, attempt });
-  const status = {
-    requestId, jobId, state: 'queued', attempt, createdAt: new Date().toISOString(), device,
-    logFile: path.join(attemptDir, 'worker.log'),
-  };
-  await writeJson(loc.statusFile, status);
-  try {
-    const launch = await launchBackgroundWorker(workerFile, requestFile, loc.statusFile,
-      `tmf-train-${requestId}-${attempt}`, status.logFile);
-    await writeJson(path.join(attemptDir, 'launch.json'), launch);
-    const now = await readJsonIfExists(loc.statusFile);
-    if (now?.state === 'queued' && now.attempt === attempt) await writeJson(loc.statusFile, { ...now, ...launch });
-  } catch (err) {
-    await writeJson(loc.statusFile, {
-      ...status, state: 'failed', finishedAt: new Date().toISOString(),
-      error: { code: 'WORKER_LAUNCH_FAILED', message: err.message },
-    });
-  }
+    if (current) {
+      const prior = await readStatus(loc, current, save);
+      const canResumeCancelled = prior.state === 'cancelled' && resumeCancelled;
+      if (!canResumeCancelled && (!retry || !['failed', 'interrupted'].includes(prior.state))) return null;
+      if (prior.state === 'failed') {
+        const durable = await trainingStatus({ configFile: file, jobId });
+        if (durable.found && ['failed', 'budget_exceeded'].includes(durable.state?.state)) {
+          const err = new Error(`training job ${jobId} ended ${durable.state.state}; its durable state cannot be retried, use a new jobId`);
+          err.code = 'JOB_TERMINAL';
+          throw err;
+        }
+      }
+      if (prior.state === 'interrupted') request.resumeCancelled = true;
+    }
+    const attempt = (current?.attempt ?? 0) + 1;
+    const dir = path.join(loc.dir, `attempt-${attempt}`);
+    const requestFile = path.join(dir, 'request.json');
+    // Until queued is durable no worker can have launched for this attempt.
+    // A crash during preparation can safely reuse its unfinished directory.
+    await writeJson(requestFile, { ...request, pythonBin: workerPythonBin(request.pythonBin), requestId, attempt });
+    const logFile = path.join(dir, 'worker.log');
+    await save({ requestId, jobId, state: 'queued', attempt, createdAt: new Date().toISOString(), device, logFile });
+    return { requestId, attempt, dir, requestFile, logFile };
+  });
+  if (reservation) await launchTraining(loc, reservation);
   return backgroundTrainingStatus({ baseDir, configFile: file, jobId, requestId });
 }
 
-export async function backgroundTrainingStatus({ baseDir, configFile, jobId, requestId }) {
+async function launchTraining(loc, reservation) {
+  const { requestId, attempt, dir, requestFile, logFile } = reservation;
+  let launch;
+  try {
+    launch = await launchBackgroundWorker(workerFile, requestFile, loc.statusFile,
+      `tmf-train-${requestId}-${attempt}`, logFile);
+  } catch (err) {
+    await updateTrainingAttempt(loc.statusFile, reservation, ['queued', 'cancel_requested'], (current) => ({
+      ...current, state: current.state === 'cancel_requested' ? 'cancelled' : 'failed', finishedAt: new Date().toISOString(),
+      error: { code: 'WORKER_LAUNCH_FAILED', message: err.message },
+    }));
+    return;
+  }
+  // The worker owns running and terminal states. Publish launch metadata
+  // separately and join it on read, never write a queued snapshot back.
+  try {
+    await writeJson(path.join(dir, 'launch.json'), launch);
+  } catch {
+    // A launched worker can still be alive. Retain its liveness evidence
+    // inline only if it hasn't advanced, without reporting a launch failure.
+    await updateTrainingAttempt(loc.statusFile, reservation, ['queued', 'cancel_requested'],
+      (current) => ({ ...current, ...launch }));
+  }
+}
+
+async function readTrainingReceipt({ baseDir, configFile, jobId, requestId }) {
   requireJobId(jobId);
   if (typeof requestId !== 'string' || !/^[a-f0-9]{24}$/.test(requestId)) throw new Error('requestId must be a 24-character hex digest');
   const loc = await location({ baseDir, configFile, jobId, requestId });
   const status = await readJsonIfExists(loc.statusFile);
-  if (!status) {
-    if (!(await exists(loc.dir))) throw new Error('background training not found: ' + requestId);
-    return { requestId, jobId, state: 'initializing', statusFile: loc.statusFile };
+  if (!status && !(await exists(loc.dir))) throw new Error('background training not found: ' + requestId);
+  return { loc, status };
+}
+
+export async function backgroundTrainingStatus(args) {
+  const { jobId, requestId } = args;
+  const { loc, status } = await readTrainingReceipt(args);
+  if (!status) return { requestId, jobId, state: 'initializing', statusFile: loc.statusFile };
+  // Normal polling stays read-only. If a worker appears dead, discard this
+  // snapshot and repeat the decision under the writers' lease.
+  const snapshot = await readStatus(loc, status);
+  if (snapshot) return snapshot;
+  return withTrainingStatus(loc.statusFile, requestId, (current, save) => readStatus(loc, current, save));
+}
+
+// Without a guarded save, null means that reconciliation needs the lease.
+async function readStatus(loc, status, save) {
+  const dir = path.join(loc.dir, `attempt-${status.attempt}`);
+  const launch = status.launcher ? status : await readJsonIfExists(path.join(dir, 'launch.json'));
+  // A canceller may have died between persisting the marker and publishing
+  // cancel_requested. The worker consults that same marker before claiming.
+  if (status.state === 'queued' && await exists(path.join(dir, 'cancel.json'))) {
+    status = { ...status, state: 'cancel_requested' };
   }
-  const launch = await readJsonIfExists(path.join(loc.dir, `attempt-${status.attempt}`, 'launch.json'));
-  const withLaunch = launch ? { ...status, ...launch } : status;
-  const neverStarted = await reconcileQueued(status, launch, loc.statusFile);
-  if (neverStarted) return { ...neverStarted, statusFile: loc.statusFile };
+  const withLaunch = { ...launch, ...status };
+  const neverStarted = await queuedOutcome(status, launch);
+  if (neverStarted) {
+    if (!save) return null;
+    await save(neverStarted);
+    return { ...neverStarted, statusFile: loc.statusFile };
+  }
   if (status.state === 'running' && status.pid) {
     try {
       process.kill(status.pid, 0);
     } catch (err) {
       if (err.code === 'ESRCH') {
-        const durable = await trainingStatus({ baseDir, configFile: loc.file, jobId });
+        if (!save) return null;
+        const durable = await trainingStatus({ configFile: loc.file, jobId: status.jobId });
         const fresh = durable.found && durable.state?.updatedAt >= status.startedAt;
-        const state = fresh && durable.state?.state === 'succeeded' ? 'succeeded'
-          : fresh && durable.state?.state === 'cancelled' ? 'cancelled' : 'interrupted';
+        const jobState = fresh ? durable.state.state : null;
+        // A system stop also leaves the durable job cancelled. Only an
+        // operator's marker for this attempt means the request was cancelled.
+        const cancelled = await exists(path.join(dir, 'cancel.json'));
+        const state = ['succeeded', 'failed', 'budget_exceeded'].includes(jobState)
+          ? jobState : cancelled ? 'cancelled' : 'interrupted';
         const result = {
-          ...withLaunch, state, finishedAt: new Date().toISOString(),
-          jobState: fresh ? durable.state?.state : null,
+          ...withLaunch, state, finishedAt: new Date().toISOString(), jobState,
         };
         if (state === 'interrupted') result.error = { code: 'WORKER_EXITED', message: 'worker exited without a matching durable job result; retry explicitly' };
-        await writeJson(loc.statusFile, result);
+        await save(result);
         return { ...result, statusFile: loc.statusFile };
       }
     }
@@ -160,16 +181,23 @@ export async function backgroundTrainingStatus({ baseDir, configFile, jobId, req
   return { ...withLaunch, statusFile: loc.statusFile, ...(progress ? { progress } : {}) };
 }
 
-export async function cancelBackgroundTraining({ baseDir, configFile, jobId, requestId }) {
-  const status = await backgroundTrainingStatus({ baseDir, configFile, jobId, requestId });
-  if (!['queued', 'running'].includes(status.state)) return status;
-  const loc = await location({ baseDir, configFile, jobId, requestId });
-  await writeJson(path.join(loc.dir, `attempt-${status.attempt}`, 'cancel.json'), { requestedAt: new Date().toISOString() });
-  const latest = await readJsonIfExists(status.statusFile);
-  if (latest?.state === 'running' && latest.pid) {
-    try { process.kill(latest.pid, 'SIGTERM'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
-  } else if (latest?.state === 'queued') {
-    await writeJson(status.statusFile, { ...latest, state: 'cancel_requested' });
-  }
-  return backgroundTrainingStatus({ baseDir, configFile, jobId, requestId });
+export async function cancelBackgroundTraining(args) {
+  // Pin the first receipt before any recovery read can observe a retry.
+  const { loc, status } = await readTrainingReceipt(args);
+  const cancellable = ['queued', 'running'];
+  if (!cancellable.includes(status?.state)) return backgroundTrainingStatus(args);
+  const target = { requestId: args.requestId, attempt: status.attempt };
+  await updateTrainingAttempt(loc.statusFile, target, cancellable, async (current) => {
+    // Recheck liveness under the lease. Leave dead workers and existing
+    // queued cancellations for the final status poll to reconcile.
+    const live = await readStatus(loc, current);
+    if (!live || !cancellable.includes(live.state)) return;
+    const dir = path.join(loc.dir, `attempt-${current.attempt}`);
+    await writeJson(path.join(dir, 'cancel.json'), { requestedAt: new Date().toISOString() });
+    if (current.state === 'queued') return { ...current, state: 'cancel_requested' };
+    if (current.pid) {
+      try { process.kill(current.pid, 'SIGTERM'); } catch (err) { if (err.code !== 'ESRCH') throw err; }
+    }
+  });
+  return backgroundTrainingStatus(args);
 }

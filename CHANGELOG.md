@@ -7,6 +7,9 @@ All notable changes to this project are recorded here. Releases before
 
 ### Fixes
 
+- HF-PEFT validates checkpoint shards and tensor values before resuming or
+  publishing. Extending a finished run keeps the original schedule and
+  checkpoints available. Failed saves preserve previously returned models.
 - Config validation accepts `data.config.split.datasetAssignments` again
   (each declared dataset assigned exactly once to `train`, `validation` or
   `holdout`) and a regex string for `hyper.lora.targets` on hf-peft; 0.6.0

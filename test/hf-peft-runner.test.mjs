@@ -56,7 +56,77 @@ print(json.dumps(cases))
   assert.deepEqual(out[' eight'], { supervised: ' eight</s>', eos: true, promptIdsAsGenerated: true, maskedIsPrompt: true });
 });
 
-test('a finished checkpoint is checked before replacing the published weights', (t) => {
+test('missing shards, invalid indexes and bad progress fail before loading the model', () => {
+  // Structural checks also run in CI without torch.
+  const out = runPython(`
+import tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as d:
+    checkpoint = Path(d) / "checkpoint-2"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text("{}")
+    (checkpoint / "trainer_state.json").write_text('{"global_step":2}')
+    tokens = checkpoint / "tmf_tokens.json"
+    tokens.write_text('{"input":8,"supervised":4}')
+    marker = Path(d) / "adapter" / "keep"
+    marker.parent.mkdir()
+    marker.write_text("original")
+    first, last = "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"
+    (checkpoint / first).touch()
+    index = checkpoint / "model.safetensors.index.json"
+    for steps in (2, 4):
+        spec = {"mode": "full-finetune", "outDir": d, "resumeFrom": str(checkpoint), "budget": {"maxSteps": steps}}
+        index.unlink(missing_ok=True)
+        r.op_train(spec)
+        for mapping in ({}, {"a": first, "b": last}, {"a": "../outside.safetensors"}, {"a": first}):
+            index.write_text(json.dumps({"weight_map": mapping}))
+            r.op_train(spec)
+        index.write_text("{")
+        r.op_train(spec)
+    tokens.write_text('{"input":8,"supervised":4,"globalStep":1}')
+    r.op_train(spec)
+    assert marker.read_text() == "original"
+    assert not (Path(d) / "train-progress.json").exists()
+`);
+  const lines = out.trim().split('\n');
+  assert.equal(lines.length, 13);
+  for (const stdout of lines) assert.throws(() => parseResult({ stdout }, 'train'), { code: 'BACKEND_BAD_CHECKPOINT' });
+  assert.match(lines[2], /missing shard/);
+  assert.match(lines[4], /incomplete shard sequence/);
+  assert.match(lines.at(-1), /checkpoint step/);
+});
+
+test('failed save, rename and non-finite metrics leave the previous generation intact', () => {
+  const out = runPython(`
+import tempfile
+from unittest.mock import patch
+from pathlib import Path
+with tempfile.TemporaryDirectory() as d:
+    original = Path(d) / "adapter"
+    original.mkdir()
+    (original / "keep").write_text("original")
+    spec = {"outDir": d}
+    def partial(stage):
+        (stage / "partial").write_text("incomplete")
+        raise OSError("disk full")
+    def complete(stage):
+        (stage / "weights").write_text("complete")
+    for write in (partial, complete):
+        with patch.object(r, "validate_weights"), patch.object(r.os, "rename", side_effect=OSError("rename failed")):
+            try:
+                r.publish_training_result(spec, {}, write)
+            except OSError as exc:
+                assert str(exc) == ("disk full" if write == partial else "rename failed")
+            else:
+                raise AssertionError("publication unexpectedly succeeded")
+    r.publish_training_result(spec, {"metrics": {"finalLoss": float("nan")}}, partial)
+    assert list(Path(d).iterdir()) == [original]
+    assert (original / "keep").read_text() == "original"
+`);
+  assert.throws(() => parseResult({ stdout: out }, 'train'), { code: 'BACKEND_NONFINITE' });
+});
+
+test('finished and continuing checkpoints validate all tensors and preserve existing outputs', (t) => {
   const out = runPython(`
 import importlib.util, tempfile
 from pathlib import Path
@@ -71,32 +141,56 @@ with tempfile.TemporaryDirectory() as d:
     checkpoint.mkdir()
     (checkpoint / "trainer_state.json").write_text('{"global_step":2}')
     (checkpoint / "tmf_tokens.json").write_text('{"input":8,"supervised":4}')
-    spec = {"outDir": d, "resumeFrom": str(checkpoint), "budget": {"maxSteps": 2}}
+    spec = {"mode": "full-finetune", "outDir": d, "resumeFrom": str(checkpoint), "budget": {"maxSteps": 2}}
+    (checkpoint / "config.json").write_text("{}")
     published = Path(d) / "adapter"
     published.mkdir()
     marker = published / "previous"
     marker.write_text("keep")
     save_file({"a": torch.ones(2)}, checkpoint / "model-00001-of-00002.safetensors")
     last = checkpoint / "model-00002-of-00002.safetensors"
+    index = checkpoint / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors", "b": last.name}}))
     for value in (float("nan"), float("inf")):
         save_file({"b": torch.tensor([value])}, last)
         r.op_train(spec)
+        r.op_train({**spec, "budget": {"maxSteps": 4}})
         assert marker.exists()
+        assert not (Path(d) / "train-progress.json").exists()
+    save_file({"wrong": torch.ones(1)}, last)
+    r.op_train(spec)
+    last.write_bytes(b"torn")
+    r.op_train(spec)
     save_file({"b": torch.ones(1)}, last)
-    torch.save({"lora": torch.tensor([float("-inf")])}, checkpoint / "adapter_model.bin")
-    r.op_train(spec)
-    assert marker.exists()
-    (checkpoint / "adapter_model.bin").unlink()
-    r.op_train(spec)
-    assert (published / last.name).read_bytes() == last.read_bytes()
+    r.op_train({**spec, "budget": {"maxSteps": 4}})  # no optimizer
+    binary = Path(d) / "checkpoint-1"
+    binary.mkdir()
+    (binary / "adapter_config.json").write_text("{}")
+    (binary / "trainer_state.json").write_text('{"global_step":1}')
+    (binary / "tmf_tokens.json").write_text('{"input":4,"supervised":2}')
+    (binary / "adapter_model.bin").write_bytes(b"")
+    r.op_train({**spec, "mode": "lora", "resumeFrom": str(binary)})
+    torch.save({"lora": torch.tensor([float("-inf")])}, binary / "adapter_model.bin")
+    r.op_train({**spec, "mode": "lora", "resumeFrom": str(binary)})
+    import contextlib, io
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        r.op_train(spec)
+    print(output.getvalue().strip())
+    saved = Path(json.loads(output.getvalue().split(" ", 1)[1])["adapterDir"])
+    assert saved != published and marker.read_text() == "keep"
+    assert (saved / last.name).read_bytes() == last.read_bytes()
 `);
   if (out.trim() === 'missing torch or safetensors') return t.skip(out.trim());
   const lines = out.split('\n').filter((line) => line.startsWith('__TMF_RESULT__'));
-  assert.equal(lines.length, 4);
-  for (const stdout of lines.slice(0, 3)) {
+  assert.equal(lines.length, 10);
+  for (const stdout of [...lines.slice(0, 4), lines[8]]) {
     assert.throws(() => parseResult({ stdout }, 'train'), { code: 'BACKEND_NONFINITE' });
   }
-  assert.equal(parseResult({ stdout: lines[3] }, 'train').metrics.stopReason, 'already_complete');
+  for (const stdout of lines.slice(4, 8)) {
+    assert.throws(() => parseResult({ stdout }, 'train'), { code: 'BACKEND_BAD_CHECKPOINT' });
+  }
+  assert.equal(parseResult({ stdout: lines[9] }, 'train').metrics.stopReason, 'already_complete');
 });
 
 test('the runner emits strict JSON: non-finite values become null and are listed', () => {

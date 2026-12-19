@@ -174,6 +174,10 @@ export function parseResult(result, op) {
     err.code = 'BACKEND_BAD_RESULT';
     throw err;
   }
+  if (op === 'train' && payload.checkpointError) {
+    throw Object.assign(new Error(`hf-peft invalid checkpoint: ${payload.checkpointError}`),
+      { code: 'BACKEND_BAD_CHECKPOINT' });
+  }
   // The worker reports NaN/Infinity as null plus their paths (strict JSON).
   // A non-finite loss or parameter displacement means training diverged:
   // the result is not a model, and the caller gets a coded failure it can
@@ -316,7 +320,8 @@ const CHECKPOINT_TOKENS_FILE = 'tmf_tokens.json';
 // kill in between leaves a checkpoint whose tokens are unknown; resuming it
 // would restart the per-run token count from zero and overrun maxTokens.
 function checkpointComplete(dir, state = jsonObjectReadable(path.join(dir, 'trainer_state.json'))) {
-  if (!state) return false;
+  if (!Number.isSafeInteger(state?.global_step) || state.global_step < 0
+      || path.basename(dir) !== `checkpoint-${state.global_step}`) return false;
   const tokens = jsonObjectReadable(path.join(dir, CHECKPOINT_TOKENS_FILE));
   return Boolean(tokens) && [tokens.input, tokens.supervised].every((n) => Number.isSafeInteger(n) && n >= 0)
     && tokens.supervised <= tokens.input
@@ -329,51 +334,77 @@ async function explicitCheckpoint(resume, spec, binding) {
   const dir = path.resolve(resume);
   const state = jsonObjectReadable(path.join(dir, 'trainer_state.json'));
   const source = jsonObjectReadable(path.join(path.dirname(dir), BINDING_FILE));
-  if (!checkpointComplete(dir, state) || !fs.lstatSync(dir).isDirectory()
-      || !Number.isSafeInteger(state.global_step) || state.global_step < 0 || state.global_step > spec.budget.maxSteps
-      || path.basename(dir) !== `checkpoint-${state.global_step}`) {
+  if (!checkpointComplete(dir, state) || !fs.lstatSync(dir).isDirectory() || state.global_step > spec.budget.maxSteps) {
     throw Object.assign(new Error(`incomplete or invalid hf-peft checkpoint: ${dir}`), { code: 'BACKEND_BAD_CHECKPOINT' });
   }
-  if (source?.binding === binding) return dir;
+  if (source?.binding === binding && (state.max_steps == null || state.max_steps === spec.budget.maxSteps)) {
+    return { dir, step: state.global_step };
+  }
   // The backend API also supports explicitly extending a finished run.
   // Reconstruct its original schedule and require the entire old digest.
   const steps = state.max_steps;
   if (Number.isSafeInteger(steps) && steps > 0 && steps === state.global_step && steps < spec.budget.maxSteps
-      && source?.binding === await runBinding({ ...spec, budget: { ...spec.budget, maxSteps: steps } })) return dir;
+      && source?.binding === await runBinding({ ...spec, budget: { ...spec.budget, maxSteps: steps } })) {
+    return { dir, step: steps, extendFrom: source.binding };
+  }
   throw Object.assign(new Error(`hf-peft checkpoint does not match this run or label encoding: ${dir}`),
     { code: 'JOB_INPUT_CHANGED' });
 }
 
-// Returns the newest complete checkpoint of this run, or null. Checkpoints of
-// any other (or unrecorded) run are moved aside, never deleted, so they can
-// neither be resumed nor mixed into this run's checkpoint sequence.
-export async function bindResumeCheckpoint(outDir, binding, spec = null) {
-  const selected = spec?.resumeFrom ? await explicitCheckpoint(spec.resumeFrom, spec, binding) : null;
+// An extension has a different LR schedule from both its source and a
+// from-scratch run with the larger budget. Never relabel either directory.
+// Repeating the same extension picks up its own committed steps.
+export async function prepareTrainingRun(spec, binding) {
+  let { outDir } = spec;
+  const selected = spec.resumeFrom ? await explicitCheckpoint(spec.resumeFrom, spec, binding) : null;
+  if (selected) {
+    const parent = path.dirname(selected.dir);
+    // An explicit step inside an extension belongs to that extension, even
+    // when the caller passes the original output root again.
+    if (!selected.extendFrom && path.dirname(parent) === path.resolve(outDir)
+        && /^(extension|resume)-[a-f0-9]{24}$/.test(path.basename(parent))) outDir = parent;
+    // A rewind or import must not overwrite later steps or claim the
+    // destination's checkpoints before the worker validates the source.
+    const isolate = selected.extendFrom || parent !== path.resolve(outDir)
+      || fs.readdirSync(parent).some((name) => /^checkpoint-\d+$/.test(name) && Number(name.slice(11)) > selected.step);
+    if (isolate) {
+      const key = sha256Json({ source: selected.dir, from: selected.extendFrom ?? binding, to: binding });
+      outDir = path.join(outDir, `${selected.extendFrom ? 'extension' : 'resume'}-${key.slice(0, 24)}`);
+    }
+    if (fs.existsSync(outDir) && !fs.lstatSync(outDir).isDirectory()) {
+      throw Object.assign(new Error(`invalid hf-peft output directory: ${outDir}`), { code: 'BACKEND_BAD_CHECKPOINT' });
+    }
+  }
   await ensureDir(outDir);
   const bindingFile = path.join(outDir, BINDING_FILE);
-  let recorded = null;
-  try { recorded = JSON.parse(fs.readFileSync(bindingFile, 'utf8')).binding ?? null; } catch { recorded = null; }
+  const recorded = jsonObjectReadable(bindingFile)?.binding;
   const checkpoints = fs.readdirSync(outDir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && /^checkpoint-\d+$/.test(entry.name))
     .map((entry) => ({ step: Number(entry.name.slice('checkpoint-'.length)), name: entry.name, path: path.join(outDir, entry.name) }))
     .sort((a, b) => b.step - a.step);
   if (recorded !== binding) {
-    // On an in-place extension retain only the verified starting point.
-    const keep = selected && fs.realpathSync(selected);
-    const foreign = checkpoints.filter((checkpoint) => !keep || fs.realpathSync(checkpoint.path) !== keep);
-    if (foreign.length > 0) {
+    if (checkpoints.length > 0) {
       const stale = path.join(outDir, `stale-checkpoints-${Date.now()}`);
       await ensureDir(stale);
-      for (const checkpoint of foreign) fs.renameSync(checkpoint.path, path.join(stale, checkpoint.name));
+      for (const checkpoint of checkpoints) fs.renameSync(checkpoint.path, path.join(stale, checkpoint.name));
     }
     await writeFileAtomic(bindingFile, `${JSON.stringify({ binding })}\n`);
-    return selected;
+    return { outDir, resumeFrom: selected?.dir ?? null };
   }
-  if (selected) return selected;
+  if (selected && !selected.extendFrom) return { outDir, resumeFrom: selected.dir };
   // A kill while a checkpoint is written can leave trainer_state.json
   // truncated or tmf_tokens.json missing; such a checkpoint is skipped in
   // favour of the previous one (its steps are replayed).
-  return checkpoints.find((checkpoint) => checkpointComplete(checkpoint.path))?.path ?? null;
+  const latest = checkpoints.find((checkpoint) => {
+    const state = jsonObjectReadable(path.join(checkpoint.path, 'trainer_state.json'));
+    return (!selected || checkpoint.step > selected.step) && checkpointComplete(checkpoint.path, state) && (spec.budget == null ||
+      (checkpoint.step <= spec.budget.maxSteps && (state.max_steps == null || state.max_steps === spec.budget.maxSteps)));
+  });
+  return { outDir, resumeFrom: latest?.path ?? selected?.dir ?? null };
+}
+
+export async function bindResumeCheckpoint(outDir, binding, spec = {}) {
+  return (await prepareTrainingRun({ ...spec, outDir }, binding)).resumeFrom;
 }
 
 // Scratch space for one evaluate/generate call. A caller-supplied outDir is
@@ -734,13 +765,14 @@ const backend = {
     let trainFile = examplesFile;
     if (!trainFile && examples?.length) {
       await ensureDir(outDir);
-      trainFile = path.join(outDir, 'train-examples.jsonl');
+      // A rejected explicit request must not overwrite the original recipe's data.
+      trainFile = path.join(outDir, resume ? `train-examples-${sha256Json(examples).slice(0, 24)}.jsonl` : 'train-examples.jsonl');
       await writeFileAtomic(trainFile, `${examples.map((e) => JSON.stringify(e)).join('\n')}\n`);
     }
     // Explicit and automatic resume both need a complete, compatible checkpoint.
     if (probe.available && trainFile) {
       const spec = trainSpec({ handle, examplesFile: trainFile, hyper, budget, outDir, mode, seed, resumeFrom: resume });
-      resume = await bindResumeCheckpoint(outDir, await runBinding(spec), spec);
+      ({ outDir, resumeFrom: resume } = await prepareTrainingRun(spec, await runBinding(spec)));
     }
     const rendered = await backend.renderTrainingScript({
       handle, examplesFile: trainFile, hyper, budget, outDir, mode, resumeFrom: resume, seed, attemptId,

@@ -9,6 +9,10 @@ base model or quality gates, export, publish or claim business acceptance.
 
 ## Manifest
 
+An hf-peft campaign freezes the label encoding used for training and scoring.
+If an upgrade changes that encoding, use a new campaign id. Earlier trials
+may have measured loss on a different set of tokens.
+
 Write a `campaign.json` beside all candidate configs and their datasets. An
 explicit-candidate campaign looks like this:
 
@@ -45,7 +49,13 @@ will actually train (`trainBudget.maxSteps` when set, otherwise `hyper.steps`);
 an unbounded or implicit default step count is refused. A candidate that
 exceeds its own job budget (`budget.maxTokens`, `maxWallClockMs`) is recorded as
 `trial_budget_exceeded` with its steps charged, and the campaign continues with
-the next candidate; only the campaign's own limits end the campaign. The UTC deadline prevents starting another candidate after it;
+the next candidate; only the campaign's own limits end the campaign. A
+candidate whose training diverges (a non-finite loss or parameter
+displacement, `BACKEND_NONFINITE`, for example from too high a learning rate)
+is recorded as `trial_failed` with its reason and its steps charged, and the
+campaign likewise continues. Any other training or evaluation error is
+operational: the campaign stops as `failed` (or stays resumable when the
+trial's job is locked by another runner). The UTC deadline prevents starting another candidate after it;
 active training/evaluation is not forcibly killed by that deadline, so each
 candidate must also set its own resource/time budgets. A candidate whose
 training already finished before an interruption is still evaluated and
@@ -185,8 +195,18 @@ persists a campaign state, audit log, per-candidate job states and evaluation
 reports. If the worker exits unexpectedly, or is stopped by the system (a
 unit stop, logout or shutdown sends SIGTERM), `status` reports `interrupted`;
 run `start` again to continue from completed step receipts. Only `tmf campaign
-cancel` (or SIGINT) is an operator cancel, which needs `--resume-cancelled`. For a supervised
-foreground run use `tmf campaign run --plan campaign.json`.
+cancel` (or SIGINT) is an operator cancel, which needs `--resume-cancelled`.
+The first `start` records `TMF_DEVICE` (default `cpu`) and `TMF_PYTHON`
+(default `python3`). A command name is resolved on the caller's `PATH` and
+the worker uses that absolute path, including the virtual environment's
+directory. Switching virtual environments can therefore change the interpreter.
+For an older record containing a bare command, the first restart must use
+the same command and pins its resolved path. Later starts with a different
+device or interpreter fail with `JOB_INPUT_CHANGED` (exit 2).
+Use the same values, or a new campaign id.
+(Campaigns started before this was recorded are pinned at their next start.)
+For a supervised foreground run use `tmf campaign run --plan campaign.json`,
+which uses the current shell's environment.
 The direct fallback is not guaranteed to survive a host's cgroup shutdown;
 use a service manager for that durability requirement. A failed campaign is
 terminal and requires a new campaign id after the underlying issue is fixed.

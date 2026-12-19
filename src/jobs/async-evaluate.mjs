@@ -5,6 +5,7 @@ import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { open, mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../config.mjs';
 import { ensureDir, exists, readJsonIfExists, writeJson } from '../core/fsx.mjs';
@@ -15,7 +16,10 @@ const execFileAsync = promisify(execFile);
 
 export function requireJobId(jobId) {
   if (typeof jobId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(jobId) || jobId === '..') {
-    throw new Error('background work requires a safe, explicit jobId');
+    const err = new Error('background work requires a safe, explicit jobId');
+    // A usage error (exit 2 in the CLI), like the runner's own job id check.
+    err.code = 'JOB_ID_INVALID';
+    throw err;
   }
   return jobId;
 }
@@ -109,6 +113,43 @@ async function unitRunning(unit) {
 // Variables that only say where Hugging Face finds models offline or in a
 // custom cache (never credentials such as HF_TOKEN).
 const HF_CACHE_SELECTORS = ['HF_HOME', 'HF_HUB_CACHE', 'TRANSFORMERS_CACHE', 'HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE'];
+// The cache selectors that name a directory. A worker does not run in the
+// caller's directory (a systemd unit starts in the home directory, and every
+// worker changes into its request directory), so a relative value is resolved
+// against the caller's cwd, as TMF_PYTHON is.
+const HF_PATH_SELECTORS = new Set(['HF_HOME', 'HF_HUB_CACHE', 'TRANSFORMERS_CACHE']);
+// Runtime selectors forwarded to a worker. CUDA_VISIBLE_DEVICES picks the GPU
+// the caller was given; a direct worker inherits it, and a systemd unit (which
+// does not inherit the caller's environment) must get the same one.
+const WORKER_SELECTORS = ['TMF_DEVICE', 'TMF_PYTHON', 'TMF_HF_MAX_MEMORY_MB', 'TMF_CUDA_MEMORY_FRACTION',
+  'CUDA_VISIBLE_DEVICES', ...HF_CACHE_SELECTORS];
+
+/**
+ * The selector values a background worker gets, with path-valued ones made
+ * absolute against the caller's cwd. The same values go to a systemd unit
+ * and to a direct worker, so the two launchers agree.
+ */
+export function workerSelectorEnv(env = process.env) {
+  const out = {};
+  for (const key of WORKER_SELECTORS) {
+    const value = env[key];
+    if (value === undefined) continue;
+    if (key === 'TMF_PYTHON') out[key] = workerPythonBin(value);
+    else if (HF_PATH_SELECTORS.has(key) && value !== '') out[key] = absoluteHfPath(value);
+    else out[key] = value;
+  }
+  return out;
+}
+
+// huggingface_hub expands `~` and `$VAR` in these itself; expand `~` here
+// and leave a value with a variable to it, so neither is turned into a path
+// under the caller's directory.
+function absoluteHfPath(value) {
+  if (value.includes('$')) return value;
+  if (value === '~' || value.startsWith('~/')) return path.join(os.homedir(), value.slice(1));
+  if (value.startsWith('~')) return value;
+  return path.resolve(process.cwd(), value);
+}
 
 /**
  * The Python a background worker runs. A systemd unit starts in the user's
@@ -138,9 +179,7 @@ export async function launchBackgroundWorker(workerPath, requestFile, statusFile
       // Propagate only the explicit runtime selectors needed by HF/PEFT and
       // the HF cache location; do not copy arbitrary environment variables
       // (which may include credentials).
-      const selectors = ['TMF_DEVICE', 'TMF_PYTHON', 'TMF_HF_MAX_MEMORY_MB', 'TMF_CUDA_MEMORY_FRACTION', ...HF_CACHE_SELECTORS];
-      const envArgs = selectors.filter((key) => process.env[key] !== undefined)
-        .map((key) => `--setenv=${key}=${key === 'TMF_PYTHON' ? workerPythonBin(process.env[key]) : process.env[key]}`);
+      const envArgs = Object.entries(workerSelectorEnv()).map(([key, value]) => `--setenv=${key}=${value}`);
       await execFileAsync('systemd-run', ['--user', '--collect', '--unit=' + unit,
         ...(swapMax ? [`--property=MemorySwapMax=${swapMax}`] : []), ...envArgs,
         process.execPath, workerPath, requestFile, statusFile], { timeout: 10000 });
@@ -156,7 +195,7 @@ export async function launchBackgroundWorker(workerPath, requestFile, statusFile
   const log = await open(logFile, 'a');
   try {
     const child = spawn(process.execPath, [workerPath, requestFile, statusFile], {
-      detached: true, stdio: ['ignore', log.fd, log.fd], env: process.env,
+      detached: true, stdio: ['ignore', log.fd, log.fd], env: { ...process.env, ...workerSelectorEnv() },
     });
     if (!child.pid) throw new Error('background evaluation worker did not start');
     child.unref();

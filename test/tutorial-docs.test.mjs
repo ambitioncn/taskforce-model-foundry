@@ -133,3 +133,31 @@ test('tutorial report paths use the real runRoot default, not runs/', async () =
     'tutorial must state that a failing evaluate still writes the report',
   );
 });
+
+test('tutorial precision rows match the precisions hf-peft advertises', async () => {
+  await loadDefaultBackends();
+  const hf = listBackends().find((backend) => backend.id === 'hf-peft');
+  const advertised = hf.capabilities.precision.split(',');
+  const notSupported = doc.split('\n').filter((line) => line.startsWith('|') && /\*\*not supported\*\*/.test(line));
+  for (const precision of advertised) {
+    const names = { float32: /float32/, bfloat16: /bf16|bfloat16/, nf4: /nf4|4-bit/ }[precision];
+    assert.ok(names, `unknown advertised precision ${precision}`);
+    for (const line of notSupported) assert.doesNotMatch(line.split('|')[1], names, `${precision} is advertised but listed as not supported: ${line}`);
+  }
+  assert.doesNotMatch(doc, /float32 only/);
+});
+
+test('scripts the docs name are shipped, or the docs say they are in the source checkout', async () => {
+  const pkg = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'));
+  const shipped = new Set(pkg.files.filter((entry) => entry.startsWith('scripts/')));
+  for (const file of ['README.md', 'docs/tutorial.md']) {
+    const text = await fs.readFile(path.join(root, file), 'utf8');
+    // Each mention of a script that is not in the package needs the note
+    // nearby (the same table or the paragraph after it), not just somewhere in the file.
+    for (const match of text.matchAll(/scripts\/[\w.-]+/g)) {
+      if (shipped.has(match[0])) continue;
+      const near = text.slice(Math.max(0, match.index - 6000), match.index + 6000);
+      assert.match(near, /source checkout/, `${file} names ${match[0]} without saying it is not in the npm package`);
+    }
+  }
+});

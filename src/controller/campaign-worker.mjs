@@ -7,6 +7,10 @@ import { loadCampaign, runCampaign } from './campaign.mjs';
 const [, , requestFile, resultFile] = process.argv;
 if (!requestFile || !resultFile) throw new Error('campaign worker requires request and result paths');
 const request = await readJson(requestFile);
+// The device and interpreter recorded when the campaign was started (absent
+// in requests written before they were recorded: the environment then wins).
+if (request.device) process.env.TMF_DEVICE = request.device;
+if (request.pythonBin) process.env.TMF_PYTHON = request.pythonBin;
 const controller = new AbortController();
 // cancelCampaign leaves this marker before signalling. A SIGTERM without it
 // comes from the system (unit stop, logout, shutdown): that is an

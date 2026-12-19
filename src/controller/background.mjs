@@ -1,14 +1,14 @@
 // Optional process host for campaigns. It does not depend on an agent harness;
 // systemd user units are preferred on Linux, with a detached-process fallback.
 import path from 'node:path';
-import { open, mkdir, rm, stat, unlink, readFile } from 'node:fs/promises';
+import { access, constants, open, mkdir, rm, stat, unlink, readFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { ensureDir, readJsonIfExists, writeJson } from '../core/fsx.mjs';
 import { sha256Json } from '../core/hash.mjs';
 import { readJobState } from '../jobs/runner.mjs';
-import { launchBackgroundWorker } from '../jobs/async-evaluate.mjs';
+import { launchBackgroundWorker, launchMayBeAlive, workerPythonBin } from '../jobs/async-evaluate.mjs';
 import { loadCampaign, locateCampaign, campaignStatus } from './campaign.mjs';
 
 const workerFile = fileURLToPath(new URL('./campaign-worker.mjs', import.meta.url));
@@ -16,12 +16,10 @@ const execFileAsync = promisify(execFile);
 
 async function active(launch) {
   if (!launch) return false;
-  if (launch.launcher === 'systemd' && launch.unit) {
-    try {
-      const { stdout } = await execFileAsync('systemctl', ['--user', 'is-active', launch.unit], { timeout: 5000 });
-      return stdout.trim() === 'active';
-    } catch { return false; }
-  }
+  // The same liveness rule as background train/evaluate requests: a unit
+  // that is activating or reloading is alive, and a state that cannot be read
+  // is not declared dead (a second worker could otherwise be started).
+  if (launch.launcher === 'systemd' && launch.unit) return launchMayBeAlive(launch);
   if (launch.pid) {
     try {
       process.kill(launch.pid, 0);
@@ -54,6 +52,54 @@ async function withStartLock(loc, fn) {
   finally { await lock.close(); await unlink(loc.lockFile); }
 }
 
+// Resolve bare commands here, before the worker inherits a different PATH.
+// Preserve the venv's symlink path: its target may be the system interpreter.
+async function campaignPython(command, required) {
+  const bin = workerPythonBin(command);
+  if (path.isAbsolute(bin)) return bin;
+  const names = process.platform === 'win32' && !/\.(exe|com)$/i.test(bin)
+    ? [bin + '.exe', bin + '.com'] : [bin];
+  for (const dir of process.env.PATH?.split(path.delimiter) ?? []) {
+    for (const name of names) {
+      const candidate = path.resolve(dir, name);
+      try {
+        await access(candidate, constants.X_OK);
+        if ((await stat(candidate)).isFile()) return candidate;
+      } catch { /* continue searching PATH */ }
+    }
+  }
+  if (required) throw new Error(`cannot find TMF_PYTHON=${command} on PATH; set an absolute interpreter path`);
+  return bin; // builtin-js campaigns also work without Python installed.
+}
+
+async function campaignRuntime(backendId) {
+  const device = process.env.TMF_DEVICE ?? 'cpu';
+  if (!['cpu', 'cuda'].includes(device)) throw new Error('unsupported TMF_DEVICE=' + device);
+  return { device, pythonBin: await campaignPython(process.env.TMF_PYTHON || 'python3', backendId === 'hf-peft') };
+}
+
+function assertSameRuntime(previous, runtime, campaignId) {
+  // Launch records written before runtimes were recorded have none: such a
+  // campaign stays resumable and is pinned from this start on.
+  const recorded = previous?.runtime;
+  if (!recorded) return;
+  // Older launchers stored bare commands. Require the same command once,
+  // then pin the resolved path in the new launch record.
+  const legacyCommand = recorded.pythonBin && !/[\\/]/.test(recorded.pythonBin)
+    && recorded.pythonBin === (process.env.TMF_PYTHON || 'python3');
+  const changed = ['device', 'pythonBin'].filter((key) => recorded[key] !== runtime[key]
+    && !(key === 'pythonBin' && legacyCommand));
+  if (changed.length === 0) return;
+  const name = { device: 'TMF_DEVICE', pythonBin: 'TMF_PYTHON' };
+  const err = new Error(`campaign ${campaignId} was started with `
+    + changed.map((key) => `${name[key]}=${recorded[key]}`).join(', ') + `, not `
+    + changed.map((key) => `${name[key]}=${runtime[key]}`).join(', ')
+    + '; resume it with the same values (or use a new campaign id)');
+  // Like any other changed input of an existing job: a usage error (exit 2).
+  err.code = 'JOB_INPUT_CHANGED';
+  throw err;
+}
+
 /** Deduplicate starts; an interrupted worker can be restarted explicitly. */
 export async function startCampaign({ planFile, resumeCancelled = false } = {}) {
   const loaded = await loadCampaign(planFile);
@@ -80,12 +126,17 @@ export async function startCampaign({ planFile, resumeCancelled = false } = {}) 
       return { campaignId: loaded.plan.id, requestId: inputDigest.slice(0, 24), state: state?.state ?? 'starting',
         launch: previous, reused: true };
     }
+    const runtime = await campaignRuntime(loaded.backendId);
+    assertSameRuntime(previous, runtime, loaded.plan.id);
     const attempt = (previous?.attempt ?? 0) + 1;
     const attemptDir = path.join(loc.dir, `controller-attempt-${attempt}`);
     await mkdir(attemptDir);
     const requestFile = path.join(attemptDir, 'request.json');
     const statusFile = path.join(attemptDir, 'worker-result.json');
-    await writeJson(requestFile, { planFile: loaded.file, inputDigest, attempt, resumeCancelled });
+    // The worker runs with the recorded runtime (TMF_PYTHON already resolved
+    // against this directory; a worker does not run here).
+    await writeJson(requestFile, { planFile: loaded.file, inputDigest, attempt, resumeCancelled,
+      device: runtime.device, pythonBin: runtime.pythonBin });
     const requestId = inputDigest.slice(0, 24);
     let launch;
     try {
@@ -99,7 +150,7 @@ export async function startCampaign({ planFile, resumeCancelled = false } = {}) 
       await rm(attemptDir, { recursive: true, force: true });
       throw err;
     }
-    const record = { ...launch, attempt, requestId, campaignId: loaded.plan.id,
+    const record = { ...launch, attempt, requestId, campaignId: loaded.plan.id, runtime,
       startedAt: new Date().toISOString(), workerResultFile: statusFile,
       logFile: path.join(attemptDir, 'worker.log') };
     await writeJson(loc.launchFile, record);

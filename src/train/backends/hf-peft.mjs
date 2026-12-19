@@ -315,16 +315,40 @@ const CHECKPOINT_TOKENS_FILE = 'tmf_tokens.json';
 // trainer_state.json before the on_save callback writes tmf_tokens.json, so a
 // kill in between leaves a checkpoint whose tokens are unknown; resuming it
 // would restart the per-run token count from zero and overrun maxTokens.
-function checkpointComplete(dir) {
-  if (!jsonObjectReadable(path.join(dir, 'trainer_state.json'))) return false;
+function checkpointComplete(dir, state = jsonObjectReadable(path.join(dir, 'trainer_state.json'))) {
+  if (!state) return false;
   const tokens = jsonObjectReadable(path.join(dir, CHECKPOINT_TOKENS_FILE));
-  return Boolean(tokens) && Number.isFinite(Number(tokens.input)) && Number.isFinite(Number(tokens.supervised));
+  return Boolean(tokens) && [tokens.input, tokens.supervised].every((n) => Number.isSafeInteger(n) && n >= 0)
+    && tokens.supervised <= tokens.input
+    && (tokens.globalStep === undefined || tokens.globalStep === state.global_step);
+}
+
+// An explicit path selects a step, not a different dataset or label encoding.
+// Check the source directory before touching the destination's binding.
+async function explicitCheckpoint(resume, spec, binding) {
+  const dir = path.resolve(resume);
+  const state = jsonObjectReadable(path.join(dir, 'trainer_state.json'));
+  const source = jsonObjectReadable(path.join(path.dirname(dir), BINDING_FILE));
+  if (!checkpointComplete(dir, state) || !fs.lstatSync(dir).isDirectory()
+      || !Number.isSafeInteger(state.global_step) || state.global_step < 0 || state.global_step > spec.budget.maxSteps
+      || path.basename(dir) !== `checkpoint-${state.global_step}`) {
+    throw Object.assign(new Error(`incomplete or invalid hf-peft checkpoint: ${dir}`), { code: 'BACKEND_BAD_CHECKPOINT' });
+  }
+  if (source?.binding === binding) return dir;
+  // The backend API also supports explicitly extending a finished run.
+  // Reconstruct its original schedule and require the entire old digest.
+  const steps = state.max_steps;
+  if (Number.isSafeInteger(steps) && steps > 0 && steps === state.global_step && steps < spec.budget.maxSteps
+      && source?.binding === await runBinding({ ...spec, budget: { ...spec.budget, maxSteps: steps } })) return dir;
+  throw Object.assign(new Error(`hf-peft checkpoint does not match this run or label encoding: ${dir}`),
+    { code: 'JOB_INPUT_CHANGED' });
 }
 
 // Returns the newest complete checkpoint of this run, or null. Checkpoints of
 // any other (or unrecorded) run are moved aside, never deleted, so they can
 // neither be resumed nor mixed into this run's checkpoint sequence.
-export async function bindResumeCheckpoint(outDir, binding) {
+export async function bindResumeCheckpoint(outDir, binding, spec = null) {
+  const selected = spec?.resumeFrom ? await explicitCheckpoint(spec.resumeFrom, spec, binding) : null;
   await ensureDir(outDir);
   const bindingFile = path.join(outDir, BINDING_FILE);
   let recorded = null;
@@ -334,14 +358,18 @@ export async function bindResumeCheckpoint(outDir, binding) {
     .map((entry) => ({ step: Number(entry.name.slice('checkpoint-'.length)), name: entry.name, path: path.join(outDir, entry.name) }))
     .sort((a, b) => b.step - a.step);
   if (recorded !== binding) {
-    if (checkpoints.length > 0) {
+    // On an in-place extension retain only the verified starting point.
+    const keep = selected && fs.realpathSync(selected);
+    const foreign = checkpoints.filter((checkpoint) => !keep || fs.realpathSync(checkpoint.path) !== keep);
+    if (foreign.length > 0) {
       const stale = path.join(outDir, `stale-checkpoints-${Date.now()}`);
       await ensureDir(stale);
-      for (const checkpoint of checkpoints) fs.renameSync(checkpoint.path, path.join(stale, checkpoint.name));
+      for (const checkpoint of foreign) fs.renameSync(checkpoint.path, path.join(stale, checkpoint.name));
     }
     await writeFileAtomic(bindingFile, `${JSON.stringify({ binding })}\n`);
-    return null;
+    return selected;
   }
+  if (selected) return selected;
   // A kill while a checkpoint is written can leave trainer_state.json
   // truncated or tmf_tokens.json missing; such a checkpoint is skipped in
   // favour of the previous one (its steps are replayed).
@@ -709,12 +737,10 @@ const backend = {
       trainFile = path.join(outDir, 'train-examples.jsonl');
       await writeFileAtomic(trainFile, `${examples.map((e) => JSON.stringify(e)).join('\n')}\n`);
     }
-    // A cancelled CLI job re-enters the train job-step without an explicit
-    // backend resume argument. Recover only a complete Trainer checkpoint that
-    // belongs to this exact run; anything after it is deliberately replayed.
-    if (!resume && probe.available && trainFile) {
-      const binding = await runBinding(trainSpec({ handle, examplesFile: trainFile, hyper, budget, outDir, mode, seed }));
-      resume = await bindResumeCheckpoint(outDir, binding);
+    // Explicit and automatic resume both need a complete, compatible checkpoint.
+    if (probe.available && trainFile) {
+      const spec = trainSpec({ handle, examplesFile: trainFile, hyper, budget, outDir, mode, seed, resumeFrom: resume });
+      resume = await bindResumeCheckpoint(outDir, await runBinding(spec), spec);
     }
     const rendered = await backend.renderTrainingScript({
       handle, examplesFile: trainFile, hyper, budget, outDir, mode, resumeFrom: resume, seed, attemptId,

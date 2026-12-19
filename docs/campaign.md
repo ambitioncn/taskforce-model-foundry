@@ -197,10 +197,13 @@ unit stop, logout or shutdown sends SIGTERM), `status` reports `interrupted`;
 run `start` again to continue from completed step receipts. Only `tmf campaign
 cancel` (or SIGINT) is an operator cancel, which needs `--resume-cancelled`.
 The first `start` records `TMF_DEVICE` (default `cpu`) and `TMF_PYTHON`
-(default `python3`, as written) and the worker trains every trial with them;
-a later `start` from a shell with different values is refused
-(`JOB_INPUT_CHANGED`, exit 2) instead of training the remaining trials on
-another device or interpreter. Use the same values, or a new campaign id.
+(default `python3`). A command name is resolved on the caller's `PATH` and
+the worker uses that absolute path, including the virtual environment's
+directory. Switching virtual environments can therefore change the interpreter.
+For an older record containing a bare command, the first restart must use
+the same command and pins its resolved path. Later starts with a different
+device or interpreter fail with `JOB_INPUT_CHANGED` (exit 2).
+Use the same values, or a new campaign id.
 (Campaigns started before this was recorded are pinned at their next start.)
 For a supervised foreground run use `tmf campaign run --plan campaign.json`,
 which uses the current shell's environment.

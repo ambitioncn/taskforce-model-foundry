@@ -112,6 +112,33 @@ TRAINER_STATE_FILES = {
 }
 
 
+def checkpoint_nonfinite_weight(checkpoint_dir):
+    """Check every model/adapter shard before publishing a finished run."""
+    import torch
+    from safetensors import safe_open
+
+    def finite(tensor):
+        # Bound the temporary masks, even for a large embedding matrix.
+        return all(torch.isfinite(chunk).all().item() for chunk in tensor.reshape(-1).split(1024 * 1024))
+
+    weights = [name for name in sorted(os.listdir(checkpoint_dir))
+               if name.endswith((".safetensors", ".bin")) and name not in TRAINER_STATE_FILES]
+    if not weights:
+        raise ValueError("finished checkpoint has no model or adapter weights")
+    for name in weights:
+        file = os.path.join(checkpoint_dir, name)
+        if name.endswith(".safetensors"):
+            with safe_open(file, framework="pt", device="cpu") as tensors:
+                for key in tensors.keys():
+                    if not finite(tensors.get_tensor(key)):
+                        return f"{name}:{key}"
+        else:
+            for key, tensor in torch.load(file, map_location="cpu", weights_only=True).items():
+                if not finite(tensor):
+                    return f"{name}:{key}"
+    return None
+
+
 def reuse_finished_checkpoint(spec, checkpoint_dir, global_step, max_steps):
     """A run whose newest checkpoint already reached maxSteps is complete.
 
@@ -120,6 +147,13 @@ def reuse_finished_checkpoint(spec, checkpoint_dir, global_step, max_steps):
     adapter directory instead, with no training in this attempt.
     """
     import shutil
+
+    # A worker can die after Trainer saved the final step but before the
+    # displacement check. No new step will run to expose bad weights here.
+    invalid = checkpoint_nonfinite_weight(checkpoint_dir)
+    if invalid is not None:
+        emit({"op": "train", "nonFinite": [f"checkpoint.{invalid}"]})
+        return
 
     out_dir = spec["outDir"]
     adapter_dir = os.path.join(out_dir, "adapter")

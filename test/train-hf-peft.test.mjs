@@ -264,6 +264,40 @@ test('hf-peft resumes only its own checkpoints and skips a torn trainer state', 
   assert.equal(fs.existsSync(path.join(dir, 'checkpoint-2')), false);
 });
 
+test('explicit hf-peft resume validates the source binding before changing the destination', async (t) => {
+  const outDir = await freshDir('explicit');
+  const source = path.join(outDir, 'source');
+  const resume = path.join(source, 'checkpoint-2');
+  const file = path.join(outDir, 'data.jsonl');
+  fs.mkdirSync(resume, { recursive: true });
+  fs.writeFileSync(file, '{"text":"one two three"}\n');
+  fs.writeFileSync(path.join(resume, 'trainer_state.json'), '{"global_step":2,"max_steps":2}');
+  const tokens = path.join(resume, 'tmf_tokens.json');
+  fs.writeFileSync(tokens, '{"input":6,"supervised":4,"globalStep":2}');
+  const args = { handle: { modelId: 'tiny' }, outDir, examplesFile: file, budget: { maxSteps: 4 } };
+  const { spec } = await backend.renderTrainingScript({ ...args, resumeFrom: resume });
+  const bind = (value) => fs.writeFileSync(path.join(source, 'run-binding.json'), JSON.stringify({ binding: value }));
+  const outputBinding = path.join(outDir, 'run-binding.json');
+  const original = { ...spec, budget: { ...spec.budget, maxSteps: 2 } };
+  const originalBinding = await runBinding(original);
+  const binding = await runBinding(spec);
+  // Exercise the real train entry point without needing a Python installation.
+  t.mock.method(backend, 'probe', async () => ({ available: true }));
+  for (const foreign of [null, 'legacy', await runBinding({ ...original, lr: 0.1 })]) {
+    if (foreign) bind(foreign);
+    await assert.rejects(backend.train({ ...args, resume }), { code: 'JOB_INPUT_CHANGED' });
+    assert.equal(fs.existsSync(outputBinding), false);
+  }
+  bind(originalBinding);
+  assert.equal(await bindResumeCheckpoint(outDir, binding, spec), resume, 'a finished run can be extended');
+  assert.equal(JSON.parse(fs.readFileSync(outputBinding)).binding, binding);
+  assert.equal(await bindResumeCheckpoint(source, binding, spec), resume, 'in-place extension keeps its source');
+  assert.equal(await bindResumeCheckpoint(source, binding, spec), resume, 'matching binding');
+  assert.ok(fs.existsSync(tokens));
+  fs.writeFileSync(tokens, '{"input":null,"supervised":4}');
+  await assert.rejects(backend.train({ ...args, resume }), { code: 'BACKEND_BAD_CHECKPOINT' });
+});
+
 test('hf-peft does not resume a checkpoint whose token record is missing or torn', async () => {
   // The Trainer writes trainer_state.json before the on_save callback writes
   // tmf_tokens.json; a kill in between leaves the token count unknown.

@@ -273,12 +273,20 @@ test('a system stop of the campaign worker is resumable by start; an operator ca
 
 test('a background campaign restart must use the device and interpreter it was started with', async (t) => {
   const { dir, planFile } = await fixture(t, { candidateCount: 1 });
-  const keys = ['TMF_BACKGROUND_LAUNCHER', 'TMF_DEVICE', 'TMF_PYTHON'];
+  const keys = ['TMF_BACKGROUND_LAUNCHER', 'TMF_DEVICE', 'TMF_PYTHON', 'PATH'];
   const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
   t.after(() => { for (const key of keys) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key]; });
   process.env.TMF_BACKGROUND_LAUNCHER = 'direct';
   delete process.env.TMF_DEVICE;
   delete process.env.TMF_PYTHON;
+  const command = process.platform === 'win32' ? 'python3.exe' : 'python3';
+  const python = path.join(dir, 'venv-a', command);
+  const otherPython = path.join(dir, 'venv-b', command);
+  for (const file of [python, otherPython]) {
+    await fs.mkdir(path.dirname(file));
+    await fs.writeFile(file, '', { mode: 0o755 });
+  }
+  process.env.PATH = path.dirname(python);
   const { startCampaign, backgroundCampaignStatus } = await import('../src/controller/background.mjs');
   // An earlier worker, started on cuda, was stopped by the system.
   const campaignDir = path.join(dir, '.tmf-run', 'campaigns', 'fixture');
@@ -291,9 +299,15 @@ test('a background campaign restart must use the device and interpreter it was s
   const launchFile = path.join(campaignDir, 'controller-launch.json');
   await fs.writeFile(launchFile, JSON.stringify(launch));
   await assert.rejects(startCampaign({ planFile }), (err) => err.code === 'JOB_INPUT_CHANGED'
-    && /started with TMF_DEVICE=cuda, TMF_PYTHON=\/opt\/venv\/bin\/python, not TMF_DEVICE=cpu, TMF_PYTHON=python3/.test(err.message));
+    && err.message.includes(`started with TMF_DEVICE=cuda, TMF_PYTHON=/opt/venv/bin/python, not TMF_DEVICE=cpu, TMF_PYTHON=${python}`));
   process.env.TMF_DEVICE = 'cuda';
-  await assert.rejects(startCampaign({ planFile }), /started with TMF_PYTHON=\/opt\/venv\/bin\/python, not TMF_PYTHON=python3/);
+  await assert.rejects(startCampaign({ planFile }), (err) => err.message.includes(`not TMF_PYTHON=${python}`));
+  // Same command, different virtual environment after a PATH change.
+  await fs.writeFile(launchFile, JSON.stringify({ ...launch, runtime: { device: 'cuda', pythonBin: python } }));
+  process.env.PATH = path.dirname(otherPython);
+  await assert.rejects(startCampaign({ planFile }), (err) => err.code === 'JOB_INPUT_CHANGED'
+    && err.message.includes(`started with TMF_PYTHON=${python}, not TMF_PYTHON=${otherPython}`));
+  process.env.PATH = path.dirname(python);
   // TMF_PYTHON is compared resolved: the same relative spelling from another
   // directory is a different interpreter.
   await fs.writeFile(launchFile, JSON.stringify({ ...launch, runtime: { device: 'cuda', pythonBin: 'venv/bin/python' } }));
@@ -310,10 +324,10 @@ test('a background campaign restart must use the device and interpreter it was s
   await fs.writeFile(launchFile, JSON.stringify(legacy));
   const resumed = await startCampaign({ planFile });
   assert.equal(resumed.reused, false);
-  assert.deepEqual(resumed.launch.runtime, { device: 'cpu', pythonBin: 'python3' });
+  assert.deepEqual(resumed.launch.runtime, { device: 'cpu', pythonBin: python });
   const request = JSON.parse(await fs.readFile(path.join(campaignDir, 'controller-attempt-2', 'request.json')));
   assert.equal(request.device, 'cpu');
-  assert.equal(request.pythonBin, 'python3');
+  assert.equal(request.pythonBin, python);
   const deadline = Date.now() + 90000;
   let status;
   while (Date.now() < deadline) {
@@ -322,6 +336,19 @@ test('a background campaign restart must use the device and interpreter it was s
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
   assert.equal(status.workerResult?.state, 'succeeded', JSON.stringify(status.workerResult));
+});
+
+test('hf-peft refuses to launch a campaign with an unresolved Python command', async (t) => {
+  const { dir, planFile } = await fixture(t, { candidateCount: 1 });
+  const file = path.join(dir, 'candidate-0.json');
+  const config = JSON.parse(await fs.readFile(file));
+  await fs.writeFile(file, JSON.stringify({ ...config, backend: 'hf-peft' }));
+  const saved = process.env.TMF_PYTHON;
+  t.after(() => { if (saved === undefined) delete process.env.TMF_PYTHON; else process.env.TMF_PYTHON = saved; });
+  process.env.TMF_PYTHON = 'tmf-missing-interpreter';
+  const { startCampaign } = await import('../src/controller/background.mjs');
+  await assert.rejects(startCampaign({ planFile }), /cannot find TMF_PYTHON=tmf-missing-interpreter on PATH/);
+  await assert.rejects(fs.stat(path.join(dir, '.tmf-run', 'campaigns', 'fixture', 'controller-attempt-1')), /ENOENT/);
 });
 
 test('a campaign unit that systemd reports as activating is alive, as for train and evaluate requests', async (t) => {

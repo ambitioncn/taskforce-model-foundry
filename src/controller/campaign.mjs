@@ -166,7 +166,7 @@ export async function loadCampaign(planFile) {
   // Completed trial scores are replayed without re-evaluation. Refuse to
   // mix losses measured over different labels, including in proposal search.
   if (backendId === 'hf-peft') input.hfLabelEncoding = HF_LABEL_ENCODING;
-  return { file, baseDir, plan, snapshots, proposalPool, runRoot, input, qualityRunner,
+  return { file, baseDir, plan, snapshots, proposalPool, runRoot, input, qualityRunner, backendId,
     baseConfigFile: proposalPool ? confinedFile(baseDir, plan.proposal.baseConfigFile, 'campaign.proposal.baseConfigFile') : null };
 }
 

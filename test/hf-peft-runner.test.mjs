@@ -56,6 +56,49 @@ print(json.dumps(cases))
   assert.deepEqual(out[' eight'], { supervised: ' eight</s>', eos: true, promptIdsAsGenerated: true, maskedIsPrompt: true });
 });
 
+test('a finished checkpoint is checked before replacing the published weights', (t) => {
+  const out = runPython(`
+import importlib.util, tempfile
+from pathlib import Path
+if not all(importlib.util.find_spec(m) for m in ("torch", "safetensors")):
+    print("missing torch or safetensors")
+    sys.exit(0)
+import torch
+from safetensors.torch import save_file
+r.peak_rss_mb = lambda: 0  # no Unix resource module needed for this check
+with tempfile.TemporaryDirectory() as d:
+    checkpoint = Path(d) / "checkpoint-2"
+    checkpoint.mkdir()
+    (checkpoint / "trainer_state.json").write_text('{"global_step":2}')
+    (checkpoint / "tmf_tokens.json").write_text('{"input":8,"supervised":4}')
+    spec = {"outDir": d, "resumeFrom": str(checkpoint), "budget": {"maxSteps": 2}}
+    published = Path(d) / "adapter"
+    published.mkdir()
+    marker = published / "previous"
+    marker.write_text("keep")
+    save_file({"a": torch.ones(2)}, checkpoint / "model-00001-of-00002.safetensors")
+    last = checkpoint / "model-00002-of-00002.safetensors"
+    for value in (float("nan"), float("inf")):
+        save_file({"b": torch.tensor([value])}, last)
+        r.op_train(spec)
+        assert marker.exists()
+    save_file({"b": torch.ones(1)}, last)
+    torch.save({"lora": torch.tensor([float("-inf")])}, checkpoint / "adapter_model.bin")
+    r.op_train(spec)
+    assert marker.exists()
+    (checkpoint / "adapter_model.bin").unlink()
+    r.op_train(spec)
+    assert (published / last.name).read_bytes() == last.read_bytes()
+`);
+  if (out.trim() === 'missing torch or safetensors') return t.skip(out.trim());
+  const lines = out.split('\n').filter((line) => line.startsWith('__TMF_RESULT__'));
+  assert.equal(lines.length, 4);
+  for (const stdout of lines.slice(0, 3)) {
+    assert.throws(() => parseResult({ stdout }, 'train'), { code: 'BACKEND_NONFINITE' });
+  }
+  assert.equal(parseResult({ stdout: lines[3] }, 'train').metrics.stopReason, 'already_complete');
+});
+
 test('the runner emits strict JSON: non-finite values become null and are listed', () => {
   // Pure json/math: runs in any Python 3.
   const out = runPython(`r.emit({"op": "train", "metrics": {"finalLoss": float("nan"), "parameterL2Delta": float("inf"), "steps": 2},

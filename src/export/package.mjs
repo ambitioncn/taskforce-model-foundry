@@ -14,6 +14,7 @@ import { DEFAULT_GATES, evaluateGates } from '../eval/gates.mjs';
 import { usesDemoGates } from '../config.mjs';
 import { VERSION } from '../version.mjs';
 import { assertReportIntegrity } from '../jobs/evaluate.mjs';
+import { assertDataReportAsRecorded } from '../jobs/artifact-integrity.mjs';
 import { EMBED_EXTENSIONS, EMBED_MAX_DEPTH, weightEntriesDigest } from '../core/weights.mjs';
 
 export const EXPORT_FORMAT = 'tmf.export/v1';
@@ -364,6 +365,8 @@ export async function exportModel({
   if (!artifacts?.baseCheckpoint) throw new Error('exportModel requires training artifacts with a baseCheckpoint');
   assertDeliverable(evalReport);
   assertReportMatchesProject(evalReport, { config, artifacts });
+  // An absent path must not silently omit a recorded report from the copies.
+  if (!artifacts.dataReportFile) await assertDataReportAsRecorded(artifacts);
   for (const role of CHECKPOINT_ROLES) {
     const evaluated = Boolean(evalReport.inputs?.[`${role}Checkpoint`]);
     if (evaluated !== Boolean(artifacts[`${role}Checkpoint`])) {
@@ -431,6 +434,7 @@ export async function exportModel({
     const dest = path.join(root, copy.to);
     await copyFile(copy.from, dest);
     const copiedSha256 = await sha256File(dest);
+    if (copy.role === 'data-report') await assertDataReportAsRecorded(artifacts, dest, copiedSha256);
     if (copy.role === 'external-quality-report' && copiedSha256 !== externalQuality.fileSha256) {
       throw new Error('external quality evidence changed between verification and export copy');
     }

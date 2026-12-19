@@ -9,6 +9,7 @@ import process from 'node:process';
 import { loadConfig, validateConfig, exampleConfig, ConfigError, usesDemoGates } from './config.mjs';
 import { loadDefaultBackends, probeBackends, resolveBackend, listBackends } from './train/backends/index.mjs';
 import { runTrainingJob, trainingArtifacts, trainJobInput } from './jobs/train.mjs';
+import { assertArtifactsAsRecorded } from './jobs/artifact-integrity.mjs';
 import { readJobState, readAuditLog, assertJobIdConfined } from './jobs/runner.mjs';
 import { writeSyntheticCorpus } from './data/synth.mjs';
 import { runEvaluationJob, assertReportIntegrity } from './jobs/evaluate.mjs';
@@ -237,7 +238,10 @@ async function loadEvalSplits({ backend, artifacts, maxSeqLen }) {
 
 /** Resolve the training artifacts an evaluate/export call should work from. */
 async function resolveArtifacts({ artifacts, config, jobId }) {
-  if (artifacts) return artifacts;
+  if (artifacts) {
+    await assertArtifactsAsRecorded(artifacts);
+    return artifacts;
+  }
   const id = jobId ?? `train-${config.project}`;
   assertJobIdConfined(config.runRootAbsolute, id);
   const state = await readJobState(config.runRootAbsolute, id);
@@ -271,42 +275,6 @@ async function resolveArtifacts({ artifacts, config, jobId }) {
   const recorded = trainingArtifacts({ ...state, result: result.finalize ?? result });
   await assertArtifactsAsRecorded(recorded);
   return recorded;
-}
-
-// Evaluation and export read the checkpoints and data report back from disk:
-// one edited after training (a builtin-js adapter's weights scaled, a report
-// rewritten) would be evaluated and shipped under the original job's lineage.
-// Each is checked against the digest its step recorded (absent for older
-// jobs). An hf-peft checkpoint is a pointer file; its weight directory is
-// checked at export against the evaluated weightsDigest.
-async function assertArtifactsAsRecorded(artifacts) {
-  const changed = (what, file) => {
-    const err = new Error(`${what} ${file} changed after training (its digest differs from the one the job recorded)`);
-    err.code = 'CHECKPOINT_CHANGED';
-    return err;
-  };
-  const checks = [
-    ['base checkpoint', artifacts.baseCheckpoint, artifacts.baseSha256],
-    ['trained checkpoint', artifacts.adapterCheckpoint ?? artifacts.tunedCheckpoint, artifacts.checkpointSha256],
-  ];
-  for (const [what, file, recorded] of checks) {
-    if (recorded && file && (!(await exists(file)) || await sha256File(file) !== recorded)) throw changed(what, file);
-  }
-  if (artifacts.dataReportSha256 && artifacts.dataReportFile) {
-    // The whole file is bundled at export, provenance included.
-    if (!(await exists(artifacts.dataReportFile)) || await sha256File(artifacts.dataReportFile) !== artifacts.dataReportSha256) {
-      throw changed('data report', artifacts.dataReportFile);
-    }
-  } else if (artifacts.dataReportDigest && artifacts.dataReportFile) {
-    // Jobs trained before the file digest was recorded: only the report part.
-    let report = null;
-    try {
-      report = (await readJson(artifacts.dataReportFile))?.report ?? null;
-    } catch {
-      report = null;
-    }
-    if (sha256Json(report) !== artifacts.dataReportDigest) throw changed('data report', artifacts.dataReportFile);
-  }
 }
 
 // Host tools pass JSON values straight through; a zero, negative or string
@@ -429,7 +397,7 @@ export async function exportModel({
   evaluateIfMissing = true,
 } = {}) {
   const resolved = config ?? (await loadConfig({ file: configFile, baseDir })).config;
-  let resolvedArtifacts = artifacts;
+  let resolvedArtifacts;
   // Hosts (Hermes / OpenClaw tool calls) can only hand over JSON scalars, so
   // evalReport arrives as a path there while in-process callers pass the loaded
   // report object. Resolve the path form here, once, rather than in each host
@@ -444,11 +412,11 @@ export async function exportModel({
     // An externally supplied report pins the bundle to numbers a human already
     // reviewed, so it has to prove it has not been edited since.
     assertReportIntegrity(report, { jobId });
-    // A failed or baseline-only report is blocked before anything else is
-    // looked up, so the operator sees EXPORT_BLOCKED and the failed gates.
-    assertDeliverable(report);
-    resolvedArtifacts = await resolveArtifacts({ artifacts, config: resolved, jobId });
   }
+  // Preserve the evaluation's own failure and gate ids on both paths.
+  // Only a claimed pass can contradict the recomputed project gates.
+  assertDeliverable(report);
+  resolvedArtifacts ??= await resolveArtifacts({ artifacts, config: resolved, jobId });
   assertReportMatchesProject(report, { config: resolved, artifacts: resolvedArtifacts });
   let externalQuality = null;
   if (resolved.eval?.externalQuality) {

@@ -38,24 +38,29 @@ export function evaluateGates(metrics, gates = DEFAULT_GATES) {
     const comparator = Object.hasOwn(COMPARATORS, gate.comparator) ? COMPARATORS[gate.comparator] : undefined;
     if (!comparator) throw new Error(`unknown gate comparator "${gate.comparator}" on gate "${gate.id}"`);
     const actual = readMetric(metrics, gate.metric);
-    if (actual === undefined || actual === null || Number.isNaN(actual)) {
-      return { ...gate, actual: actual ?? null, ok: false, reason: `metric "${gate.metric}" is missing from the evaluation report` };
+    // JSON values such as false, "" and [] compare as zero in JavaScript.
+    if (!Number.isFinite(actual)) {
+      const issue = actual == null ? 'missing from the evaluation report' : 'not a finite number';
+      return { ...gate, actual: null, ok: false, reason: `metric "${gate.metric}" is ${issue}` };
     }
+    const display = Number(actual.toFixed(6));
+    let samples;
     if (gate.minSamples) {
-      const samples = gate.sampleMetric ? readMetric(metrics, gate.sampleMetric) : undefined;
-      if (typeof samples !== 'number' || Number.isNaN(samples)) {
+      samples = gate.sampleMetric ? readMetric(metrics, gate.sampleMetric) : undefined;
+      if (!Number.isSafeInteger(samples) || samples < 0) {
+        const issue = samples == null ? 'missing' : 'not a non-negative safe integer';
         return {
           ...gate,
-          actual: typeof actual === 'number' ? Number(actual.toFixed(6)) : actual,
+          actual: display,
           samples: null,
           ok: false,
-          reason: `sample count "${gate.sampleMetric}" is missing, so ${gate.metric}=${actual} cannot be trusted`,
+          reason: `sample count "${gate.sampleMetric}" is ${issue}, so ${gate.metric}=${actual} cannot be trusted`,
         };
       }
       if (samples < gate.minSamples) {
         return {
           ...gate,
-          actual: typeof actual === 'number' ? Number(actual.toFixed(6)) : actual,
+          actual: display,
           samples,
           ok: false,
           reason: `${gate.metric}=${actual} was measured on ${samples} scorable holdout record(s), below the minimum of ${gate.minSamples}; the estimate is not usable`,
@@ -65,8 +70,8 @@ export function evaluateGates(metrics, gates = DEFAULT_GATES) {
     const ok = comparator.test(actual, gate.threshold);
     return {
       ...gate,
-      actual: typeof actual === 'number' ? Number(actual.toFixed(6)) : actual,
-      ...(gate.minSamples ? { samples: readMetric(metrics, gate.sampleMetric) ?? null } : {}),
+      actual: display,
+      ...(gate.minSamples ? { samples } : {}),
       ok,
       reason: ok ? null : `${gate.metric}=${actual} fails ${comparator.label} ${gate.threshold}`,
     };

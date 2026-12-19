@@ -304,7 +304,9 @@ or careless edit is caught.
 The digest is an integrity check, **not a signature**: anyone who can write the
 report can also recompute `reportDigest`. Export therefore re-applies the
 project's gates to the report's metrics and refuses a report whose verdict
-says "passed" while its metrics do not pass (`verdict_mismatch`). Edited
+says "passed" while its metrics do not pass (`verdict_mismatch`). Gate metrics
+must be finite numbers. Sample floors require non-negative safe integer counts.
+An ordinary failed evaluation returns `failed` with or without `--report`. Edited
 *metrics* with a recomputed digest are not detectable from the file alone; if
 that is in your threat model, keep reports where only the evaluator can write
 them, or re-evaluate at export (omit `--report`).

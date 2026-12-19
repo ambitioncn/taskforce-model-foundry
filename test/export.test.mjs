@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
-import { mkdtemp, readFile, writeFile, mkdir, readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, mkdir, readdir, rm } from 'node:fs/promises';
+import { writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
 import { exportModel, assertDeliverable, ExportBlockedError, EXPORT_FORMAT } from '../src/export/package.mjs';
@@ -89,6 +90,34 @@ test('assertDeliverable only admits a passed, gated evaluation', () => {
     passedReport({ verdict: { status: 'passed', deliveryEligible: false } }),
   ]) {
     assert.throws(() => assertDeliverable(bad), ExportBlockedError);
+  }
+});
+
+test('a data report replaced during staging cannot overwrite a good bundle', async (t) => {
+  const { dir, artifacts } = await fixture();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const outDir = path.join(dir, 'dist');
+  const evalReport = await evaluatedReport(artifacts);
+  const report = { records: 128 };
+  const original = JSON.stringify({ report, provenance: { licenses: ['original'] } });
+  const bundled = path.join(outDir, 'data-report.json');
+  for (const legacy of [false, true]) {
+    await writeFile(artifacts.dataReportFile, original);
+    artifacts.dataReportDigest = sha256Json(report);
+    artifacts.dataReportSha256 = legacy ? null : await sha256Of(artifacts.dataReportFile);
+    await assert.rejects(exportModel({ outDir, artifacts: { ...artifacts, dataReportFile: null }, evalReport }),
+      { code: 'CHECKPOINT_CHANGED' });
+    await exportModel({ outDir, artifacts, evalReport });
+    // The packager asks for its timestamp when staging starts, after preflight.
+    const clock = () => {
+      writeFileSync(artifacts.dataReportFile, JSON.stringify({
+        report: legacy ? {} : report, provenance: { licenses: ['changed'] },
+      }));
+      return '2026-11-18T00:00:00.000Z';
+    };
+    await assert.rejects(exportModel({ outDir, artifacts, evalReport, clock }), { code: 'CHECKPOINT_CHANGED' });
+    assert.equal(await readFile(bundled, 'utf8'), original);
+    assert.deepEqual((await readdir(dir)).sort(), ['dist', 'run']);
   }
 });
 

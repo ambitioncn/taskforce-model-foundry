@@ -75,9 +75,15 @@ const ACTIONS = {
     summary: 'Score base vs trained model on the independent holdout and apply gates.',
     params: ['configFile', 'jobId', 'gates', 'reportFile', 'maxNewTokens', 'background', 'retry'],
     compute: true,
-    handler: (ctx, p) => (api.assertMaxNewTokens(p.maxNewTokens), p.background)
-      ? startBackgroundEvaluation({ baseDir: ctx.baseDir, configFile: p.configFile ?? ctx.configFile ?? null, jobId: p.jobId, gates: p.gates ?? null, reportFile: p.reportFile ?? null, maxNewTokens: p.maxNewTokens ?? null, retry: p.retry ?? false })
-      : api.evaluate({ baseDir: ctx.baseDir, configFile: p.configFile ?? ctx.configFile ?? null, jobId: p.jobId ?? null, gates: p.gates ?? null, reportFile: p.reportFile ?? null, maxNewTokens: p.maxNewTokens ?? null }),
+    handler: (ctx, p) => {
+      const options = {
+        baseDir: ctx.baseDir, configFile: p.configFile ?? ctx.configFile ?? null, jobId: p.jobId,
+        gates: p.gates ?? null, reportFile: p.reportFile ?? null, maxNewTokens: p.maxNewTokens ?? null,
+      };
+      if (!p.background) return api.evaluate(options);
+      api.assertMaxNewTokens(options.maxNewTokens);
+      return startBackgroundEvaluation({ ...options, retry: p.retry ?? false });
+    },
   },
   evaluate_status: {
     summary: 'Read a durable background evaluation receipt without consuming compute.',

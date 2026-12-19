@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { promisify } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { exampleConfig } from '../src/config.mjs';
 import { readJson, writeJson } from '../src/core/fsx.mjs';
 import { startBackgroundTraining, backgroundTrainingStatus, cancelBackgroundTraining } from '../src/jobs/async-train.mjs';
@@ -101,6 +103,63 @@ test('concurrent starts and retries each publish a single attempt', async (t) =>
   assert.deepEqual(await readJson(statusFile), before);
 });
 
+test('a second Node thread cannot reserve the job during the queued rename', async (t) => {
+  const { args, launches } = await project(t);
+  const rename = fs.rename;
+  let contention;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (path.basename(to) === 'status.json' && !contention) {
+      // Past the writer's last ownership check, before the receipt is visible.
+      const contender = new Worker(`
+        const { parentPort, workerData } = require('node:worker_threads');
+        import(workerData.module).then(async ({ withJobLock }) => {
+          try {
+            await withJobLock(workerData.root, 'train', () => parentPort.postMessage('entered'), { ttlMs: 1 });
+          } catch (err) {
+            parentPort.postMessage(err.code);
+          }
+        });`, { eval: true, execArgv: [], workerData: {
+        module: new URL('../src/jobs/runner.mjs', import.meta.url).href,
+        root: path.dirname(path.dirname(to)),
+      } });
+      const exited = once(contender, 'exit');
+      [contention] = await once(contender, 'message');
+      await exited;
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  const first = await startBackgroundTraining(args);
+  assert.equal(contention, 'JOB_LOCKED');
+  assert.equal((await startBackgroundTraining(args)).attempt, first.attempt);
+  assert.equal(launches.length, 1);
+});
+
+test('independent module instances respect a live lease even with an expired heartbeat', async (t) => {
+  const { args: { baseDir } } = await project(t);
+  const other = await import('../src/jobs/runner.mjs?second-instance');
+  const run = () => other.withJobLock(baseDir, 'train', () => 'entered', { ttlMs: 1 });
+  await withJobLock(baseDir, 'train', async (assertHeld) => {
+    const file = path.join(baseDir, 'run.lock', 'owner.json');
+    await writeJson(file, { ...await readJson(file), heartbeatAt: new Date(0).toISOString() });
+    await assert.rejects(run, { code: 'JOB_LOCKED' });
+    await assertHeld();
+  }, { refreshMs: 0 });
+  assert.equal(await run(), 'entered');
+});
+
+test('same pid protects a legacy token but a different process origin permits recovery', async (t) => {
+  const { args: { baseDir } } = await project(t);
+  const file = path.join(baseDir, 'run.lock', 'owner.json');
+  const owner = { host: os.hostname(), pid: process.pid, token: 'legacy', heartbeatAt: new Date(0).toISOString() };
+  const run = () => withJobLock(baseDir, 'train', () => 'entered');
+  await writeJson(file, owner);
+  await assert.rejects(run, { code: 'JOB_LOCKED' });
+  await writeJson(file, { ...owner, timeOrigin: 1, heartbeatAt: new Date().toISOString() });
+  assert.equal(await run(), 'entered');
+  await assert.rejects(fs.access(file), { code: 'ENOENT' });
+});
+
 test('a late worker cannot restart a terminal attempt or replace another running worker', async (t) => {
   const { args, launches } = await project(t);
   const { statusFile } = await startBackgroundTraining(args);
@@ -167,6 +226,81 @@ test('a delayed cancellation or completion cannot mutate a newer attempt', async
   });
   assert.equal(stale, null);
   assert.deepEqual(await readJson(statusFile), next);
+});
+
+// Interleave an operation between reading the receipt and checking liveness.
+function afterFirstRead(t, statusFile, fn) {
+  const read = fs.readFile;
+  let seen = false;
+  t.mock.method(fs, 'readFile', async (file, ...rest) => {
+    const bytes = await read(file, ...rest);
+    if (file === statusFile && !seen) {
+      seen = true;
+      await fn();
+    }
+    return bytes;
+  });
+  syncBuiltinESMExports();
+}
+
+for (const state of ['queued', 'running']) {
+  test(`cancelling a stale ${state} receipt cannot cancel a ${state} retry during recovery`, async (t) => {
+    const { args, launches } = await project(t);
+    const { statusFile, requestId } = await startBackgroundTraining(args);
+    const expired = new Date(0).toISOString();
+    const first = { ...await readJson(statusFile), state, createdAt: expired };
+    if (state === 'running') {
+      first.pid = spawnSync(process.execPath, ['-e', '0']).pid;
+      first.startedAt = expired;
+    }
+    await fs.unlink(path.join(path.dirname(launches[0].requestFile), 'launch.json'));
+    await writeJson(statusFile, first);
+    const kill = process.kill;
+    const signals = [];
+    t.mock.method(process, 'kill', (pid, signal) => signal === 0 ? kill(pid, 0) : signals.push([pid, signal]));
+    let retry;
+    afterFirstRead(t, statusFile, async () => {
+      await startBackgroundTraining({ ...args, retry: true });
+      retry = await readJson(statusFile);
+      if (state === 'running') {
+        retry = { ...retry, state, pid: process.pid, startedAt: new Date().toISOString() };
+        await writeJson(statusFile, retry);
+      }
+    });
+    const result = await cancelBackgroundTraining({ ...args, requestId });
+    assert.equal(result.attempt, 2);
+    assert.equal(result.state, state);
+    assert.deepEqual(signals, []);
+    assert.deepEqual(await readJson(statusFile), retry);
+    for (const { requestFile } of launches) {
+      await assert.rejects(fs.access(path.join(path.dirname(requestFile), 'cancel.json')), { code: 'ENOENT' });
+    }
+  });
+}
+
+test('cancel reconciles an abandoned queue without inventing an operator cancellation', async (t) => {
+  const { args, launches } = await project(t);
+  const { statusFile, requestId } = await startBackgroundTraining(args);
+  const dir = path.dirname(launches[0].requestFile);
+  await fs.unlink(path.join(dir, 'launch.json'));
+  await writeJson(statusFile, { ...await readJson(statusFile), createdAt: new Date(0).toISOString() });
+  const cancel = () => cancelBackgroundTraining({ ...args, requestId });
+  assert.equal((await cancel()).state, 'interrupted');
+  assert.equal((await cancel()).state, 'interrupted');
+  await assert.rejects(fs.access(path.join(dir, 'cancel.json')), { code: 'ENOENT' });
+});
+
+test('cancellation follows a queued worker into running on the same attempt', async (t) => {
+  const { args, launches } = await project(t);
+  const { statusFile, requestId } = await startBackgroundTraining(args);
+  const signals = [];
+  t.mock.method(process, 'kill', (pid, signal) => signal === 0 || signals.push([pid, signal]));
+  afterFirstRead(t, statusFile, async () => {
+    await writeJson(statusFile, { ...await readJson(statusFile), state: 'running', pid: process.pid });
+  });
+  await cancelBackgroundTraining({ ...args, requestId });
+  assert.deepEqual(signals, [[process.pid, 'SIGTERM']]);
+  await fs.access(path.join(path.dirname(launches[0].requestFile), 'cancel.json'));
 });
 
 test('separate processes cannot both claim the same queued attempt', async (t) => {
@@ -241,17 +375,11 @@ test('a stale poll cannot reconcile over a result published while checking the p
     pid: spawnSync(process.execPath, ['-e', '0']).pid };
   await writeJson(statusFile, running);
   const final = { ...running, state: 'succeeded', checkpoint: 'final.json' };
-  const read = fs.readFile;
   let published = false;
-  t.mock.method(fs, 'readFile', async (file, ...rest) => {
-    const bytes = await read(file, ...rest);
-    if (file === statusFile && !published) {
-      published = true;
-      await writeJson(statusFile, final);
-    }
-    return bytes;
+  afterFirstRead(t, statusFile, async () => {
+    published = true;
+    await writeJson(statusFile, final);
   });
-  syncBuiltinESMExports();
   const status = await backgroundTrainingStatus({ ...args, requestId });
   assert.ok(published);
   assert.equal(status.state, 'succeeded');

@@ -11,6 +11,7 @@ import os from 'node:os';
 import { mkdir, rm, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { readFileSync, readlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { appendJsonl, ensureDir, readJsonIfExists, readJsonl, writeJson } from '../core/fsx.mjs';
 import { sha256Json } from '../core/hash.mjs';
 import { redactPii } from '../data/pii.mjs';
@@ -234,14 +235,10 @@ export async function readAuditLog(root, jobId) {
 //     a reused pid (another start time) or a restarted container is stale.
 //   - Otherwise (other host, unknown namespace, no owner file): the lease
 //     expires LOCK_TTL_MS after its last heartbeat (or the directory mtime).
-// Takeover moves the stale directory aside and only proceeds if what it moved
-// is the lease it judged stale; every step boundary re-checks that the lease
-// is still ours before committing.
+// Takeover rechecks staleness under a mutex. Each step boundary rechecks
+// that the lease is still ours before committing.
 export const LOCK_TTL_MS = 30000;
 const LOCK_REFRESH_MS = 5000;
-// Leases held by this process, by token: path-independent, so the same lock
-// reached through a symlinked or relative run root is still recognised as ours.
-const heldTokens = new Set();
 
 function processAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -269,7 +266,10 @@ function pidNamespace() {
   try { return readlinkSync('/proc/self/ns/pid'); } catch { return null; }
 }
 
-const SELF = { host: os.hostname(), pidNs: pidNamespace(), startTime: processStartTime(process.pid) };
+const SELF = {
+  host: os.hostname(), pidNs: pidNamespace(), startTime: processStartTime(process.pid),
+  timeOrigin: performance.timeOrigin,
+};
 
 async function readOwner(lockDir) {
   try { return JSON.parse(await readFile(path.join(lockDir, 'owner.json'), 'utf8')); } catch { return null; }
@@ -298,17 +298,23 @@ async function leaseIsStale(lockDir, ttlMs) {
   // An owner without pidNs (older format) on this host is checked by pid too.
   const sameMachine = owner && owner.host === SELF.host && (owner.pidNs == null || owner.pidNs === SELF.pidNs);
   if (sameMachine) {
+    // Worker threads and independently loaded modules share a pid and Node
+    // process time origin, but not a module-local registry of lease tokens.
     if (owner.pid === process.pid) {
-      // Our own pid: either a lease this process holds, or one left by an
-      // earlier process that had this pid (e.g. before a container restart).
-      return !heldTokens.has(owner.token);
+      if (owner.timeOrigin != null) return owner.timeOrigin !== SELF.timeOrigin;
+      // Legacy tokenized leases may still be live. Only incomplete records
+      // without a token fall back to expiry when we cannot identify the owner.
+      if (!owner.token) return heartbeatExpired(lockDir, owner, ttlMs);
     }
     if (!processAlive(owner.pid)) return true;
     // With a recorded start time (Linux), a live pid with another start time
     // is a reused pid: stale. Without one (macOS, Windows) a live pid keeps its
     // lease: taking over a live run whose event loop is busy is worse than
     // waiting for a reused pid's process to exit.
-    if (owner.startTime != null && SELF.startTime != null) return processStartTime(owner.pid) !== owner.startTime;
+    if (owner.startTime != null && SELF.startTime != null) {
+      const start = processStartTime(owner.pid);
+      return start != null && start !== owner.startTime;
+    }
     return false;
   }
   return heartbeatExpired(lockDir, owner, ttlMs);
@@ -379,12 +385,8 @@ async function acquireJobLock(dir, jobId, { ttlMs = LOCK_TTL_MS, refreshMs = LOC
     }
     try {
       createdIno = (await stat(lockDir)).ino;
-      // The token must be live for the entire time owner.json is visible,
-      // including to concurrent acquisitions in this same process.
-      heldTokens.add(token);
       await writeOwner();
     } catch (err) {
-      heldTokens.delete(token);
       if (createdIno !== null && await ownsDirectory()) await rm(lockDir, { recursive: true, force: true });
       if (err?.code === 'ENOENT') throw lockedError(jobId, lockDir, ttlMs);
       throw err;
@@ -406,11 +408,7 @@ async function acquireJobLock(dir, jobId, { ttlMs = LOCK_TTL_MS, refreshMs = LOC
       async release() {
         if (timer) clearInterval(timer);
         await inflight; // never let an in-flight refresh land after release
-        try {
-          if (await stillOurs()) await rm(lockDir, { recursive: true, force: true });
-        } finally {
-          heldTokens.delete(token);
-        }
+        if (await stillOurs()) await rm(lockDir, { recursive: true, force: true });
       },
     };
   }

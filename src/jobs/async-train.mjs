@@ -118,15 +118,19 @@ async function launchTraining(loc, reservation) {
   }
 }
 
-export async function backgroundTrainingStatus({ baseDir, configFile, jobId, requestId }) {
+async function readTrainingReceipt({ baseDir, configFile, jobId, requestId }) {
   requireJobId(jobId);
   if (typeof requestId !== 'string' || !/^[a-f0-9]{24}$/.test(requestId)) throw new Error('requestId must be a 24-character hex digest');
   const loc = await location({ baseDir, configFile, jobId, requestId });
   const status = await readJsonIfExists(loc.statusFile);
-  if (!status) {
-    if (!(await exists(loc.dir))) throw new Error('background training not found: ' + requestId);
-    return { requestId, jobId, state: 'initializing', statusFile: loc.statusFile };
-  }
+  if (!status && !(await exists(loc.dir))) throw new Error('background training not found: ' + requestId);
+  return { loc, status };
+}
+
+export async function backgroundTrainingStatus(args) {
+  const { jobId, requestId } = args;
+  const { loc, status } = await readTrainingReceipt(args);
+  if (!status) return { requestId, jobId, state: 'initializing', statusFile: loc.statusFile };
   // Normal polling stays read-only. If a worker appears dead, discard this
   // snapshot and repeat the decision under the writers' lease.
   const snapshot = await readStatus(loc, status);
@@ -177,12 +181,18 @@ async function readStatus(loc, status, save) {
   return { ...withLaunch, statusFile: loc.statusFile, ...(progress ? { progress } : {}) };
 }
 
-export async function cancelBackgroundTraining({ baseDir, configFile, jobId, requestId }) {
-  const args = { baseDir, configFile, jobId, requestId };
-  const status = await backgroundTrainingStatus(args);
-  if (!['queued', 'running'].includes(status.state)) return status;
-  await updateTrainingAttempt(status.statusFile, status, ['queued', 'running'], async (current) => {
-    const dir = path.join(path.dirname(status.statusFile), `attempt-${current.attempt}`);
+export async function cancelBackgroundTraining(args) {
+  // Pin the first receipt before any recovery read can observe a retry.
+  const { loc, status } = await readTrainingReceipt(args);
+  const cancellable = ['queued', 'running'];
+  if (!cancellable.includes(status?.state)) return backgroundTrainingStatus(args);
+  const target = { requestId: args.requestId, attempt: status.attempt };
+  await updateTrainingAttempt(loc.statusFile, target, cancellable, async (current) => {
+    // Recheck liveness under the lease. Leave dead workers and existing
+    // queued cancellations for the final status poll to reconcile.
+    const live = await readStatus(loc, current);
+    if (!live || !cancellable.includes(live.state)) return;
+    const dir = path.join(loc.dir, `attempt-${current.attempt}`);
     await writeJson(path.join(dir, 'cancel.json'), { requestedAt: new Date().toISOString() });
     if (current.state === 'queued') return { ...current, state: 'cancel_requested' };
     if (current.pid) {

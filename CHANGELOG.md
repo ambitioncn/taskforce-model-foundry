@@ -7,6 +7,29 @@ All notable changes to this project are recorded here. Releases before
 
 ### Fixes
 
+- Evaluate and export verify the training job's recorded digests even when
+  callers pass `artifacts` directly. New jobs cover all of `data-report.json`,
+  including provenance. Export also checks the staged copy. Older jobs keep
+  their report-only check when that is the only digest available.
+- Evaluate refuses a recorded split removed after training (`SPLIT_CHANGED`).
+  Fixed `split.datasetAssignments` must include a training dataset.
+- Export checks supplied metrics against project gates. Non-finite or
+  non-numeric values and invalid sample counts fail their gates. A passing
+  verdict with failing metrics returns `verdict_mismatch`. An ordinary failed
+  evaluation still returns `failed` with or without `--report`.
+- API and host evaluations reject invalid `maxNewTokens` values. The CLI
+  accepts `--max-new-tokens` only with `evaluate` or its `eval` alias.
+
+## 0.6.1 - 2026-12-20
+
+### Fixes
+
+- Extending a completed HF-PEFT run applies the longer schedule on the
+  first additional step. Checkpoint matching uses the effective step count
+  across defaults, `hyper.steps` and `trainBudget.maxSteps`.
+- HF-PEFT validates checkpoint shards and tensor values before resuming or
+  publishing. Extending a finished run keeps the original schedule and
+  checkpoints available. Failed saves preserve previously returned models.
 - Config validation accepts `data.config.split.datasetAssignments` again
   (each declared dataset assigned exactly once to `train`, `validation` or
   `holdout`) and a regex string for `hyper.lora.targets` on hf-peft; 0.6.0
@@ -28,21 +51,6 @@ All notable changes to this project are recorded here. Releases before
   exported under the original job's lineage. For hf-peft the recorded digest
   covers the pointer file; its weight directory is checked at export
   (`assertEvaluatedWeights`).
-- That check covers the whole `data-report.json` export bundles, provenance
-  included (it covered only the `report` part). Jobs trained before this
-  release keep the older, report-only check.
-- Evaluate refuses a split file that was removed after training
-  (`SPLIT_CHANGED`): a missing `train.jsonl` made the independence check pass
-  with nothing to compare against. (Jobs trained before split digests were
-  recorded cannot be checked this way.)
-- Export re-applies the project's gates to a supplied report's metrics and
-  refuses one whose verdict says "passed" while its metrics do not
-  (`verdict_mismatch`). The report digest is an integrity check, not a
-  signature; the tutorial now says so.
-- `split.datasetAssignments` must assign at least one dataset to `train`.
-- `maxNewTokens` must be a positive integer in the API and host tools
-  (`INVALID_ARGUMENT`, exit 2), and `--max-new-tokens` on a command other than
-  `tmf evaluate` is a usage error instead of being ignored.
 - Ingest errors no longer copy the offending input into `data-report.json`
   (JSON parse errors quoted it, and the report ships in export bundles).
 - Exact match generates up to `model.maxSeqLen` tokens (was a fixed 48, so a
@@ -70,6 +78,53 @@ All notable changes to this project are recorded here. Releases before
   resolved against the caller's directory.
 - `scripts/probe-openclaw-host.mjs` checks the tool count against the
   manifest's actions.
+- hf-peft supervises every completion token. The label mask was the length
+  of the prompt's own encoding applied to the encoding of prompt+completion;
+  with a byte-level BPE a prompt ending in a space (`"Answer: "` + `"eight"`)
+  merges into the completion's first token, which was then masked, so only
+  EOS was trained. When the two encodings disagree at the boundary the
+  completion is now encoded on its own after the prompt's ids (the ids
+  generation feeds), for training and loss evaluation alike.
+- A diverged training run (non-finite loss or parameter displacement) fails
+  with `BACKEND_NONFINITE` ("training diverged") on both backends. The hf-peft
+  worker printed `NaN`/`Infinity`, which is not JSON, so the result line threw
+  an uncoded `SyntaxError`; it now prints strict JSON (non-finite values as
+  `null`, listed in `nonFinite`), and an unparsable or missing result line is
+  `BACKEND_BAD_RESULT`. builtin-js reported such a run as "zero parameter
+  displacement". A campaign records a diverged candidate as `trial_failed`
+  (steps charged) and continues with the next one instead of failing.
+- Background workers (systemd and direct launch alike) get relative
+  `HF_HOME`, `HF_HUB_CACHE` and `TRANSFORMERS_CACHE` resolved against the
+  caller's directory (a worker runs in its request directory, so a relative
+  cache path pointed elsewhere), and a systemd unit gets the caller's
+  `CUDA_VISIBLE_DEVICES`, which a direct worker already inherited.
+- An unsafe job id for `tmf train --background`, `tmf evaluate --background`,
+  `train-status` or `evaluate-status` is a usage error (`JOB_ID_INVALID`,
+  exit 2) instead of an uncoded error with a stack trace.
+- `tmf campaign start` records `TMF_DEVICE` and `TMF_PYTHON` and its worker
+  trains every trial with them. A restart (after an interruption or with
+  `--resume-cancelled`) from a shell with other values is refused; before,
+  a campaign started on `cuda` and resumed without `TMF_DEVICE` trained its
+  remaining trials on CPU. Background campaign liveness accepts a systemd
+  unit that is `activating`/`reloading` (or unreadable) as alive, as
+  background train/evaluate requests already did, so a restart cannot start
+  a second worker beside one that is still starting.
+- Re-running a proposal campaign id whose generated config from an earlier
+  run no longer matches (run root deleted, base config edited) names the file
+  `<base>+<campaign id>+<candidate id>.json` and says to remove it or use a
+  new campaign id, instead of reporting that the file "was changed after
+  proposal".
+- `scripts/probe-openclaw-host.mjs` passes the manifest's `toolkitVersion` as
+  the plugin version (it read a missing `version` field).
+- Docs: the hf-peft capability table lists bf16 and 4-bit nf4 as validated
+  but unverified (it said float32 only), notes that the `scripts/` it names
+  are in the source checkout rather than the npm package, and the README says
+  the test suite needs Node.js 22 (the toolkit itself still runs on 20).
+
+- Background workers: an HF cache path starting with `~` is expanded and one
+  containing `$` is passed on for huggingface_hub to expand, instead of being
+  made relative to the caller's directory. A background campaign's
+  `TMF_PYTHON` is pinned as the resolved interpreter path.
 
 ### Behaviour changes
 
@@ -78,7 +133,9 @@ All notable changes to this project are recorded here. Releases before
 | Generated proposal configs are written next to the base config as `<base>+<campaign id>+<candidate id>.json`, not under `<runRoot>/campaigns/<id>/proposals/`, and are kept as the campaign's record | Exclude the pattern from version control if needed. For a campaign that finished before the upgrade, copy its old generated file next to the base config under the new name to evaluate or export it |
 | Exact match generates up to `model.maxSeqLen` tokens by default | Pass `--max-new-tokens` (or `maxNewTokens`) to keep a shorter length |
 | Evaluate and export refuse checkpoints or data reports changed after training (`CHECKPOINT_CHANGED`) | Evaluate the files the job produced, or train a new `--job` id |
-| Export refuses a supplied report whose metrics fail the project gates, whatever its verdict says | Re-evaluate the job instead of editing its report |
+| hf-peft: a prompt+completion record whose prompt ends in whitespace now trains (and is scored) on its whole completion; before, the first completion token was masked, often leaving only EOS supervised. Training on such data changes results. The label encoding is part of the run binding, so an hf-peft job interrupted before the upgrade does not continue its old checkpoints: they are moved to `stale-checkpoints-*` and the train step starts over | Retrain affected jobs under a new `--job` id to compare; holdout loss of such records is now measured over the whole completion and is not comparable with earlier reports |
+| A campaign candidate whose training diverges is recorded as `trial_failed` (with `reason`, steps charged) and the campaign continues; before, the whole campaign failed | Treat `trial_failed` like `technical_failed` when reading campaign results; lower the candidate's learning rate |
+| Restarting a background campaign with a different `TMF_DEVICE` or `TMF_PYTHON` than its first `start` is refused (`JOB_INPUT_CHANGED`, exit 2) | Restart from a shell with the original values, or use a new campaign id. Campaigns started before the upgrade are pinned at their next start |
 
 ## 0.6.0 - 2026-12-08
 

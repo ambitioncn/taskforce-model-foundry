@@ -12,12 +12,17 @@ import { verifyExternalQuality } from '../eval/external-quality.mjs';
 import { readMetric } from '../eval/gates.mjs';
 import { assertReportIntegrity } from '../jobs/evaluate.mjs';
 import { runJob, readJobState, readAuditLog } from '../jobs/runner.mjs';
+import { HF_LABEL_ENCODING } from '../train/backends/hf-peft.mjs';
 import { buildProposalPool, chooseNextProposal, chooseReflectiveProposal, reflectOnFailedTrial, gateFailureSeverity, campaignSteps } from './proposals.mjs';
 
 export const CAMPAIGN_FORMAT = 'tmf-campaign-v1';
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const RANK_DIRECTIONS = new Set(['min', 'max']);
 export const CAMPAIGN_REPORT_FILE = 'campaign-eval-report.json';
+// Training failures that are a property of the candidate (its hyperparameters
+// diverged), recorded as a `trial_failed` outcome; every other error is
+// operational and stops the campaign (it stays resumable or failed).
+const TRIAL_FAILURE_CODES = new Set(['BACKEND_NONFINITE']);
 
 function exactKeys(value, allowed, where) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${where} must be an object`);
@@ -71,6 +76,7 @@ export async function loadCampaign(planFile) {
   const seen = new Set();
   const snapshots = [];
   let comparableDigest = null;
+  let backendId;
   let runRoot = null;
   for (const [index, candidate] of (plan.candidates ?? []).entries()) {
     exactKeys(candidate, ['id', 'configFile'], `campaign.candidates[${index}]`);
@@ -95,6 +101,7 @@ export async function loadCampaign(planFile) {
     if (comparableDigest && comparableDigest !== comparable) throw new Error(`${candidate.id}: candidates must share project, base model, datasets and frozen gates`);
     if (runRoot && runRoot !== config.runRootAbsolute) throw new Error(`${candidate.id}: candidates must share runRoot`);
     comparableDigest = comparable;
+    backendId = config.backend;
     runRoot = config.runRootAbsolute;
     snapshots.push({ id: candidate.id, configFile, configSha256: await sha256File(configFile),
       datasetDigests, steps, jobId: `${plan.id}--${candidate.id}`,
@@ -121,6 +128,7 @@ export async function loadCampaign(planFile) {
     // directory (as loadConfig does), not the plan's, or data paths and
     // runRoot differ between the campaign and the trials it runs.
     proposalPool = buildProposalPool({ proposal: plan.proposal, baseRaw, baseDir: path.dirname(baseConfigFile) });
+    backendId = config.backend;
     if (maxTrials > proposalPool.pool.length) throw new Error('campaign.budget.maxTrials exceeds proposal combinations');
     runRoot = config.runRootAbsolute;
     comparableDigest = sha256Json({ project: config.project, backend: config.backend, mode: config.mode,
@@ -131,7 +139,7 @@ export async function loadCampaign(planFile) {
       for (const generatedFile of [generatedConfigFile(baseConfigFile, plan.id, item.id),
         legacyGeneratedConfigFile(runRoot, plan.id, item.id)]) {
         if (await exists(generatedFile) && sha256Json(await readJson(generatedFile)) !== item.configSha256) {
-          throw new Error(`${item.id}: generated candidate file was changed after proposal`);
+          throw staleGeneratedConfig(item.id, plan.id, generatedFile);
         }
       }
       snapshots.push({ ...item, jobId: `${plan.id}--${item.id}`,
@@ -155,7 +163,10 @@ export async function loadCampaign(planFile) {
   const input = proposalPool
     ? { planSha256, baseConfigSha256, snapshots: snapshots.map(({ raw, config, ...item }) => item), comparableDigest, qualityRunner }
     : { planSha256, snapshots, comparableDigest, qualityRunner };
-  return { file, baseDir, plan, snapshots, proposalPool, runRoot, input, qualityRunner,
+  // Completed trial scores are replayed without re-evaluation. Refuse to
+  // mix losses measured over different labels, including in proposal search.
+  if (backendId === 'hf-peft') input.hfLabelEncoding = HF_LABEL_ENCODING;
+  return { file, baseDir, plan, snapshots, proposalPool, runRoot, input, qualityRunner, backendId,
     baseConfigFile: proposalPool ? confinedFile(baseDir, plan.proposal.baseConfigFile, 'campaign.proposal.baseConfigFile') : null };
 }
 
@@ -178,6 +189,16 @@ export function generatedConfigFile(baseConfigFile, campaignId, candidateId) {
 // Campaigns started before generatedConfigFile wrote proposals under the run
 // root, where their relative paths resolve to the wrong place. Such files are
 // still verified (tampering is still refused) but no longer used.
+// A generated config that differs from the candidate it should hold: most
+// often it is left from an earlier run of the same campaign id (run root
+// deleted, base config edited since), not tampering. It is never overwritten,
+// since it may be the record of that earlier run.
+function staleGeneratedConfig(candidateId, campaignId, file) {
+  return new Error(`${candidateId}: generated candidate file ${file} does not match this proposal; `
+    + `it is from an earlier run of campaign ${campaignId} (or was edited since). `
+    + 'Remove it if that run is no longer needed, or use a new campaign id');
+}
+
 function legacyGeneratedConfigFile(runRoot, campaignId, candidateId) {
   return path.join(runRoot, 'campaigns', campaignId, 'proposals', `${candidateId}.json`);
 }
@@ -216,7 +237,7 @@ async function materializeProposal(loaded, candidate) {
   await ensureDir(path.dirname(file));
   if (await exists(file)) {
     if (sha256Json(await readJson(file)) !== candidate.configSha256) {
-      throw new Error(`${candidate.id}: generated candidate file was changed after proposal`);
+      throw staleGeneratedConfig(candidate.id, loaded.plan.id, file);
     }
   } else await writeJson(file, candidate.raw);
   return file;
@@ -276,8 +297,10 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
     // A candidate that exceeds its *own* job budget is that trial's outcome,
     // not the campaign's: it is recorded (spend charged) and the campaign goes
     // on to the next candidate instead of ending as budget_exceeded.
-    const trialBudgetExceeded = (reason) => ({ id: candidate.id, jobId: candidate.jobId, configFile,
-      state: 'trial_budget_exceeded', reason,
+    // Likewise a trial whose training diverged (non-finite loss or weights,
+    // BACKEND_NONFINITE) is a failed trial, not a broken campaign.
+    const trialOutcome = (state, reason) => ({ id: candidate.id, jobId: candidate.jobId, configFile,
+      state, reason,
       externalQualityRequired: candidate.externalQualityRequired,
       proposal: candidate.parameters ? { strategy: plan.proposal.strategy, parameters: candidate.parameters,
         parentId: candidate.parentId } : null,
@@ -287,11 +310,16 @@ export async function runCampaign({ planFile, signal = null, resumeCancelled = f
       trainResult = await train({ config: frozenConfig, configFile, baseDir: loaded.baseDir,
         jobId: candidate.jobId, signal, resume: true, resumeCancelled });
     } catch (err) {
-      if (err?.code === 'JOB_BUDGET_EXCEEDED') return trialBudgetExceeded(err.message);
+      if (err?.code === 'JOB_BUDGET_EXCEEDED') return trialOutcome('trial_budget_exceeded', err.message);
+      if (TRIAL_FAILURE_CODES.has(err?.code)) return trialOutcome('trial_failed', `${err.code}: ${err.message}`);
       throw err;
     }
-    // On replay a budget-exceeded job is returned (not thrown) with its state.
-    if (trainResult.job.state === 'budget_exceeded') return trialBudgetExceeded(trainResult.job.error?.message ?? 'job budget exceeded');
+    // On replay a budget-exceeded or diverged job is returned (not thrown)
+    // with its state.
+    if (trainResult.job.state === 'budget_exceeded') return trialOutcome('trial_budget_exceeded', trainResult.job.error?.message ?? 'job budget exceeded');
+    if (trainResult.job.state === 'failed' && TRIAL_FAILURE_CODES.has(trainResult.job.error?.code)) {
+      return trialOutcome('trial_failed', `${trainResult.job.error.code}: ${trainResult.job.error.message}`);
+    }
     if (trainResult.job.state !== 'succeeded') throw new Error(`${candidate.id}: training did not succeed`);
     // The campaign's own report file, never the canonical eval-report.json:
     // an operator's `tmf evaluate` (for example with a gates override) writes

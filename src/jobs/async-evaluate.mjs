@@ -68,7 +68,7 @@ export async function launchMayBeAlive(launch) {
  * failed precondition) would otherwise stay `queued` forever and could never
  * be retried. After the grace period, a dead launch becomes `interrupted`.
  */
-export async function reconcileQueued(status, launch, statusFile, now = Date.now()) {
+export async function queuedOutcome(status, launch, now = Date.now()) {
   if (!['queued', 'cancel_requested'].includes(status?.state)) return null;
   if (now - Date.parse(status.createdAt) < QUEUE_GRACE_MS) return null;
   // No launch record after the grace period: the caller died between writing
@@ -81,17 +81,19 @@ export async function reconcileQueued(status, launch, statusFile, now = Date.now
   // started, is simply done: without this the request stayed cancel_requested
   // forever and its job id could not be used again.
   if (status.state === 'cancel_requested') {
-    const cancelled = { ...status, ...launch, state: 'cancelled', finishedAt: new Date(now).toISOString(),
+    return { ...status, ...launch, state: 'cancelled', finishedAt: new Date(now).toISOString(),
       error: { code: 'CANCELLED_BEFORE_START', message: 'cancelled before the worker started' } };
-    await writeJson(statusFile, cancelled);
-    return cancelled;
   }
-  const interrupted = { ...status, ...launch, state: 'interrupted', finishedAt: new Date(now).toISOString(),
+  return { ...status, ...launch, state: 'interrupted', finishedAt: new Date(now).toISOString(),
     error: launch
       ? { code: 'WORKER_NEVER_STARTED', message: 'worker exited before reporting running; retry the same request explicitly' }
       : { code: 'WORKER_NOT_LAUNCHED', message: 'no worker launch was recorded for this queued request; retry the same request explicitly' } };
-  await writeJson(statusFile, interrupted);
-  return interrupted;
+}
+
+export async function reconcileQueued(status, launch, statusFile, now = Date.now()) {
+  const result = await queuedOutcome(status, launch, now);
+  if (result) await writeJson(statusFile, result);
+  return result;
 }
 
 // Whether systemd has this unit: loaded and running or starting, or with a

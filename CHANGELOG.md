@@ -7,6 +7,9 @@ All notable changes to this project are recorded here. Releases before
 
 ### Fixes
 
+- Background training keeps launch metadata separate from worker status.
+  Concurrent starts, cancellation, crash recovery and retries can no longer
+  overwrite a running or finished attempt with an older receipt.
 - Evaluate and export verify the training job's recorded digests even when
   callers pass `artifacts` directly. New jobs cover all of `data-report.json`,
   including provenance. Export also checks the staged copy. Older jobs keep

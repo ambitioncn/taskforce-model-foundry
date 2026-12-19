@@ -284,7 +284,9 @@ async function heartbeatExpired(lockDir, owner, ttlMs) {
       const { mtimeMs } = await stat(lockDir);
       return now - mtimeMs > ttlMs;
     } catch {
-      return true;
+      // A disappearing lock is not evidence that a replacement at the
+      // same path is stale. A contender can retry the atomic mkdir.
+      return false;
     }
   }
   return now - Date.parse(owner.heartbeatAt) > ttlMs;
@@ -332,7 +334,7 @@ async function withTakeoverMutex(lockDir, fn) {
   } catch (err) {
     if (err?.code !== 'EEXIST') throw err;
     const info = await stat(mutex).catch(() => null);
-    if (info && Date.now() - info.mtimeMs <= TAKEOVER_TTL_MS) return false; // another takeover is in progress
+    if (!info || Date.now() - info.mtimeMs <= TAKEOVER_TTL_MS) return false;
     // Expired mutex from a crashed takeover: clear it; the next attempt retries.
     await rm(mutex, { recursive: true, force: true });
     return false;
@@ -377,13 +379,16 @@ async function acquireJobLock(dir, jobId, { ttlMs = LOCK_TTL_MS, refreshMs = LOC
     }
     try {
       createdIno = (await stat(lockDir)).ino;
+      // The token must be live for the entire time owner.json is visible,
+      // including to concurrent acquisitions in this same process.
+      heldTokens.add(token);
       await writeOwner();
     } catch (err) {
+      heldTokens.delete(token);
       if (createdIno !== null && await ownsDirectory()) await rm(lockDir, { recursive: true, force: true });
       if (err?.code === 'ENOENT') throw lockedError(jobId, lockDir, ttlMs);
       throw err;
     }
-    heldTokens.add(token);
     let inflight = Promise.resolve();
     const stillOurs = async () => (await ownsDirectory()) && (await readOwner(lockDir))?.token === token;
     const refresh = async () => { if (await stillOurs()) await writeOwner(); };
@@ -401,12 +406,40 @@ async function acquireJobLock(dir, jobId, { ttlMs = LOCK_TTL_MS, refreshMs = LOC
       async release() {
         if (timer) clearInterval(timer);
         await inflight; // never let an in-flight refresh land after release
-        heldTokens.delete(token);
-        if (await stillOurs()) await rm(lockDir, { recursive: true, force: true });
+        try {
+          if (await stillOurs()) await rm(lockDir, { recursive: true, force: true });
+        } finally {
+          heldTokens.delete(token);
+        }
       },
     };
   }
   throw lockedError(jobId, lockDir, ttlMs);
+}
+
+// A real training run fails fast on contention. Short status updates in a
+// different directory can wait for the current writer, including recovery
+// of an ownerless directory after a crash. Never retry the callback itself.
+export async function withJobLock(dir, jobId, fn, { waitMs = 0, ...options } = {}) {
+  const deadline = Date.now() + waitMs;
+  let lease;
+  let sharingRetries = 0;
+  while (!lease) {
+    try {
+      lease = await acquireJobLock(dir, jobId, options);
+    } catch (err) {
+      // Windows can briefly deny mkdir/rename while another process closes
+      // the previous lease. Bound retries for real permission errors.
+      const sharing = process.platform === 'win32' && ['EPERM', 'EBUSY'].includes(err.code) && sharingRetries++ < 3;
+      if ((!sharing && err.code !== 'JOB_LOCKED') || Date.now() >= deadline) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 10 + Math.random() * 20));
+    }
+  }
+  try {
+    return await fn(lease.assertHeld);
+  } finally {
+    await lease.release();
+  }
 }
 
 export async function runJob(options = {}) {
@@ -423,12 +456,7 @@ export async function runJob(options = {}) {
     return runJobUnlocked(options);
   }
   await ensureDir(dir);
-  const lease = await acquireJobLock(dir, jobId, options.lock);
-  try {
-    return await runJobUnlocked({ ...options, assertLease: lease.assertHeld });
-  } finally {
-    await lease.release();
-  }
+  return withJobLock(dir, jobId, (assertLease) => runJobUnlocked({ ...options, assertLease }), options.lock);
 }
 
 async function runJobUnlocked({

@@ -302,6 +302,27 @@ test('a blocked export reports its status and failed gates in --json', async () 
   assert.deepEqual(body.failedGates, ['exact_match']);
 });
 
+test('automatic and pinned export preserve an ordinary failed verdict and its gate ids', async (t) => {
+  const dir = await tmpdir('failed-export');
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const file = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(file));
+  config.hyper.steps = 2;
+  config.eval = { gates: [{ id: 'strict', metric: 'tuned.holdout.loss', comparator: 'lt', threshold: 0 }] };
+  await fs.writeFile(file, JSON.stringify(config));
+  const args = ['-C', dir, '--job', 'failed', '--json'];
+  assert.equal((await tmf(['train', ...args])).code, 0);
+  for (const extra of [[], ['--report', '.tmf-run/failed/eval-report.json']]) {
+    const result = await tmf(['export', ...args, ...extra]);
+    assert.equal(result.code, 1, result.stdout + result.stderr);
+    const body = JSON.parse(result.stdout);
+    assert.equal(body.code, 'EXPORT_BLOCKED');
+    assert.equal(body.status, 'failed');
+    assert.deepEqual(body.failedGates, ['strict']);
+  }
+});
+
 test('tmf export resolves --report, --out and --quality-report against --cwd alike', async () => {
   const dir = await tmpdir('export-paths');
   const { synthesize, train, evaluate } = await import('../src/api.mjs');
@@ -375,6 +396,10 @@ test('JOB_LOCKED and a refused export target get clean messages and stable exit 
   const { sha256Json } = await import('../src/core/hash.mjs');
   const { DEFAULT_GATES } = await import('../src/eval/gates.mjs');
   const evalReport = { verdict: { status: 'passed', deliveryEligible: true }, gates: { passed: true },
+    metrics: {
+      tuned: { holdout: { loss: 0.9, exactMatch: { accuracy: 0.5, correct: 12, total: 24 } } },
+      improvement: { holdoutLossRelative: 0.625, exactMatchAbsolute: 0.46, validationLossRelative: 0.6 },
+    },
     lineage: { jobId: 'j', gateDefinitionsDigest: sha256Json(DEFAULT_GATES) }, inputs: { baseCheckpoint: { sha256: 'x' } } };
   await assert.rejects(() => exportModel({ outDir: path.join(dir, 'mine'), artifacts: { baseCheckpoint: 'x', jobId: 'j' }, evalReport }),
     (err) => err.code === 'EXPORT_TARGET_NOT_EMPTY');
@@ -647,6 +672,81 @@ test('evaluate and export refuse a checkpoint or data report edited after traini
   await fs.writeFile(report, JSON.stringify(data));
   const evaluate = await tmf(['evaluate', '-C', dir, '--job', 'c1', '--json']);
   assert.equal(JSON.parse(evaluate.stdout).code, 'CHECKPOINT_CHANGED', evaluate.stdout + evaluate.stderr);
+});
+
+test('evaluate and export refuse a removed split, an edited data-report provenance and a forged verdict', async (t) => {
+  const { sha256Json } = await import('../src/core/hash.mjs');
+  const dir = await tmpdir('integrity');
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  assert.equal((await tmf(['init', '-C', dir, '--count', '60'])).code, 0);
+  const configFile = path.join(dir, 'tmf.config.json');
+  const config = JSON.parse(await fs.readFile(configFile, 'utf8'));
+  config.hyper = { ...config.hyper, steps: 10 };
+  // One gate that passes and one the forged report will fail.
+  config.eval = { gates: [
+    { id: 'loss_finite', metric: 'tuned.holdout.loss', comparator: 'lte', threshold: 1000 },
+    { id: 'loss_small', metric: 'tuned.holdout.loss', comparator: 'lte', threshold: 900 },
+  ] };
+  await fs.writeFile(configFile, JSON.stringify(config));
+  assert.equal((await tmf(['train', '-C', dir, '--job', 'i1', '--json'])).code, 0);
+  const dataDir = path.join(dir, '.tmf-run', 'i1', 'data');
+
+  // A removed train split must not make the independence check vacuous.
+  for (const split of ['train', 'validation', 'holdout']) {
+    const file = path.join(dataDir, `${split}.jsonl`);
+    await fs.rename(file, file + '.moved');
+    const missing = await tmf(['evaluate', '-C', dir, '--job', 'i1', '--json']);
+    assert.equal(missing.code, 1, missing.stdout + missing.stderr);
+    assert.equal(JSON.parse(missing.stdout).code, 'SPLIT_CHANGED');
+    await fs.rename(file + '.moved', file);
+  }
+
+  // Export bundles the whole data-report.json, so its provenance is covered too.
+  const reportFile = path.join(dataDir, 'data-report.json');
+  const original = await fs.readFile(reportFile, 'utf8');
+  const edited = JSON.parse(original);
+  edited.provenance = { ...edited.provenance, licenses: ['edited'] };
+  await fs.writeFile(reportFile, JSON.stringify(edited));
+  const provenance = await tmf(['export', '-C', dir, '--job', 'i1', '--out', path.join(dir, 'b0'), '--json']);
+  assert.equal(provenance.code, 1, provenance.stdout + provenance.stderr);
+  assert.equal(JSON.parse(provenance.stdout).code, 'CHECKPOINT_CHANGED');
+  await fs.writeFile(reportFile, original);
+
+  // A report whose metrics fail a project gate cannot be exported by flipping
+  // its verdict and recomputing the (unkeyed) digest.
+  const evaluated = await tmf(['evaluate', '-C', dir, '--job', 'i1', '--json']);
+  assert.equal(evaluated.code, 0, evaluated.stdout + evaluated.stderr);
+  const report = JSON.parse(await fs.readFile(path.join(dir, '.tmf-run', 'i1', 'eval-report.json'), 'utf8'));
+  report.metrics.tuned.holdout.loss = 950;
+  report.reportDigest = sha256Json({ ...report, reportDigest: undefined });
+  await fs.writeFile(path.join(dir, 'forged.json'), JSON.stringify(report));
+  const forged = await tmf(['export', '-C', dir, '--job', 'i1', '--report', 'forged.json', '--out', path.join(dir, 'b1')]);
+  assert.notEqual(forged.code, 0, forged.stdout + forged.stderr);
+  assert.match(forged.stdout + forged.stderr, /do not pass the project gates/);
+
+  // --max-new-tokens is an evaluate option; elsewhere it is a usage error.
+  const flag = await tmf(['export', '-C', dir, '--job', 'i1', '--max-new-tokens', '4', '--out', path.join(dir, 'b2')]);
+  assert.equal(flag.code, 2, flag.stdout + flag.stderr);
+  assert.match(flag.stderr, /only applies to tmf evaluate/);
+  // The `eval` alias takes it like `evaluate`.
+  const alias = await tmf(['eval', '-C', dir, '--job', 'i1', '--max-new-tokens', '4', '--json']);
+  assert.equal(alias.code, 0, alias.stdout + alias.stderr);
+});
+
+test('api.evaluate and both host paths reject invalid maxNewTokens before starting work', async (t) => {
+  const { evaluate } = await import('../src/api.mjs');
+  const { createOperationClient } = await import('../src/operations.mjs');
+  const baseDir = await tmpdir('invalid-tokens');
+  t.after(() => fs.rm(baseDir, { recursive: true, force: true }));
+  const client = createOperationClient({ baseDir });
+  for (const maxNewTokens of [0, -1, 1.5, '8', false, [], NaN, Infinity]) {
+    await assert.rejects(evaluate({ baseDir, jobId: 'x', maxNewTokens }), { code: 'INVALID_ARGUMENT' });
+    for (const background of [false, true]) {
+      const response = await client.invoke('evaluate', { jobId: 'x', maxNewTokens, background });
+      assert.equal(response.error?.code, 'INVALID_ARGUMENT');
+    }
+  }
+  assert.deepEqual(await fs.readdir(baseDir), []);
 });
 
 test('CLI details: report objects, generation length, zero optimizer knobs, job id and status output', async () => {

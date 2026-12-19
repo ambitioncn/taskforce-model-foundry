@@ -9,6 +9,7 @@ import fs from 'node:fs/promises';
 import { synthesize, train, evaluate, exportModel, status } from '../src/api.mjs';
 import { exampleConfig } from '../src/config.mjs';
 import { ExportBlockedError } from '../src/export/package.mjs';
+import { sha256Json } from '../src/core/hash.mjs';
 
 // A deliberately lax gate so a few training steps pass; the point is policy
 // binding, not model quality.
@@ -25,6 +26,59 @@ async function project(t) {
   await fs.writeFile(configFile, JSON.stringify(config));
   return { dir, configFile };
 }
+
+test('direct training artifacts enforce recorded files on evaluation and both export paths', async (t) => {
+  const { dir, configFile } = await project(t);
+  const { artifacts } = await train({ configFile, jobId: 'direct' });
+  const { report } = await evaluate({ configFile, artifacts, maxNewTokens: 2 });
+  assert.equal(report.verdict.status, 'passed');
+  const outDir = path.join(dir, 'dist');
+  const opts = { configFile, artifacts, outDir };
+  const changed = { code: 'CHECKPOINT_CHANGED' };
+  assert.ok(artifacts.dataReportSha256);
+  assert.ok(artifacts.dataReportDigest);
+  for (const file of [artifacts.baseCheckpoint, artifacts.adapterCheckpoint, artifacts.dataReportFile]) {
+    const original = await fs.readFile(file);
+    // Valid JSON with different bytes must fail even if parsing it yields the same object.
+    await fs.appendFile(file, ' ');
+    await assert.rejects(evaluate({ configFile, artifacts }), changed);
+    await assert.rejects(exportModel({ ...opts, evalReport: report }), changed);
+    await assert.rejects(exportModel(opts), changed);
+    await fs.writeFile(file, original);
+  }
+  const data = JSON.parse(await fs.readFile(artifacts.dataReportFile));
+  data.provenance = { licenses: ['changed'] };
+  await fs.writeFile(artifacts.dataReportFile, JSON.stringify(data));
+  await assert.rejects(exportModel({ ...opts, evalReport: report }), changed);
+  await assert.rejects(fs.access(outDir), { code: 'ENOENT' });
+  // A legacy job recorded only the inner report and can still be exported.
+  const legacy = { ...artifacts, dataReportSha256: null };
+  await exportModel({ ...opts, artifacts: legacy, evalReport: report });
+  await fs.writeFile(artifacts.dataReportFile, JSON.stringify({ ...data, report: {} }));
+  await assert.rejects(evaluate({ configFile, artifacts: legacy }), changed);
+  await fs.writeFile(artifacts.dataReportFile, '{');
+  await assert.rejects(exportModel({ ...opts, artifacts: legacy, evalReport: report }), changed);
+  await fs.unlink(artifacts.dataReportFile);
+  for (const a of [artifacts, legacy, { ...artifacts, dataReportFile: null }]) {
+    await assert.rejects(exportModel({ ...opts, artifacts: a, evalReport: report }), changed);
+  }
+});
+
+test('a digest-valid passed report cannot supply non-numeric metrics to export', async (t) => {
+  const { dir, configFile } = await project(t);
+  const opts = { configFile, jobId: 'invalid-score' };
+  await train(opts);
+  const { report } = await evaluate({ ...opts, maxNewTokens: 2 });
+  const pinned = JSON.parse(await fs.readFile(report.reportFile));
+  for (const loss of [false, [], '', '0', null, 1001]) {
+    pinned.metrics.tuned.holdout.loss = loss;
+    pinned.reportDigest = sha256Json({ ...pinned, reportDigest: undefined });
+    await fs.writeFile(report.reportFile, JSON.stringify(pinned));
+    await assert.rejects(exportModel({ ...opts, evalReport: report.reportFile, outDir: 'dist' }),
+      { code: 'EXPORT_BLOCKED', status: 'verdict_mismatch', failed: ['loss-sane'] });
+  }
+  await assert.rejects(fs.access(path.join(dir, 'dist')), { code: 'ENOENT' });
+});
 
 test('a report evaluated with ad hoc gates cannot be exported', async (t) => {
   const { dir, configFile } = await project(t);

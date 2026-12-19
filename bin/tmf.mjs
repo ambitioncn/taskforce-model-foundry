@@ -473,6 +473,9 @@ async function main(argv) {
   if (opts.help) { console.log(USAGE); return 0; }
   if (opts.version) { console.log(VERSION); return 0; }
   const [command = 'help', ...rest] = opts._;
+  if (opts.maxNewTokens !== undefined && command !== 'evaluate' && command !== 'eval') {
+    throw new UsageError(`--max-new-tokens only applies to tmf evaluate, not tmf ${command}`);
+  }
   const baseDir = path.resolve(opts.cwd ?? process.cwd());
   switch (command) {
     case 'help': console.log(USAGE); return 0;
@@ -510,7 +513,7 @@ main(process.argv.slice(2)).then((code) => process.exit(code), (err) => {
   // foreign directory is a usage problem (2); a job held by another runner is
   // an operational one (1).
   const KNOWN = {
-    JOB_EXISTS: 2, JOB_INPUT_CHANGED: 2, EXPORT_TARGET_NOT_EMPTY: 2, JOB_TERMINAL: 2, REPORT_INVALID: 2, JOB_ID_INVALID: 2,
+    JOB_EXISTS: 2, JOB_INPUT_CHANGED: 2, EXPORT_TARGET_NOT_EMPTY: 2, JOB_TERMINAL: 2, REPORT_INVALID: 2, JOB_ID_INVALID: 2, INVALID_ARGUMENT: 2,
     JOB_LOCKED: 1, JOB_NOT_FOUND: 1, JOB_NOT_SUCCEEDED: 1, SPLIT_CHANGED: 1, CHECKPOINT_CHANGED: 1,
   };
   if (Object.hasOwn(KNOWN, err?.code ?? '')) {

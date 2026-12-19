@@ -10,10 +10,11 @@ import path from 'node:path';
 import { copyFile, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { ensureDir, writeJson, writeFileAtomic, exists } from '../core/fsx.mjs';
 import { sha256File, sha256Json, stableStringify } from '../core/hash.mjs';
-import { DEFAULT_GATES } from '../eval/gates.mjs';
+import { DEFAULT_GATES, evaluateGates } from '../eval/gates.mjs';
 import { usesDemoGates } from '../config.mjs';
 import { VERSION } from '../version.mjs';
 import { assertReportIntegrity } from '../jobs/evaluate.mjs';
+import { assertDataReportAsRecorded } from '../jobs/artifact-integrity.mjs';
 import { EMBED_EXTENSIONS, EMBED_MAX_DEPTH, weightEntriesDigest } from '../core/weights.mjs';
 
 export const EXPORT_FORMAT = 'tmf.export/v1';
@@ -279,6 +280,16 @@ export function assertReportMatchesProject(report, { config, artifacts }) {
       { status: 'gates_not_project_policy' },
     );
   }
+  // The report digest is an integrity check, not a signature: anyone who can
+  // write the file can recompute it. Re-derive the verdict from the reported
+  // metrics so a flipped verdict or gate result cannot be exported.
+  const recomputed = evaluateGates(report.metrics ?? {}, projectGates);
+  if (!recomputed.passed) {
+    throw new ExportBlockedError(
+      `export blocked: the report's metrics do not pass the project gates (${recomputed.summary}${recomputed.failed.length ? `: ${recomputed.failed.map((f) => f.reason).join('; ')}` : ''}), whatever its verdict says`,
+      { status: 'verdict_mismatch', failed: recomputed.failed.map((f) => f.id) },
+    );
+  }
   const reportJob = report.lineage?.jobId ?? null;
   if (!reportJob || reportJob !== artifacts.jobId) {
     throw new ExportBlockedError(
@@ -354,6 +365,8 @@ export async function exportModel({
   if (!artifacts?.baseCheckpoint) throw new Error('exportModel requires training artifacts with a baseCheckpoint');
   assertDeliverable(evalReport);
   assertReportMatchesProject(evalReport, { config, artifacts });
+  // An absent path must not silently omit a recorded report from the copies.
+  if (!artifacts.dataReportFile) await assertDataReportAsRecorded(artifacts);
   for (const role of CHECKPOINT_ROLES) {
     const evaluated = Boolean(evalReport.inputs?.[`${role}Checkpoint`]);
     if (evaluated !== Boolean(artifacts[`${role}Checkpoint`])) {
@@ -421,6 +434,7 @@ export async function exportModel({
     const dest = path.join(root, copy.to);
     await copyFile(copy.from, dest);
     const copiedSha256 = await sha256File(dest);
+    if (copy.role === 'data-report') await assertDataReportAsRecorded(artifacts, dest, copiedSha256);
     if (copy.role === 'external-quality-report' && copiedSha256 !== externalQuality.fileSha256) {
       throw new Error('external quality evidence changed between verification and export copy');
     }

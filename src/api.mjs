@@ -9,6 +9,7 @@ import process from 'node:process';
 import { loadConfig, validateConfig, exampleConfig, ConfigError, usesDemoGates } from './config.mjs';
 import { loadDefaultBackends, probeBackends, resolveBackend, listBackends } from './train/backends/index.mjs';
 import { runTrainingJob, trainingArtifacts, trainJobInput } from './jobs/train.mjs';
+import { assertArtifactsAsRecorded } from './jobs/artifact-integrity.mjs';
 import { readJobState, readAuditLog, assertJobIdConfined } from './jobs/runner.mjs';
 import { writeSyntheticCorpus } from './data/synth.mjs';
 import { runEvaluationJob, assertReportIntegrity } from './jobs/evaluate.mjs';
@@ -207,8 +208,15 @@ async function loadEvalSplits({ backend, artifacts, maxSeqLen }) {
   const encoded = {};
   for (const split of EVAL_SPLITS) {
     const file = path.join(artifacts.dataDir, `${split}.jsonl`);
-    if (!(await exists(file))) continue;
     const recorded = artifacts.splitDigests?.[split];
+    if (!(await exists(file))) {
+      // A split the data step wrote cannot silently disappear: without the
+      // train split the independence check would pass vacuously.
+      if (!recorded) continue;
+      const err = new Error(`evaluate: ${file} was removed after training (the data step recorded it)`);
+      err.code = 'SPLIT_CHANGED';
+      throw err;
+    }
     if (recorded && recorded !== await sha256File(file)) {
       const err = new Error(`evaluate: ${file} changed after training (sha256 differs from the one the data step recorded)`);
       err.code = 'SPLIT_CHANGED';
@@ -230,7 +238,10 @@ async function loadEvalSplits({ backend, artifacts, maxSeqLen }) {
 
 /** Resolve the training artifacts an evaluate/export call should work from. */
 async function resolveArtifacts({ artifacts, config, jobId }) {
-  if (artifacts) return artifacts;
+  if (artifacts) {
+    await assertArtifactsAsRecorded(artifacts);
+    return artifacts;
+  }
   const id = jobId ?? `train-${config.project}`;
   assertJobIdConfined(config.runRootAbsolute, id);
   const state = await readJobState(config.runRootAbsolute, id);
@@ -266,33 +277,14 @@ async function resolveArtifacts({ artifacts, config, jobId }) {
   return recorded;
 }
 
-// Evaluation and export read the checkpoints and data report back from disk:
-// one edited after training (a builtin-js adapter's weights scaled, a report
-// rewritten) would be evaluated and shipped under the original job's lineage.
-// Each is checked against the digest its step recorded (absent for older
-// jobs). An hf-peft checkpoint is a pointer file; its weight directory is
-// checked at export against the evaluated weightsDigest.
-async function assertArtifactsAsRecorded(artifacts) {
-  const changed = (what, file) => {
-    const err = new Error(`${what} ${file} changed after training (its digest differs from the one the job recorded)`);
-    err.code = 'CHECKPOINT_CHANGED';
-    return err;
-  };
-  const checks = [
-    ['base checkpoint', artifacts.baseCheckpoint, artifacts.baseSha256],
-    ['trained checkpoint', artifacts.adapterCheckpoint ?? artifacts.tunedCheckpoint, artifacts.checkpointSha256],
-  ];
-  for (const [what, file, recorded] of checks) {
-    if (recorded && file && (!(await exists(file)) || await sha256File(file) !== recorded)) throw changed(what, file);
-  }
-  if (artifacts.dataReportDigest && artifacts.dataReportFile) {
-    let report = null;
-    try {
-      report = (await readJson(artifacts.dataReportFile))?.report ?? null;
-    } catch {
-      report = null;
-    }
-    if (sha256Json(report) !== artifacts.dataReportDigest) throw changed('data report', artifacts.dataReportFile);
+// Host tools pass JSON values straight through; a zero, negative or string
+// budget would silently produce empty generations.
+export function assertMaxNewTokens(value) {
+  if (value === null || value === undefined) return;
+  if (!Number.isInteger(value) || value < 1) {
+    const err = new Error(`maxNewTokens must be a positive integer, got ${JSON.stringify(value)}`);
+    err.code = 'INVALID_ARGUMENT';
+    throw err;
   }
 }
 
@@ -311,6 +303,7 @@ export async function evaluate({
   reportFile = null,
   maxNewTokens = null,
 } = {}) {
+  assertMaxNewTokens(maxNewTokens);
   const resolved = config ?? (await loadConfig({ file: configFile, baseDir })).config;
   await ensureBackends();
   const backend = await resolveBackend(resolved.backend);
@@ -404,7 +397,7 @@ export async function exportModel({
   evaluateIfMissing = true,
 } = {}) {
   const resolved = config ?? (await loadConfig({ file: configFile, baseDir })).config;
-  let resolvedArtifacts = artifacts;
+  let resolvedArtifacts;
   // Hosts (Hermes / OpenClaw tool calls) can only hand over JSON scalars, so
   // evalReport arrives as a path there while in-process callers pass the loaded
   // report object. Resolve the path form here, once, rather than in each host
@@ -419,11 +412,11 @@ export async function exportModel({
     // An externally supplied report pins the bundle to numbers a human already
     // reviewed, so it has to prove it has not been edited since.
     assertReportIntegrity(report, { jobId });
-    // A failed or baseline-only report is blocked before anything else is
-    // looked up, so the operator sees EXPORT_BLOCKED and the failed gates.
-    assertDeliverable(report);
-    resolvedArtifacts = await resolveArtifacts({ artifacts, config: resolved, jobId });
   }
+  // Preserve the evaluation's own failure and gate ids on both paths.
+  // Only a claimed pass can contradict the recomputed project gates.
+  assertDeliverable(report);
+  resolvedArtifacts ??= await resolveArtifacts({ artifacts, config: resolved, jobId });
   assertReportMatchesProject(report, { config: resolved, artifacts: resolvedArtifacts });
   let externalQuality = null;
   if (resolved.eval?.externalQuality) {

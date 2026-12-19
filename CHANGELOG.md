@@ -3,6 +3,23 @@
 All notable changes to this project are recorded here. Releases before
 0.5.0 are described in their [GitHub releases](https://github.com/ambitioncn/taskforce-model-foundry/releases).
 
+## Unreleased
+
+### Fixes
+
+- Evaluate and export verify the training job's recorded digests even when
+  callers pass `artifacts` directly. New jobs cover all of `data-report.json`,
+  including provenance. Export also checks the staged copy. Older jobs keep
+  their report-only check when that is the only digest available.
+- Evaluate refuses a recorded split removed after training (`SPLIT_CHANGED`).
+  Fixed `split.datasetAssignments` must include a training dataset.
+- Export checks supplied metrics against project gates. Non-finite or
+  non-numeric values and invalid sample counts fail their gates. A passing
+  verdict with failing metrics returns `verdict_mismatch`. An ordinary failed
+  evaluation still returns `failed` with or without `--report`.
+- API and host evaluations reject invalid `maxNewTokens` values. The CLI
+  accepts `--max-new-tokens` only with `evaluate` or its `eval` alias.
+
 ## 0.6.1 - 2026-12-20
 
 ### Fixes

@@ -136,11 +136,24 @@ test('a missing metric fails its gate instead of silently passing', () => {
   assert.match(verdict.failed[0].reason, /is missing from the evaluation report/);
 });
 
-test('a NaN metric fails its gate', () => {
-  const verdict = evaluateGates({ tuned: { holdout: { loss: NaN } } }, [
-    { id: 'l', metric: 'tuned.holdout.loss', comparator: 'lte', threshold: 1.5 },
-  ]);
-  assert.equal(verdict.passed, false);
+test('gates never coerce malformed metrics or compare non-finite numbers', () => {
+  for (const comparator of ['lte', 'lt', 'gte', 'gt']) {
+    const gate = { id: 'value', metric: 'score', comparator, threshold: 0 };
+    for (const score of [NaN, Infinity, -Infinity, true, false, '', '0', '-2', [], [1], {}, { toString: 0 }]) {
+      const result = evaluateGates({ score }, [gate]);
+      assert.equal(result.passed, false, comparator + ' ' + JSON.stringify(score));
+      assert.equal(result.results[0].actual, null);
+      assert.match(result.failed[0].reason, /finite number/);
+    }
+    assert.equal(evaluateGates({ score: 0 }, [gate]).passed, comparator.endsWith('e'));
+  }
+});
+
+test('sample floors require a safe integer count including at the boundary', () => {
+  const gate = { id: 'g', metric: 'score', comparator: 'gte', threshold: 0, minSamples: 10, sampleMetric: 'n' };
+  for (const n of [undefined, null, false, '10', [10], NaN, Infinity, 10.5, 2 ** 53, -1, 0, 9, 10, 11]) {
+    assert.equal(evaluateGates({ score: 0, n }, [gate]).passed, n === 10 || n === 11, String(n));
+  }
 });
 
 test('an unknown comparator is a configuration error, not a soft failure', () => {

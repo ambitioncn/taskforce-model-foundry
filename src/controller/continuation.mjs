@@ -1,0 +1,151 @@
+// Opt-in, single-host continuation for trusted cooperating schedulers.
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { ensureDir, readJsonIfExists, writeJson } from '../core/fsx.mjs';
+import { sha256Json } from '../core/hash.mjs';
+import { withJobLock } from '../jobs/runner.mjs';
+export { renderContinuationGate } from './continuation-gate.mjs';
+
+const positive = n => Number.isSafeInteger(n) && n > 0;
+const named = s => typeof s === 'string' && s.trim().length > 0;
+const iso = ms => new Date(ms).toISOString();
+
+export function continuation(dir, policy) {
+  const p = structuredClone(policy);
+  if (!named(dir) || !named(p?.project) || !named(p.model) || !named(p.notifier) ||
+      !positive(p.deadlineMs) || !positive(p.batchMs) || !positive(p.maxSteps) ||
+      !positive(p.receiptMs) || !positive(p.computeMs) ||
+      !Array.isArray(p.phases) || !p.phases.length ||
+      new Set(p.phases.map(x => x.name)).size !== p.phases.length ||
+      p.phases.some(x => !named(x.name) || !Number.isSafeInteger(x.reserveMs) || x.reserveMs < 0)) {
+    throw new Error('Invalid continuation policy');
+  }
+  const digest = sha256Json(p);
+  const file = join(dir, 'continuation.json');
+  const route = job => job?.enabled === true && job.model === p.model &&
+    Array.isArray(job.fallbacks) && !job.fallbacks.length;
+  async function locked(fn) {
+    await ensureDir(dir);
+    return withJobLock(dir, 'continuation', async held => {
+      const s = await readJsonIfExists(file);
+      if (s && s.policy !== digest) throw new Error('Changed continuation policy');
+      async function save(state) {
+        await held();
+        await writeJson(file, state);
+      }
+      return fn(s, save, held);
+    });
+  }
+  function init() {
+    return locked(async (s, save) => {
+      if (s) return s;
+      const initial = { policy: digest, revision: 0, index: 0, phase: p.phases[0].name,
+        status: 'active', nextDueAt: iso(Date.now()), remainingMs: p.computeMs, notices: [] };
+      await save(initial);
+      return initial;
+    });
+  }
+  // The notifier reads only its own live scheduler record.
+  function attest(nonce, job) {
+    return locked(async (s, save) => {
+      if (s?.status !== 'active' || !s.challenge || s.challenge.nonce !== nonce || s.challenge.confirmed ||
+          Date.now() >= s.challenge.until || !route(job) || job.id !== p.notifier ||
+          job.delivery?.mode !== 'announce' || job.delivery.target !== 'owner') {
+        throw new Error('Invalid or stale attestation');
+      }
+      s.challenge.confirmed = true;
+      s.nextDueAt = iso(Date.now());
+      s.revision++;
+      await save(s);
+    });
+  }
+  async function tick(job, step) {
+    if (!route(job) || typeof step !== 'function') throw new Error('Invalid route or step');
+    return locked(async (s, save, held) => {
+      if (!s) throw new Error('Call init first');
+      const stop = Math.min(Date.now() + p.batchMs, p.deadlineMs);
+      async function commit(event, delay = 0, advance = false) {
+        s.revision++;
+        if (s.status !== 'active') delete s.challenge;
+        s.nextDueAt = s.status === 'active' ? iso(Math.min(Date.now() + delay, p.deadlineMs)) : null;
+        if (event && !s.notices.some(n => n.index === s.index && n.event === event)) {
+          s.notices.push({ index: s.index, phase: s.phase, event, revision: s.revision });
+        }
+        if (advance) s.phase = p.phases[++s.index].name;
+        await save(s);
+      }
+      async function block(reason) {
+        s.status = 'blocked';
+        s.reason = reason;
+        await commit('blocked');
+      }
+      for (let i = 0; i < p.maxSteps && s.status === 'active'; i++) {
+        const now = Date.now();
+        if (now >= p.deadlineMs) { await block('deadline'); break; }
+        if (Date.parse(s.nextDueAt) > now) break;
+        if (now >= stop) {
+          // A due tick that made no progress still needs a new trigger revision.
+          if (i === 0) await commit();
+          break;
+        }
+        const { reserveMs } = p.phases[s.index];
+        const recovering = Boolean(s.inFlight);
+        let confirmedUntil = Infinity;
+        if (!recovering && reserveMs) {
+          if (reserveMs > s.remainingMs || reserveMs > p.deadlineMs - now) {
+            await block('compute or deadline'); break;
+          }
+          if (!s.challenge || now >= s.challenge.until) {
+            s.challenge = { nonce: randomUUID(), until: Math.min(now + p.receiptMs, p.deadlineMs) };
+            await commit(); break;
+          }
+          if (!s.challenge.confirmed) { await commit(null, Math.min(30000, s.challenge.until - now)); break; }
+          confirmedUntil = s.challenge.until;
+          delete s.challenge;
+          s.remainingMs -= reserveMs;
+        }
+        if (!recovering) {
+          s.inFlight = { requestId: randomUUID(), reservedMs: reserveMs };
+          await commit(); // Consume once before any side effect.
+        }
+        await held();
+        const dispatchAt = Date.now();
+        const expired = dispatchAt >= p.deadlineMs;
+        const cannotFit = !recovering && reserveMs > p.deadlineMs - dispatchAt;
+        if (expired || cannotFit || dispatchAt >= stop || dispatchAt >= confirmedUntil) {
+          // Only this invocation can prove its new request never reached step.
+          // An earlier request may already be running, even after a crash.
+          if (!recovering) {
+            delete s.inFlight;
+            s.remainingMs += reserveMs;
+          }
+          if (expired) await block('deadline');
+          else if (cannotFit) await block('compute or deadline');
+          else await commit(); // Yield. A new reservation needs a fresh attestation.
+          break;
+        }
+        const result = await step({ ...s.inFlight, phase: s.phase, model: p.model,
+          reconcileOnly: recovering, batchEndMs: stop, deadlineMs: p.deadlineMs });
+        // A batch boundary only limits the next call. A late result cannot
+        // advance the project. Retain the request for independent inspection.
+        if (Date.now() >= p.deadlineMs) { await block('deadline'); break; }
+        if (result?.status === 'waiting' && positive(result.delayMs)) {
+          await commit(result.started === true ? 'started' : null, result.delayMs);
+          break;
+        }
+        if (result?.status !== 'passed') {
+          await block(named(result?.reason) ? result.reason : 'unverified result'); break;
+        }
+        delete s.inFlight;
+        if (s.index === p.phases.length - 1) {
+          if (result.accepted !== true) await block('objective not accepted');
+          else { s.status = 'complete'; await commit('accepted'); }
+          break;
+        }
+        await commit(reserveMs || result.milestone === true ? 'passed' : null, 0, true);
+      }
+      return structuredClone(s);
+    });
+  }
+  return { file, init, attest, tick };
+}

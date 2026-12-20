@@ -53,6 +53,8 @@ namespaces `data`, `synth`, `jobs`, `trainJob`, `evalJob`, `gates`, `backends`.
 Harnesses can consume the typed, host-neutral operation contract from
 `taskforce-model-foundry/operations`; OpenClaw and Hermes are optional adapters.
 
+For opt-in multi-phase scheduling, see [Portable continuation](docs/continuation.md).
+
 ## Autonomous, bounded campaigns
 
 The optional [campaign controller](docs/campaign.md) runs a preapproved list of

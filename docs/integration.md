@@ -55,6 +55,7 @@ export specifiers below. `package.json` is a separate, deliberate `exports` entr
 | `taskforce-model-foundry/api` | Programmatic API (`doctor`, `status`, `synthesize`, `train`, `evaluate`, `exportModel`). |
 | `taskforce-model-foundry/operations` | Harness-neutral actions, typed schemas and invoke client. |
 | `taskforce-model-foundry/controller` | Harness-neutral bounded campaign runner, background start/status/cancel. |
+| `taskforce-model-foundry/continuation` | [Opt-in continuation](continuation.md) for bounded batches, scoped notifier attestations and durable reconciliation. |
 | `taskforce-model-foundry/integrations/openclaw` | OpenClaw tool-provider adapter. |
 | `taskforce-model-foundry/integrations/openclaw-plugin` | OpenClaw host plugin entry; needs the host-provided `openclaw` package. |
 | `taskforce-model-foundry/integrations/openclaw-plugin/tools` | Host-free tool face (`buildTools`), importable without `openclaw`. |

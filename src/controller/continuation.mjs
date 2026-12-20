@@ -48,7 +48,7 @@ export function continuation(dir, policy) {
   // The notifier reads only its own live scheduler record.
   function attest(nonce, job) {
     return locked(async (s, save) => {
-      if (!s?.challenge || s.challenge.nonce !== nonce || s.challenge.confirmed ||
+      if (s?.status !== 'active' || !s.challenge || s.challenge.nonce !== nonce || s.challenge.confirmed ||
           Date.now() >= s.challenge.until || !route(job) || job.id !== p.notifier ||
           job.delivery?.mode !== 'announce' || job.delivery.target !== 'owner') {
         throw new Error('Invalid or stale attestation');
@@ -66,6 +66,7 @@ export function continuation(dir, policy) {
       const stop = Math.min(Date.now() + p.batchMs, p.deadlineMs);
       async function commit(event, delay = 0, advance = false) {
         s.revision++;
+        if (s.status !== 'active') delete s.challenge;
         s.nextDueAt = s.status === 'active' ? iso(Math.min(Date.now() + delay, p.deadlineMs)) : null;
         if (event && !s.notices.some(n => n.index === s.index && n.event === event)) {
           s.notices.push({ index: s.index, phase: s.phase, event, revision: s.revision });
@@ -81,9 +82,15 @@ export function continuation(dir, policy) {
       for (let i = 0; i < p.maxSteps && s.status === 'active'; i++) {
         const now = Date.now();
         if (now >= p.deadlineMs) { await block('deadline'); break; }
-        if (now >= stop || Date.parse(s.nextDueAt) > now) break;
+        if (Date.parse(s.nextDueAt) > now) break;
+        if (now >= stop) {
+          // A due tick that made no progress still needs a new trigger revision.
+          if (i === 0) await commit();
+          break;
+        }
         const { reserveMs } = p.phases[s.index];
         const recovering = Boolean(s.inFlight);
+        let confirmedUntil = Infinity;
         if (!recovering && reserveMs) {
           if (reserveMs > s.remainingMs || reserveMs > p.deadlineMs - now) {
             await block('compute or deadline'); break;
@@ -93,6 +100,7 @@ export function continuation(dir, policy) {
             await commit(); break;
           }
           if (!s.challenge.confirmed) { await commit(null, Math.min(30000, s.challenge.until - now)); break; }
+          confirmedUntil = s.challenge.until;
           delete s.challenge;
           s.remainingMs -= reserveMs;
         }
@@ -101,11 +109,26 @@ export function continuation(dir, policy) {
           await commit(); // Consume once before any side effect.
         }
         await held();
-        if (Date.now() >= stop || (!recovering && Date.now() + reserveMs > p.deadlineMs)) {
-          await block('dispatch window elapsed'); break;
+        const dispatchAt = Date.now();
+        const expired = dispatchAt >= p.deadlineMs;
+        const cannotFit = !recovering && reserveMs > p.deadlineMs - dispatchAt;
+        if (expired || cannotFit || dispatchAt >= stop || dispatchAt >= confirmedUntil) {
+          // Only this invocation can prove its new request never reached step.
+          // An earlier request may already be running, even after a crash.
+          if (!recovering) {
+            delete s.inFlight;
+            s.remainingMs += reserveMs;
+          }
+          if (expired) await block('deadline');
+          else if (cannotFit) await block('compute or deadline');
+          else await commit(); // Yield. A new reservation needs a fresh attestation.
+          break;
         }
         const result = await step({ ...s.inFlight, phase: s.phase, model: p.model,
           reconcileOnly: recovering, batchEndMs: stop, deadlineMs: p.deadlineMs });
+        // A batch boundary only limits the next call. A late result cannot
+        // advance the project. Retain the request for independent inspection.
+        if (Date.now() >= p.deadlineMs) { await block('deadline'); break; }
         if (result?.status === 'waiting' && positive(result.delayMs)) {
           await commit(result.started === true ? 'started' : null, result.delayMs);
           break;

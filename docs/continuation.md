@@ -30,8 +30,8 @@ record to {id, enabled, model, fallbacks, delivery}. Require explicit empty
 fallbacks. Never synthesize a record from policy. In the recurring notifier:
 
 ```js
-const { challenge, notices } = await run.init();
-if (challenge && !challenge.confirmed && Date.now() < challenge.until) {
+const { status, challenge, notices } = await run.init();
+if (status === 'active' && challenge && !challenge.confirmed && Date.now() < challenge.until) {
   await run.attest(challenge.nonce, ownLiveNotifierRecord);
 }
 for (const notice of notices) await deliverOnce(run.file, notice.revision, notice);
@@ -42,8 +42,9 @@ The nonce is single-use per reservation. The outer tick consumes confirmation
 before dispatch. This is cooperative coordination, not authentication or
 proof of delivery. Poll independently even after a stop. Persist your delivery
 cursor after acknowledgement; use run identity + revision for idempotency.
-Routine CPU work and waiting polls generate no notices. A lock conflict is a
-reason to retry later, never to bypass the lock.
+Both blocked and complete runs reject attestations. Continue delivering their
+outstanding notices. Routine CPU work and waiting polls generate no notices.
+Retry after a lock conflict. Never bypass the lock.
 
 In the recurring outer job:
 
@@ -64,10 +65,17 @@ Blocked states need operator review. If a handler throws or dies, retry the tick
 the durable requestId stays reserved and reconcileOnly is true. Inspect durable
 receipts; **never redispatch an uncertain request**. Block if inconclusive.
 
-computeMs is a conservative per-run reservation pool, not metering. Every
-nonzero reserveMs requires a fresh challenge and is charged in full, once.
-Zero means CPU-only. Tick checks batchEndMs between calls; handlers must bound
-their own work. Enforce reservedMs and deadlineMs independently in the worker
-supervisor, verify global budgets, input seals, service uniqueness and live
-authorization before starting anything. Keep monitoring real workers even if
-the outer deadline expires. No callback can be forcibly stopped by this SDK.
+`computeMs` is a conservative per-run reservation pool. Each nonzero
+`reserveMs` requires a fresh confirmation and is charged in full, once.
+Zero means CPU-only. If the batch or confirmation expires before dispatch,
+the tick releases its own unused reservation and yields. An earlier request
+keeps its ID and charge and can only be inspected, even after a crash.
+
+`batchEndMs` limits when the next call can start. Results returned at or
+after the absolute `deadlineMs` block the run, including final acceptance
+and reconciliation results. The request ID remains available for inspection.
+Handlers must bound their own work. Enforce `reservedMs` and `deadlineMs`
+independently in the worker supervisor. Verify global budgets, input seals,
+service uniqueness and live authorization before starting anything. Keep
+monitoring real workers even if the outer deadline expires. No callback
+can be forcibly stopped by this SDK.

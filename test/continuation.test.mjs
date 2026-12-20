@@ -1,13 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import fs, { mkdtemp, rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { continuation, renderContinuationGate } from 'taskforce-model-foundry/continuation';
 
 const job = { enabled: true, model: 'exact', fallbacks: [] };
 const notifier = { ...job, id: 'notifications', delivery: { target: 'owner', mode: 'announce' } };
 const pass = () => ({ status: 'passed' });
+const accept = () => ({ ...pass(), accepted: true });
+const final = (reserveMs = 0) => [{ name: 'final', reserveMs }];
+function clock(t) {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  return ms => { now += ms; };
+}
+
+// Simulate a slow checkpoint or a crash just after the durable rename.
+// The callback runs before the handler can have seen this request.
+function onReservation(t, c, fn) {
+  const rename = fs.rename;
+  let fired = false;
+  const hook = t.mock.method(fs, 'rename', async (src, dst) => {
+    await rename(src, dst);
+    if (!fired && dst === c.file) {
+      const state = JSON.parse(await fs.readFile(dst, 'utf8'));
+      if (state.inFlight) {
+        fired = true;
+        fn(state);
+      }
+    }
+  });
+  syncBuiltinESMExports();
+  t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
+}
 async function setup(t, overrides = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'tmf-cont-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -81,11 +108,204 @@ test('concurrent worker cannot enter', async t => {
 });
 
 test('expired challenge is replaced, not replayed', async t => {
+  const advance = clock(t);
   const c = await setup(t, { receiptMs: 5 });
   const first = await c.tick(job, pass);
-  await new Promise(resolve => setTimeout(resolve, 12));
+  advance(5);
   await assert.rejects(c.attest(first.challenge.nonce, notifier));
   const second = await c.tick(job, assert.fail);
   assert.notEqual(second.challenge.nonce, first.challenge.nonce);
   assert.equal(second.remainingMs, first.remainingMs);
 });
+
+for (const reserveMs of [0, 5000]) {
+  test(`batch expiry before dispatch yields and releases only the unstarted reservation (${reserveMs} ms)`, async t => {
+    const advance = clock(t);
+    const c = await setup(t, { batchMs: 10, phases: final(reserveMs) });
+    let nonce;
+    if (reserveMs) {
+      nonce = (await c.tick(job, assert.fail)).challenge.nonce;
+      await c.attest(nonce, notifier);
+    }
+    let unusedId;
+    onReservation(t, c, state => {
+      unusedId = state.inFlight.requestId;
+      assert.equal(state.remainingMs, c.policy.computeMs - reserveMs);
+      advance(10);
+    });
+    const yielded = await c.tick(job, assert.fail);
+    assert.equal(yielded.status, 'active');
+    assert.equal(yielded.inFlight, undefined);
+    assert.equal(yielded.remainingMs, c.policy.computeMs);
+    assert.deepEqual(yielded.notices, []);
+    assert.ok(Date.parse(yielded.nextDueAt) <= Date.now());
+    const restarted = continuation(c.dir, c.policy);
+    assert.deepEqual(await restarted.init(), yielded);
+    if (reserveMs) {
+      await assert.rejects(restarted.attest(nonce, notifier));
+      const fresh = (await restarted.tick(job, assert.fail)).challenge;
+      assert.notEqual(fresh.nonce, nonce);
+      await restarted.attest(fresh.nonce, notifier);
+    }
+    const done = await restarted.tick(job, x => {
+      assert.equal(x.reconcileOnly, false);
+      assert.notEqual(x.requestId, unusedId);
+      return accept();
+    });
+    assert.equal(done.status, 'complete');
+    assert.equal(done.remainingMs, c.policy.computeMs - reserveMs);
+  });
+}
+
+test('a crash after reservation preserves the charge and only permits inspection', async t => {
+  const advance = clock(t);
+  const c = await setup(t, { phases: final(5000) });
+  await c.attest((await c.tick(job, assert.fail)).challenge.nonce, notifier);
+  let id;
+  onReservation(t, c, state => {
+    id = state.inFlight.requestId;
+    advance(c.policy.batchMs);
+    throw Error('crashed after rename');
+  });
+  await assert.rejects(c.tick(job, assert.fail), /crashed after rename/);
+  const done = await continuation(c.dir, c.policy).tick(job, x => {
+    assert.equal(x.reconcileOnly, true);
+    assert.equal(x.requestId, id);
+    return accept();
+  });
+  assert.equal(done.remainingMs, 0);
+  assert.equal(done.status, 'complete');
+});
+
+test('a confirmation expiring during reservation cannot authorize dispatch', async t => {
+  const advance = clock(t);
+  const c = await setup(t, { receiptMs: 10, phases: final(5000) });
+  const nonce = (await c.tick(job, assert.fail)).challenge.nonce;
+  await c.attest(nonce, notifier);
+  onReservation(t, c, () => advance(10));
+  const s = await c.tick(job, assert.fail);
+  assert.equal(s.status, 'active');
+  assert.equal(s.remainingMs, c.policy.computeMs);
+  assert.equal(s.inFlight, undefined);
+  assert.notEqual((await c.tick(job, assert.fail)).challenge.nonce, nonce);
+});
+
+test('a batch exhausted during the lease check keeps an earlier request for inspection', async t => {
+  const advance = clock(t);
+  const c = await setup(t, { phases: final(5000) });
+  await c.attest((await c.tick(job, assert.fail)).challenge.nonce, notifier);
+  const waiting = await c.tick(job, () => ({ status: 'waiting', started: true, delayMs: 1 }));
+  advance(1);
+  const read = fs.readFile;
+  let delayed = false;
+  const hook = t.mock.method(fs, 'readFile', async (file, ...args) => {
+    const bytes = await read(file, ...args);
+    if (!delayed && basename(file) === 'owner.json') {
+      delayed = true;
+      advance(c.policy.batchMs);
+    }
+    return bytes;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
+  const yielded = await c.tick(job, assert.fail);
+  assert.ok(delayed);
+  assert.equal(yielded.status, 'active');
+  assert.ok(yielded.revision > waiting.revision);
+  assert.deepEqual(yielded.inFlight, waiting.inFlight);
+  assert.deepEqual(yielded.notices, waiting.notices);
+  assert.equal(yielded.remainingMs, 0);
+  const done = await continuation(c.dir, c.policy).tick(job, x => {
+    assert.equal(x.requestId, waiting.inFlight.requestId);
+    assert.equal(x.reconcileOnly, true);
+    return accept();
+  });
+  assert.equal(done.status, 'complete');
+  assert.equal(done.remainingMs, 0);
+});
+
+test('a reservation must still fit the remaining deadline at dispatch', async t => {
+  const advance = clock(t);
+  const c = await setup(t, { phases: final(5000), deadlineMs: Date.now() + 5000 });
+  await c.attest((await c.tick(job, assert.fail)).challenge.nonce, notifier);
+  onReservation(t, c, () => advance(1));
+  const s = await c.tick(job, assert.fail);
+  assert.equal(s.status, 'blocked');
+  assert.equal(s.reason, 'compute or deadline');
+  assert.equal(s.remainingMs, c.policy.computeMs);
+  assert.equal(s.inFlight, undefined);
+});
+
+test('absolute deadline wins over batch expiry during reservation', async t => {
+  const advance = clock(t);
+  const c = await setup(t, { phases: final(5000) });
+  await c.attest((await c.tick(job, assert.fail)).challenge.nonce, notifier);
+  onReservation(t, c, () => advance(60000));
+  const s = await c.tick(job, assert.fail);
+  assert.equal(s.status, 'blocked');
+  assert.equal(s.reason, 'deadline');
+  assert.equal(s.remainingMs, c.policy.computeMs);
+  assert.equal(s.inFlight, undefined);
+});
+
+for (const mode of ['final', 'intermediate', 'waiting', 'reconcile']) {
+  test(`deadline rejects a late ${mode} result before applying any effects`, async t => {
+    const advance = clock(t);
+    const c = await setup(t, { phases: mode === 'intermediate'
+      ? [{ name: 'check', reserveMs: 0 }, ...final()] : final() });
+    if (mode === 'reconcile') {
+      await c.tick(job, () => ({ status: 'waiting', delayMs: 1 }));
+      advance(1);
+    }
+    let id;
+    const s = await c.tick(job, x => {
+      assert.equal(x.reconcileOnly, mode === 'reconcile');
+      id = x.requestId;
+      advance(x.deadlineMs - Date.now() + (mode === 'final' ? 0 : 1));
+      return mode === 'waiting' ? { status: 'waiting', delayMs: 1, started: true }
+        : { ...accept(), milestone: true };
+    });
+    assert.equal(s.status, 'blocked');
+    assert.equal(s.reason, 'deadline');
+    assert.equal(s.inFlight.requestId, id);
+    assert.equal(s.index, 0);
+    assert.equal(s.nextDueAt, null);
+    assert.deepEqual(s.notices.map(n => n.event), ['blocked']);
+    assert.deepEqual(await continuation(c.dir, c.policy).tick(job, assert.fail), s);
+  });
+}
+
+test('a completed step survives batch expiry before the absolute deadline', async t => {
+  const advance = clock(t);
+  const c = await setup(t, { phases: [{ name: 'first', reserveMs: 0 }, ...final()] });
+  const s = await c.tick(job, () => { advance(c.policy.batchMs); return pass(); });
+  assert.equal(s.phase, 'final');
+  assert.equal(s.status, 'active');
+  const done = await c.tick(job, x => { advance(x.deadlineMs - Date.now() - 1); return accept(); });
+  assert.equal(done.status, 'complete');
+});
+
+test('blocking retires outstanding challenges and rejects late attestations', async t => {
+  const advance = clock(t);
+  const c = await setup(t, { phases: final(5000), deadlineMs: Date.now() + 6000 });
+  const { challenge } = await c.tick(job, assert.fail);
+  advance(1001);
+  assert.ok(Date.now() < challenge.until);
+  const stopped = await c.tick(job, assert.fail);
+  assert.equal(stopped.status, 'blocked');
+  await assert.rejects(c.attest(challenge.nonce, notifier), /stale/);
+  assert.equal(stopped.challenge, undefined);
+  assert.equal(stopped.nextDueAt, null);
+  assert.deepEqual(await c.init(), stopped);
+});
+
+for (const status of ['blocked', 'complete']) {
+  test(`attest leaves legacy ${status} states with residual challenges untouched`, async t => {
+    const c = await setup(t);
+    const s = await c.tick(job, pass);
+    const raw = JSON.stringify({ ...s, status, nextDueAt: null });
+    await fs.writeFile(c.file, raw);
+    await assert.rejects(c.attest(s.challenge.nonce, notifier), /stale/);
+    assert.equal(await fs.readFile(c.file, 'utf8'), raw);
+  });
+}

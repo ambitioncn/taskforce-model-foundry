@@ -309,3 +309,90 @@ for (const status of ['blocked', 'complete']) {
     assert.equal(await fs.readFile(c.file, 'utf8'), raw);
   });
 }
+
+const watched = { name: 'train', reserveMs: 5000, training: { stallMs: 100, maxSteps: 20 } };
+const waiting = { status: 'waiting', delayMs: 1000, started: true };
+const sample = step => ({ ...waiting, attemptId: 'current', progress: {
+  format: 'tmf-train-progress-v1', step, maxSteps: 20, checkpointStep: 0, attemptId: 'current',
+} });
+
+async function handoff(t) {
+  const c = await setup(t, { phases: [{ name: 'prepare', reserveMs: 0 }, watched] });
+  const state = await c.tick(job, pass, { prepareOnly: true });
+  assert.equal(state.phase, 'train');
+  await c.attest(state.challenge.nonce, notifier);
+  return c;
+}
+
+test('CPU-only handoff preserves confirmed reservation for a separate tick', async t => {
+  const c = await handoff(t);
+  const state = await c.tick(job, assert.fail, { prepareOnly: true });
+  assert.equal(state.remainingMs, 5000);
+  assert.equal(state.inFlight, undefined);
+  const launched = await c.tick(job, () => waiting);
+  assert.equal(launched.remainingMs, 0);
+  assert.deepEqual(launched.notices, []);
+});
+
+test('expired CPU handoff is replaced, not consumed', async t => {
+  const advance = clock(t);
+  const c = await handoff(t);
+  advance(20001);
+  const state = await c.tick(job, assert.fail, { prepareOnly: true });
+  assert.equal(state.remainingMs, 5000);
+  assert.equal(state.challenge.confirmed, undefined);
+});
+
+test('heartbeats and repeated steps cannot suppress stalls or repeat launches', async t => {
+  const advance = clock(t);
+  const c = await handoff(t);
+  const first = await c.tick(job, () => sample(1));
+  for (const result of [sample(1), waiting, sample(2)]) {
+    advance(100);
+    const state = await c.tick(job, ctx => {
+      assert.equal(ctx.requestId, first.inFlight.requestId);
+      assert.equal(ctx.reconcileOnly, true);
+      return result;
+    });
+    assert.deepEqual(state.notices.map(n => n.event), ['started', 'stalled']);
+  }
+  advance(100);
+  const done = await c.tick(job, ctx => ({ ...accept(), requestId: ctx.requestId, terminal: 'succeeded' }));
+  assert.equal(done.status, 'complete');
+});
+
+test('reject stale attempt, regression and bare success', async t => {
+  const advance = clock(t);
+  for (const result of [{ ...sample(2), attemptId: 'other' }, sample(0), accept()]) {
+    const c = await handoff(t);
+    await c.tick(job, () => sample(1));
+    advance(100);
+    const state = await c.tick(job, () => result);
+    assert.equal(state.status, 'blocked');
+    assert.ok(state.inFlight);
+  }
+});
+
+test('worker environment excludes secrets and fails closed without CUDA', async t => {
+  const { trainingWorkerEnv } = await import('taskforce-model-foundry/continuation');
+  const env = { PATH: '/bin', API_TOKEN: 'not-forwarded' };
+  assert.deepEqual(await trainingWorkerEnv({ env }), { PATH: '/bin', TMF_DEVICE: 'cpu', TMF_PYTHON: 'python3' });
+  await assert.rejects(trainingWorkerEnv({ env, loadIn4Bit: true }), /requires/);
+  env.TMF_DEVICE = 'cuda';
+  env.TMF_PYTHON = join((await setup(t)).dir, 'mock-python');
+  await assert.rejects(trainingWorkerEnv({ env }), /CUDA preflight/);
+  env.CUDA_VISIBLE_DEVICES = '2';
+  await fs.writeFile(env.TMF_PYTHON, '#!/bin/sh\ntest "$TMF_DEVICE:$CUDA_VISIBLE_DEVICES:$1" = cuda:2:-c\n', { mode: 0o700 });
+  assert.equal((await trainingWorkerEnv({ env })).TMF_DEVICE, 'cuda');
+});
+
+test('repeated prepare-only ticks report a stuck handoff once without dispatch', async t => {
+  const advance = clock(t);
+  const c = await handoff(t);
+  for (let i = 0; i < 2; i++) {
+    advance(100);
+    const state = await c.tick(job, assert.fail, { prepareOnly: true });
+    assert.deepEqual(state.notices.map(n => n.event), ['handoff-stalled']);
+    assert.equal(state.remainingMs, 5000);
+  }
+});

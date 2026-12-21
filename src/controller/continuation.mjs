@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { ensureDir, readJsonIfExists, writeJson } from '../core/fsx.mjs';
 import { sha256Json } from '../core/hash.mjs';
 import { withJobLock } from '../jobs/runner.mjs';
+import { observeTraining } from './training-worker.mjs';
+export { trainingWorkerEnv } from './training-worker.mjs';
 export { renderContinuationGate } from './continuation-gate.mjs';
 
 const positive = n => Number.isSafeInteger(n) && n > 0;
@@ -19,6 +21,11 @@ export function continuation(dir, policy) {
       new Set(p.phases.map(x => x.name)).size !== p.phases.length ||
       p.phases.some(x => !named(x.name) || !Number.isSafeInteger(x.reserveMs) || x.reserveMs < 0)) {
     throw new Error('Invalid continuation policy');
+  }
+  for (const { training, reserveMs } of p.phases) {
+    if (training !== undefined && (!reserveMs || !positive(training?.stallMs) || !positive(training?.maxSteps))) {
+      throw new Error('Invalid training phase');
+    }
   }
   const digest = sha256Json(p);
   const file = join(dir, 'continuation.json');
@@ -59,7 +66,7 @@ export function continuation(dir, policy) {
       await save(s);
     });
   }
-  async function tick(job, step) {
+  async function tick(job, step, { prepareOnly = false } = {}) {
     if (!route(job) || typeof step !== 'function') throw new Error('Invalid route or step');
     return locked(async (s, save, held) => {
       if (!s) throw new Error('Call init first');
@@ -88,8 +95,20 @@ export function continuation(dir, policy) {
           if (i === 0) await commit();
           break;
         }
-        const { reserveMs } = p.phases[s.index];
+        const { reserveMs, training } = p.phases[s.index];
         const recovering = Boolean(s.inFlight);
+        // A scheduler may keep invoking only the preparation role. Revision
+        // churn and renewed challenges are not evidence of dispatch.
+        if (training && !recovering) {
+          s.handoffAt ??= now;
+          if (now - s.handoffAt >= training.stallMs &&
+              !s.notices.some(n => n.index === s.index && n.event === 'handoff-stalled')) {
+            await commit('handoff-stalled');
+          }
+        }
+        if (prepareOnly && reserveMs && (recovering || (s.challenge?.confirmed && now < s.challenge.until))) {
+          await commit(); break; // A separate runner must consume the handoff.
+        }
         let confirmedUntil = Infinity;
         if (!recovering && reserveMs) {
           if (reserveMs > s.remainingMs || reserveMs > p.deadlineMs - now) {
@@ -106,6 +125,7 @@ export function continuation(dir, policy) {
         }
         if (!recovering) {
           s.inFlight = { requestId: randomUUID(), reservedMs: reserveMs };
+          if (training) Object.assign(s.inFlight, { step: 0, progressAt: now });
           await commit(); // Consume once before any side effect.
         }
         await held();
@@ -130,13 +150,23 @@ export function continuation(dir, policy) {
         // advance the project. Retain the request for independent inspection.
         if (Date.now() >= p.deadlineMs) { await block('deadline'); break; }
         if (result?.status === 'waiting' && positive(result.delayMs)) {
+          if (training) {
+            const observation = observeTraining(s.inFlight, result, training, Date.now());
+            if (observation.error) await block(observation.error);
+            else await commit(observation.event, observation.delay);
+            break;
+          }
           await commit(result.started === true ? 'started' : null, result.delayMs);
           break;
         }
         if (result?.status !== 'passed') {
           await block(named(result?.reason) ? result.reason : 'unverified result'); break;
         }
+        if (training && (result.requestId !== s.inFlight.requestId || result.terminal !== 'succeeded')) {
+          await block('missing successful training receipt'); break;
+        }
         delete s.inFlight;
+        delete s.handoffAt;
         if (s.index === p.phases.length - 1) {
           if (result.accepted !== true) await block('objective not accepted');
           else { s.status = 'complete'; await commit('accepted'); }

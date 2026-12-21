@@ -79,3 +79,44 @@ independently in the worker supervisor. Verify global budgets, input seals,
 service uniqueness and live authorization before starting anything. Keep
 monitoring real workers even if the outer deadline expires. No callback
 can be forcibly stopped by this SDK.
+
+## Separate preparation and training workers
+
+For a monitored HF phase use, for example,
+`{ name: 'train', reserveMs: 7200000, training: { maxSteps: 400, stallMs: 900000 } }`.
+The scheduler calls `run.tick(job, step, { prepareOnly: true })` during CPU preparation.
+A passed preparation advances to the next due phase; this mode may request
+attestation but **never** dispatches or reconciles a reserved phase. Route that
+phase to a separate authorized `run.tick(job, step)`, not another CPU-only batch.
+Check live authorization and enforce the timeout in the service. For a five-minute
+scheduler set `renderContinuationGate(run.file, { recoveryMs: 300000 })`.
+NO_PROGRESS means inspect state, not retry. Deliver new notices by revision.
+
+Inside the service, before spawning, import `trainingWorkerEnv` from
+`taskforce-model-foundry/continuation` and call:
+
+```js
+const env = await trainingWorkerEnv({
+  env: approvedWorkerEnvironment, loadIn4Bit: config.model.hf.loadIn4Bit,
+});
+// Supply env to the worker, without a shell. Set any other reviewed service
+// variables explicitly; do not merge an unrelated scheduler environment.
+```
+
+Only PATH, TMF_PYTHON, TMF_DEVICE, CUDA_VISIBLE_DEVICES, TMF_CUDA_MEMORY_FRACTION
+and TMF_HF_MAX_MEMORY_MB are forwarded. Set TMF_DEVICE=cuda explicitly for
+4-bit. The helper probes PyTorch with that interpreter and device visibility;
+it does not grant permission, reserve a GPU or test model fit.
+
+For monitored phases return `{ status: 'waiting', delayMs, attemptId, progress }`
+from the handler. Read progress from the current run's model/train-progress.json;
+obtain attemptId independently from its trusted HF train spec, not the progress
+file. Use null progress while loading. A positive advancing step, not process
+liveness, a heartbeat or started:true, triggers the started notice. Stale or
+regressing evidence blocks. The first overdue handoff and first stalled training
+step each produce one notice per phase (handoff-stalled and stalled); neither
+releases the reservation or authorizes another submission. A stall before step
+one may indicate slow model loading. A verified training success requires
+`{ status: 'passed', requestId, terminal: 'succeeded' }` from the trusted adapter
+after checking the actual worker outcome and artifacts; still require separate
+objective acceptance. Never infer success from the last step alone.

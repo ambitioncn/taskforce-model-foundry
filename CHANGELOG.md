@@ -3,6 +3,19 @@
 All notable changes to this project are recorded here. Releases before
 0.5.0 are described in their [GitHub releases](https://github.com/ambitioncn/taskforce-model-foundry/releases).
 
+## 0.7.0 - 2026-12-21
+
+### Added
+
+- The opt-in `taskforce-model-foundry/continuation` SDK lets a recurring
+  scheduler advance a project in bounded batches. It saves each request
+  before dispatch so a restarted handler can inspect the same request
+  without starting it again or charging its compute budget twice.
+- Compute phases require a fresh, single-use notifier confirmation. The SDK
+  records milestone notices and requires explicit final acceptance before
+  the project deadline. The host still enforces worker limits and delivers
+  notifications. Existing campaign defaults are unchanged.
+
 ## 0.6.2 - 2026-12-20
 
 ### Fixes

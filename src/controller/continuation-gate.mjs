@@ -25,10 +25,13 @@ const due = typeof current.nextDueAt === 'string' ? Date.parse(current.nextDueAt
 if (!Number.isFinite(due)) throw new Error('Foundry continuation nextDueAt is invalid');
 const changed = current.revision !== previous.revision;
 const recoveryDue = now - (previous.firedAtMs ?? 0) >= ${recoveryMs};
-if (now < due || (!changed && !recoveryDue)) return { fire: false, state: previous };
+const watchDue = Number.isSafeInteger(current.watchAt) && now >= current.watchAt &&
+  (previous.firedAtMs ?? 0) < current.watchAt;
+if (now < due || (!changed && !recoveryDue && !watchDue)) return { fire: false, state: previous };
 return {
   fire: true,
-  message: 'Foundry outer continuation phase=' + current.phase + ' revision=' + current.revision,
+  message: (!changed && recoveryDue ? 'NO_PROGRESS: reconcile before dispatch. ' : '') +
+    'Foundry outer continuation phase=' + current.phase + ' revision=' + current.revision,
   state: { revision: current.revision, firedAtMs: now },
 };`;
 }

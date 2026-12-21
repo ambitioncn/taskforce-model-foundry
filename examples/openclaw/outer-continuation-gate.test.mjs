@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { renderContinuationGate } from './outer-continuation-gate.mjs';
@@ -60,6 +60,7 @@ check("stays quiet when revision unchanged and under one hour since last fire", 
 check("recovery fire when revision unchanged for one hour (forgotten cursor advance)", async () => {
   const r = await evaluate({ stateFile: active(), previous: { revision: 6, firedAtMs: now - HOUR }, nowMs: now });
   assert(r.fire === true, "hourly recovery must fire");
+  assert.match(r.message, /^NO_PROGRESS/);
   assert(r.state.firedAtMs === now, "recovery fire resets firedAtMs");
 });
 
@@ -115,8 +116,14 @@ check("path rendering treats shell metacharacters as literal filename", async ()
   try {
     const file = path.join(dir, "state ' $() `literal` file.json");
     writeFileSync(file, active());
-    const exec = async ({ command }) => ({ status: 'completed', exitCode: 0,
-      aggregated: execFileSync('/bin/sh', ['-c', command], { encoding: 'utf8' }) });
+    const exec = async ({ command }) => {
+      // Only the deployment host needs a POSIX shell. Check the literal
+      // command on Windows and additionally execute it on POSIX CI.
+      assert.equal(command, "cat -- '" + dir.replaceAll("'", "'\\''") + path.sep + "state '\\'' $() `literal` file.json'");
+      const aggregated = process.platform === 'win32' ? readFileSync(file, 'utf8')
+        : execFileSync('/bin/sh', ['-c', command], { encoding: 'utf8' });
+      return { status: 'completed', exitCode: 0, aggregated };
+    };
     const fn = new Function('exec', 'trigger', `return (async () => { ${renderContinuationGate(file)} })();`);
     const result = await fn(exec, { state: {} });
     assert.equal(result.fire, true);

@@ -4,13 +4,14 @@ import { join } from 'node:path';
 import { ensureDir, readJsonIfExists, writeJson } from '../core/fsx.mjs';
 import { sha256Json } from '../core/hash.mjs';
 import { withJobLock } from '../jobs/runner.mjs';
-import { observeTraining } from './training-worker.mjs';
+import { matchesAttempt, observeTraining } from './training-worker.mjs';
 export { trainingWorkerEnv } from './training-worker.mjs';
 export { renderContinuationGate } from './continuation-gate.mjs';
 
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const named = s => typeof s === 'string' && s.trim().length > 0;
 const iso = ms => new Date(ms).toISOString();
+const notified = (s, event) => s.notices.some(n => n.index === s.index && n.event === event);
 
 export function continuation(dir, policy) {
   const p = structuredClone(policy);
@@ -38,6 +39,20 @@ export function continuation(dir, policy) {
       if (s && s.policy !== digest) throw new Error('Changed continuation policy');
       async function save(state) {
         await held();
+        // A role that cannot dispatch must leave the request due for its owner.
+        // Give the read-only gate a separate wake-up even if no revision changes.
+        const watch = p.phases[state.index].training;
+        if (watch && state.status === 'active') {
+          const due = Date.parse(state.nextDueAt);
+          if (!state.inFlight) state.handoffAt ??= due;
+          const since = state.inFlight?.progressAt ?? state.handoffAt;
+          const event = state.inFlight ? 'stalled' : 'handoff-stalled';
+          state.watchAt = Math.min(p.deadlineMs, state.challenge?.until ?? Infinity,
+            notified(state, event) ? Infinity : since + watch.stallMs);
+          if (due > state.watchAt) state.nextDueAt = iso(state.watchAt);
+        } else {
+          delete state.watchAt;
+        }
         await writeJson(file, state);
       }
       return fn(s, save, held);
@@ -75,7 +90,7 @@ export function continuation(dir, policy) {
         s.revision++;
         if (s.status !== 'active') delete s.challenge;
         s.nextDueAt = s.status === 'active' ? iso(Math.min(Date.now() + delay, p.deadlineMs)) : null;
-        if (event && !s.notices.some(n => n.index === s.index && n.event === event)) {
+        if (event && !notified(s, event)) {
           s.notices.push({ index: s.index, phase: s.phase, event, revision: s.revision });
         }
         if (advance) s.phase = p.phases[++s.index].name;
@@ -97,17 +112,19 @@ export function continuation(dir, policy) {
         }
         const { reserveMs, training } = p.phases[s.index];
         const recovering = Boolean(s.inFlight);
-        // A scheduler may keep invoking only the preparation role. Revision
-        // churn and renewed challenges are not evidence of dispatch.
+        // Preparation may report missing observations, never inspect or
+        // redispatch the request. A quiet tick must not reset gate recovery.
+        if (prepareOnly && reserveMs && recovering) {
+          if (training && now - s.inFlight.progressAt >= training.stallMs && !notified(s, 'stalled')) {
+            await commit('stalled');
+          }
+          break;
+        }
         if (training && !recovering) {
-          s.handoffAt ??= now;
-          if (now - s.handoffAt >= training.stallMs &&
-              !s.notices.some(n => n.index === s.index && n.event === 'handoff-stalled')) {
+          s.handoffAt ??= Date.parse(s.nextDueAt);
+          if (now - s.handoffAt >= training.stallMs && !notified(s, 'handoff-stalled')) {
             await commit('handoff-stalled');
           }
-        }
-        if (prepareOnly && reserveMs && (recovering || (s.challenge?.confirmed && now < s.challenge.until))) {
-          await commit(); break; // A separate runner must consume the handoff.
         }
         let confirmedUntil = Infinity;
         if (!recovering && reserveMs) {
@@ -119,13 +136,14 @@ export function continuation(dir, policy) {
             await commit(); break;
           }
           if (!s.challenge.confirmed) { await commit(null, Math.min(30000, s.challenge.until - now)); break; }
+          if (prepareOnly) break;
           confirmedUntil = s.challenge.until;
           delete s.challenge;
           s.remainingMs -= reserveMs;
         }
         if (!recovering) {
           s.inFlight = { requestId: randomUUID(), reservedMs: reserveMs };
-          if (training) Object.assign(s.inFlight, { step: 0, progressAt: now });
+          if (training) Object.assign(s.inFlight, { step: 0, checkpointStep: 0, progressAt: now });
           await commit(); // Consume once before any side effect.
         }
         await held();
@@ -162,7 +180,8 @@ export function continuation(dir, policy) {
         if (result?.status !== 'passed') {
           await block(named(result?.reason) ? result.reason : 'unverified result'); break;
         }
-        if (training && (result.requestId !== s.inFlight.requestId || result.terminal !== 'succeeded')) {
+        if (training && (result.requestId !== s.inFlight.requestId || result.terminal !== 'succeeded' ||
+            !matchesAttempt(s.inFlight, result.attemptId))) {
           await block('missing successful training receipt'); break;
         }
         delete s.inFlight;

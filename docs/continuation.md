@@ -90,14 +90,20 @@ attestation but **never** dispatches or reconciles a reserved phase. Route that
 phase to a separate authorized `run.tick(job, step)`, not another CPU-only batch.
 Check live authorization and enforce the timeout in the service. For a five-minute
 scheduler set `renderContinuationGate(run.file, { recoveryMs: 300000 })`.
-NO_PROGRESS means inspect state, not retry. Deliver new notices by revision.
+An idle preparation tick leaves a confirmed or in-flight request due for its
+owner and preserves its revision. The gate also wakes at `watchAt` for a
+pending stall check, receipt expiry or the absolute deadline, even when
+`recoveryMs` is longer. Schedule the gate often enough to observe those bounds.
+`NO_PROGRESS` means inspect the existing request before taking any action.
+Deliver new notices by revision. The rendered command requires a POSIX shell
+on the scheduler host.
 
 Inside the service, before spawning, import `trainingWorkerEnv` from
 `taskforce-model-foundry/continuation` and call:
 
 ```js
 const env = await trainingWorkerEnv({
-  env: approvedWorkerEnvironment, loadIn4Bit: config.model.hf.loadIn4Bit,
+  env: approvedWorkerEnvironment, loadIn4Bit: config.model.hf?.loadIn4Bit ?? false,
 });
 // Supply env to the worker, without a shell. Set any other reviewed service
 // variables explicitly; do not merge an unrelated scheduler environment.
@@ -109,14 +115,31 @@ and TMF_HF_MAX_MEMORY_MB are forwarded. Set TMF_DEVICE=cuda explicitly for
 it does not grant permission, reserve a GPU or test model fit.
 
 For monitored phases return `{ status: 'waiting', delayMs, attemptId, progress }`
-from the handler. Read progress from the current run's model/train-progress.json;
-obtain attemptId independently from its trusted HF train spec, not the progress
-file. Use null progress while loading. A positive advancing step, not process
-liveness, a heartbeat or started:true, triggers the started notice. Stale or
-regressing evidence blocks. The first overdue handoff and first stalled training
-step each produce one notice per phase (handoff-stalled and stalled); neither
-releases the reservation or authorizes another submission. A stall before step
-one may indicate slow model loading. A verified training success requires
+from the handler. Bind the request to the worker's actual
+`hf-peft-train-spec.json` and its resolved `outDir`. Read `train-progress.json`
+from that directory. Ordinary runs use `model/`, while an extension, rewind or
+import can use a separate `extension-…/` or `resume-…/` directory. Never select
+the newest file across runs or fall back to the parent directory.
+
+Obtain `attemptId` independently from the trusted spec for this request. While
+loading, return `progress: null` and supply the ID as soon as it is known. It
+may be omitted before the spec exists. The first supplied ID is durable even
+without a progress row. Every row requires the matching ID from the handler
+and the expected `maxSteps`. A conflicting ID, decreasing `step` or decreasing
+`checkpointStep` blocks the request. A save at the same step can raise the
+checkpoint without resetting the stall clock. Only a positive advancing step
+triggers `started`.
+
+The handoff timer starts on entry to the training phase and survives challenge
+renewals. The observation timer starts at reservation. Each phase can emit
+`handoff-stalled` once before dispatch and `stalled` once while reserved.
+The latter means no advancing step has been observed for `stallMs`. This can
+indicate slow loading or a missing reconciliation worker, even if training
+is running. Preparation can report this gap without calling the handler.
+Neither notice releases budget or authorizes another submission.
+
+A verified training success requires
 `{ status: 'passed', requestId, terminal: 'succeeded' }` from the trusted adapter
-after checking the actual worker outcome and artifacts; still require separate
-objective acceptance. Never infer success from the last step alone.
+after checking the actual worker outcome and artifacts. Any supplied terminal
+`attemptId` must also match. Require separate objective acceptance. Never infer
+success from the last step alone.

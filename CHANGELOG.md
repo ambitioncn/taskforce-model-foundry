@@ -3,6 +3,19 @@
 All notable changes to this project are recorded here. Releases before
 0.5.0 are described in their [GitHub releases](https://github.com/ambitioncn/taskforce-model-foundry/releases).
 
+## 0.8.0 - 2026-12-22
+
+### Added
+
+- The continuation SDK now supports `prepareOnly` ticks so a CPU scheduler can
+  prepare a run and leave reserved work to an authorized training service.
+- Monitored training phases report overdue handoffs and stalled steps once per
+  phase. The controller remembers the training attempt and checkpoint across
+  restarts and blocks mismatched or regressing progress.
+- The optional `trainingWorkerEnv` helper forwards an allowlist of settings and
+  checks CUDA availability in the worker's Python environment. The host still
+  controls dispatch, timeouts, notification delivery and final acceptance.
+
 ## 0.7.0 - 2026-12-21
 
 ### Added

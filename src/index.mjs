@@ -31,3 +31,4 @@ export { assertDeliverable, ExportBlockedError, EXPORT_FORMAT } from './export/p
 export { VERSION } from './version.mjs';
 export * as openclaw from './integrations/openclaw.mjs';
 export * as hermes from './integrations/hermes.mjs';
+export * as evaluationEvidence from './eval/evidence.mjs';

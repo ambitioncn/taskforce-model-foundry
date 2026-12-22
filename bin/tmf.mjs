@@ -51,6 +51,7 @@ Options:
       --job <id>         Job id (train/evaluate/export/status)
       --out <dir>        Output directory (synth/init: default data; export: bundle dir)
       --report <file>    export: reuse an existing eval report instead of re-evaluating
+      --reference-outputs <file>  foreground evaluate: JSON historical answers by model side
       --max-new-tokens <n>  evaluate: generation length for exact match (default: model.maxSeqLen)
       --quality-report <file>  export: predeclared external quality evidence
       --bundle-version <v>     export: version label written into the bundle
@@ -83,6 +84,7 @@ function parseArgs(argv) {
       case '--json': opts.json = true; break;
       case '--job': opts.job = next(); break;
       case '--out': opts.out = next(); break;
+      case '--reference-outputs': opts.referenceOutputs = next(); break;
       case '--report': opts.report = next(); break;
       case '--max-new-tokens': {
         const raw = next();
@@ -310,6 +312,7 @@ async function cmdEvaluate(opts, baseDir) {
   }
   if (opts.retry) throw new UsageError('--retry requires --background');
   const { artifacts, report } = await evaluate({
+    referenceOutputs: opts.referenceOutputs ? await readJson(path.resolve(baseDir, opts.referenceOutputs)) : undefined,
     config, baseDir, jobId: opts.job ?? null, reportFile: opts.report ? path.resolve(baseDir, opts.report) : null,
     maxNewTokens: opts.maxNewTokens ?? null,
   });
@@ -317,6 +320,7 @@ async function cmdEvaluate(opts, baseDir) {
   out(opts, { configFile: file, artifacts, report }, [
     `evaluation ${report.verdict.status}: ${report.verdict.summary}`,
     `holdout records: ${report.inputs?.splits?.holdout ?? '?'}  independent of train: ${report.independence?.ok === true ? 'yes' : 'no'}`,
+    ...report.evidence.warnings.map(code => '  [WARN] ' + code),
     ...report.gates.results.map((g) => `  [${g.ok ? 'ok ' : 'FAIL'}] ${g.id}: ${gateLine(g)}`),
     `report: ${report.reportFile ?? '(not written)'}`,
   ]);
@@ -473,6 +477,9 @@ async function main(argv) {
   if (opts.help) { console.log(USAGE); return 0; }
   if (opts.version) { console.log(VERSION); return 0; }
   const [command = 'help', ...rest] = opts._;
+  if (opts.referenceOutputs !== undefined && (!['evaluate', 'eval'].includes(command) || opts.background || !opts.referenceOutputs)) {
+    throw new UsageError('--reference-outputs requires a foreground evaluation');
+  }
   if (opts.maxNewTokens !== undefined && command !== 'evaluate' && command !== 'eval') {
     throw new UsageError(`--max-new-tokens only applies to tmf evaluate, not tmf ${command}`);
   }

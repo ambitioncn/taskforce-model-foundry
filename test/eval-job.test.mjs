@@ -110,6 +110,7 @@ test('the evaluation job scores checkpoints from disk and gates both ways', asyn
   ];
   const reportFile = `${WORK}/eval-report.json`;
   const passing = await runEvaluationJob({
+    referenceOutputs: { baseline: [holdout[0].completion] },
     backend: builtin,
     baseCheckpoint: baseFile,
     adapterCheckpoint: adapterFile,
@@ -122,6 +123,7 @@ test('the evaluation job scores checkpoints from disk and gates both ways', asyn
   });
 
   assert.equal(passing.format, EVAL_REPORT_FORMAT);
+  assert.ok(passing.evidence.warnings.includes('baseline-holdout-reference-overlap'));
   assert.equal(passing.verdict.status, 'passed');
   assert.equal(passing.verdict.improvementClaimAllowed, true);
   assert.equal(passing.verdict.deliveryEligible, true);

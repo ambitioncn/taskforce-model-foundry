@@ -355,8 +355,13 @@ test('tmf evaluate --report and tmf export --report name the same file', async (
   config.data.datasets = Object.entries(corpus.files).map(([name, p]) => ({ name, path: path.relative(sub, p), format: 'jsonl', license: 'synthetic' }));
   await fs.writeFile(path.join(sub, 'tmf.config.json'), JSON.stringify(config));
   await train({ configFile: path.join(sub, 'tmf.config.json'), baseDir: sub, jobId: 'j1' });
-  const evaluated = await tmf(['evaluate', '-C', dir, '-c', 'cfg/tmf.config.json', '--job', 'j1', '--report', 'r.json', '--json']);
+  await fs.writeFile(path.join(dir, 'refs.json'), JSON.stringify({ baseline: ['private reference'] }));
+  const evaluated = await tmf(['evaluate', '-C', dir, '-c', 'cfg/tmf.config.json', '--job', 'j1', '--report', 'r.json', '--reference-outputs', 'refs.json', '--json']);
   assert.equal(evaluated.code, 0, evaluated.stderr);
+  assert.equal(JSON.parse(evaluated.stdout).report.evidence.references.baseline.distinctOutputs, 1);
+  assert.ok(!evaluated.stdout.includes('private reference'));
+  const unsupported = await tmf(['evaluate', '--background', '--reference-outputs', 'refs.json']);
+  assert.equal(unsupported.code, 2);
   await fs.access(path.join(dir, 'r.json'));
   const exported = await tmf(['export', '-C', dir, '-c', 'cfg/tmf.config.json', '--job', 'j1', '--report', 'r.json', '--out', 'dist', '--json']);
   assert.equal(exported.code, 0, exported.stderr);

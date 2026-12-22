@@ -1,3 +1,4 @@
+import { auditReferences, technicalEvidence } from '../eval/evidence.mjs';
 // The evaluation job.
 //
 // A re-runnable unit of work that turns a checkpoint pair plus held-out data
@@ -67,6 +68,7 @@ export async function runEvaluationJob({
   tunedCheckpoint = null,
   encoded,
   records = {},
+  referenceOutputs,
   gates = DEFAULT_GATES,
   lineage = {},
   reportFile = null,
@@ -78,6 +80,7 @@ export async function runEvaluationJob({
   if (!baseCheckpoint) throw new Error('runEvaluationJob needs a base checkpoint');
   const startedAt = clock();
 
+  const references = auditReferences(records, referenceOutputs);
   const independence = assertHoldoutIndependence({
     holdout: records.holdout ?? [],
     train: records.train ?? [],
@@ -144,6 +147,7 @@ export async function runEvaluationJob({
       },
     },
     independence,
+    evidence: technicalEvidence(metrics, references),
     metrics,
     gates: verdictGates ?? { passed: false, results: [], failed: [], summary: 'no tuned model to gate' },
     verdict: {
@@ -151,7 +155,7 @@ export async function runEvaluationJob({
       improvementClaimAllowed: status === 'passed',
       deliveryEligible: status === 'passed',
       summary: status === 'passed'
-        ? `improvement confirmed on an independent holdout (${verdictGates.summary})`
+        ? `technical gates passed on the holdout (${verdictGates.summary})`
         : status === 'failed'
           ? `gates failed, no improvement may be claimed (${verdictGates.summary}): ${verdictGates.failed.map((f) => f.reason).join('; ')}`
           : 'baseline-only evaluation: no tuned checkpoint was supplied, so no improvement may be claimed',

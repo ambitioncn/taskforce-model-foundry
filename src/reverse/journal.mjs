@@ -14,8 +14,8 @@ export async function journal(dir, input, { maxCalls, signal }, run) {
     const saved = await readJsonIfExists(file, missing);
     const state = saved === missing ? { fingerprint, calls: 0, entries: [] } : saved?.state;
     if (saved !== missing && (!state || saved.checksum !== digest(state))) throw Error('Damaged journal');
-    if (state.fingerprint !== fingerprint) throw Error('Run identity changed');
     if (state.pending) throw Error('Unresolved invocation: ' + state.pending.id);
+    if (state.fingerprint !== fingerprint) throw Error('Run identity changed');
     const save = async () => {
       await held();
       await writeJson(file, { state, checksum: digest(state) });
@@ -38,6 +38,15 @@ export async function journal(dir, input, { maxCalls, signal }, run) {
         state.pending = { stage, id };
         state.status = 'running';
         await save();
+        // Cancellation can arrive during the durable reservation. Only here
+        // do we know for certain that the adapter has never been entered.
+        if (signal?.aborted) {
+          state.calls--;
+          delete state.pending;
+          state.status = 'stopped';
+          await save();
+          throw Error('stopped');
+        }
       }
       let result;
       try {

@@ -3,6 +3,19 @@
 All notable changes to this project are recorded here. Releases before
 0.5.0 are described in their [GitHub releases](https://github.com/ambitioncn/taskforce-model-foundry/releases).
 
+## 0.10.0 - 2026-12-22
+
+### Added
+
+- The offline `reverseLearning` JavaScript SDK derives rules from multiple
+  works, tests them with blind comparisons and checks the effect of removing
+  each rule. Guided answers must restore the exact held-out text.
+- The SDK returns SFT and DPO candidates for review after checking source
+  permissions, holdout isolation and transfer scores. Training stays separate.
+- A local journal tracks the call budget and saves completed work for replay.
+  See the [reverse learning guide](https://github.com/ambitioncn/taskforce-model-foundry/blob/v0.10.0/docs/reverse-learning.md)
+  for adapter contracts, cancellation and recovery.
+
 ## 0.9.0 - 2026-12-22
 
 ### Added

@@ -343,6 +343,71 @@ test('tmf export resolves --report, --out and --quality-report against --cwd ali
   await assert.rejects(fs.access(path.join(sub, 'dist')), 'not resolved against the config directory');
 });
 
+test('reference input failures are safe in text and JSON, before looking up a job', async (t) => {
+  const dir = await tmpdir('reference-errors');
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const { exampleConfig } = await import('../src/config.mjs');
+  await fs.writeFile(path.join(dir, 'tmf.config.json'), JSON.stringify(exampleConfig()));
+  const args = ['eval', '-C', dir, '--reference-outputs', 'history.json', '--report', 'review.json'];
+  for (const body of [null, '{"baseline":["PRIVATE",oops]}', '{"tuned":["PRIVATE",42]}', '{"baseline":null}']) {
+    if (body !== null) await fs.writeFile(path.join(dir, 'history.json'), body);
+    for (const json of [true, false]) {
+      const result = await tmf(json ? [...args, '--json'] : args);
+      assert.doesNotMatch(result.stdout + result.stderr, /PRIVATE|SyntaxError|\n\s+at /);
+      assert.equal(result.code, 2);
+      if (json) {
+        assert.equal(result.stderr, '');
+        const error = JSON.parse(result.stdout);
+        assert.equal(error.code, 'INVALID_ARGUMENT');
+        assert.match(error.message, /reference/i);
+      } else {
+        assert.match(result.stderr, /reference/i);
+      }
+      await assert.rejects(fs.access(path.join(dir, 'review.json')), { code: 'ENOENT' });
+    }
+  }
+});
+
+test('reference files cannot alias explicit or default reports, including in a nested config', async (t) => {
+  const dir = await tmpdir('reference-collision');
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const { exampleConfig } = await import('../src/config.mjs');
+  const config = { ...exampleConfig(), runRoot: 'runs' };
+  const job = 'train-' + config.project;
+  const relative = path.join('cfg', 'runs', job, 'eval-report.json');
+  const file = path.join(dir, relative);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(path.join(dir, 'cfg', 'tmf.config.json'), JSON.stringify(config));
+  const history = JSON.stringify({ baseline: ['PRIVATE'] });
+  await fs.writeFile(file, history);
+  const args = ['evaluate', '-C', dir, '-c', 'cfg/tmf.config.json', '--json', '--reference-outputs'];
+  async function rejected(...options) {
+    const result = await tmf([...args, ...options]);
+    assert.equal(result.code, 2, JSON.stringify(options));
+    const error = JSON.parse(result.stdout);
+    assert.equal(error.code, 'INVALID_ARGUMENT');
+    assert.match(error.message, /reference.*report/i);
+    assert.equal(await fs.readFile(file, 'utf8'), history);
+  }
+  await rejected(relative);
+  await rejected(relative, '--job', job);
+  await rejected(relative, '--report', 'x/../' + relative);
+  for (const kind of ['link', 'symlink']) {
+    await t.test(kind, async t => {
+      const alias = kind + '.json';
+      try {
+        await fs[kind](file, path.join(dir, alias));
+      } catch (err) {
+        if (['EPERM', 'EACCES', 'ENOTSUP'].includes(err.code)) return t.skip(kind + ' unavailable here');
+        throw err;
+      }
+      await rejected(alias);
+      await rejected(relative, '--report', alias);
+      assert.equal(await fs.readFile(path.join(dir, alias), 'utf8'), history);
+    });
+  }
+});
+
 test('tmf evaluate --report and tmf export --report name the same file', async () => {
   const dir = await tmpdir('evaluate-report-path');
   const { synthesize, train } = await import('../src/api.mjs');
@@ -355,11 +420,24 @@ test('tmf evaluate --report and tmf export --report name the same file', async (
   config.data.datasets = Object.entries(corpus.files).map(([name, p]) => ({ name, path: path.relative(sub, p), format: 'jsonl', license: 'synthetic' }));
   await fs.writeFile(path.join(sub, 'tmf.config.json'), JSON.stringify(config));
   await train({ configFile: path.join(sub, 'tmf.config.json'), baseDir: sub, jobId: 'j1' });
-  const evaluated = await tmf(['evaluate', '-C', dir, '-c', 'cfg/tmf.config.json', '--job', 'j1', '--report', 'r.json', '--json']);
+  await fs.writeFile(path.join(dir, 'refs.json'), JSON.stringify({ baseline: ['private reference'] }));
+  const collision = await tmf(['evaluate', '-C', dir, '-c', 'cfg/tmf.config.json', '--job', 'j1',
+    '--report', 'refs.json', '--reference-outputs', 'refs.json', '--json']);
+  assert.equal(collision.code, 2);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dir, 'refs.json'), 'utf8')), { baseline: ['private reference'] });
+  const evaluated = await tmf(['evaluate', '-C', dir, '-c', 'cfg/tmf.config.json', '--job', 'j1', '--report', 'r.json', '--reference-outputs', 'refs.json', '--json']);
   assert.equal(evaluated.code, 0, evaluated.stderr);
+  assert.equal(JSON.parse(evaluated.stdout).report.evidence.references.baseline.distinctOutputs, 1);
+  assert.ok(!evaluated.stdout.includes('private reference'));
+  const unsupported = await tmf(['evaluate', '--background', '--reference-outputs', 'refs.json']);
+  assert.equal(unsupported.code, 2);
   await fs.access(path.join(dir, 'r.json'));
   const exported = await tmf(['export', '-C', dir, '-c', 'cfg/tmf.config.json', '--job', 'j1', '--report', 'r.json', '--out', 'dist', '--json']);
   assert.equal(exported.code, 0, exported.stderr);
+  const bundled = JSON.parse(await fs.readFile(path.join(dir, 'dist', 'eval-report.json'), 'utf8'));
+  assert.deepEqual(bundled.evidence, JSON.parse(evaluated.stdout).report.evidence);
+  assert.equal(bundled.reportDigest, JSON.parse(evaluated.stdout).report.reportDigest);
+  assert.ok(!JSON.stringify(bundled).includes('private reference'));
 });
 
 test('--no-resume on a job id that already has state exits 2 with a clean message', async () => {

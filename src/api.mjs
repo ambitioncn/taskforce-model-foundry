@@ -302,6 +302,7 @@ export async function evaluate({
   gates = null,
   reportFile = null,
   maxNewTokens = null,
+  referenceOutputs,
 } = {}) {
   assertMaxNewTokens(maxNewTokens);
   const resolved = config ?? (await loadConfig({ file: configFile, baseDir })).config;
@@ -324,6 +325,7 @@ export async function evaluate({
     tunedCheckpoint: resolvedArtifacts.tunedCheckpoint ?? null,
     encoded,
     records,
+    referenceOutputs,
     gates: gates ?? resolved.eval?.gates ?? DEFAULT_GATES,
     lineage: {
       jobId: resolvedArtifacts.jobId,

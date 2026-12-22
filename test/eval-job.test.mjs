@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import {
   recordFingerprint, assertHoldoutIndependence, computeImprovement, assembleMetrics, EVAL_REPORT_FORMAT,
 } from '../src/eval/evaluator.mjs';
-import { runEvaluationJob, assertDeliverable } from '../src/jobs/evaluate.mjs';
+import { runEvaluationJob, assertDeliverable, assertReportIntegrity } from '../src/jobs/evaluate.mjs';
+import { technicalEvidence } from '../src/eval/evidence.mjs';
 import { buildTokenizer, encodeRecords } from '../src/train/dataset.mjs';
 import builtin from '../src/train/backends/builtin-js.mjs';
 import { readJson } from '../src/core/fsx.mjs';
@@ -110,6 +111,7 @@ test('the evaluation job scores checkpoints from disk and gates both ways', asyn
   ];
   const reportFile = `${WORK}/eval-report.json`;
   const passing = await runEvaluationJob({
+    referenceOutputs: { baseline: [holdout[0].completion] },
     backend: builtin,
     baseCheckpoint: baseFile,
     adapterCheckpoint: adapterFile,
@@ -122,6 +124,7 @@ test('the evaluation job scores checkpoints from disk and gates both ways', asyn
   });
 
   assert.equal(passing.format, EVAL_REPORT_FORMAT);
+  assert.ok(passing.evidence.warnings.includes('baseline-holdout-reference-overlap'));
   assert.equal(passing.verdict.status, 'passed');
   assert.equal(passing.verdict.improvementClaimAllowed, true);
   assert.equal(passing.verdict.deliveryEligible, true);
@@ -148,6 +151,11 @@ test('the evaluation job scores checkpoints from disk and gates both ways', asyn
   const onDisk = await readJson(reportFile);
   assert.equal(onDisk.jobId, 'test-eval-pass');
   assert.equal(onDisk.verdict.status, 'passed');
+  assertReportIntegrity(onDisk);
+  assert.deepEqual(onDisk.evidence, technicalEvidence(onDisk.metrics, onDisk.evidence.references));
+  const changed = structuredClone(onDisk);
+  changed.evidence.references.baseline.holdout.matchedRows = [];
+  assert.throws(() => assertReportIntegrity(changed), { code: 'REPORT_INVALID' });
 
   await t.test('an unreachable threshold fails the gate and blocks delivery', async () => {
     const failing = await runEvaluationJob({

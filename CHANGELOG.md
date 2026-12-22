@@ -3,6 +3,19 @@
 All notable changes to this project are recorded here. Releases before
 0.5.0 are described in their [GitHub releases](https://github.com/ambitioncn/taskforce-model-foundry/releases).
 
+## 0.9.0 - 2026-12-22
+
+### Added
+
+- Foreground evaluations can now compare holdout and validation targets with
+  historical model answers using `--reference-outputs`. Reports flag exact
+  matches and unusual loss trends without changing the quality gates.
+- The `evaluationEvidence` JavaScript API supports blind comparisons across
+  checkpoints. It validates paired scores and withholds recommendations for
+  ties and undersized samples.
+- The [evaluation guide](https://github.com/ambitioncn/taskforce-model-foundry/blob/v0.9.0/docs/evaluation-evidence.md)
+  explains how to protect private answers and reuse the reviewed report on export.
+
 ## 0.8.0 - 2026-12-22
 
 ### Added

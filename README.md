@@ -269,3 +269,9 @@ version CI uses): `npm test` passes a quoted glob that `node --test` expands
 only from Node.js 21 on.
 
 MIT licensed.
+
+### Reverse learning (offline SDK)
+
+[Reverse learning guide](docs/reverse-learning.md): derive evidence-backed
+rules across works, test them blindly and return gated SFT/DPO candidates.
+No training or external service is started by the engine.

@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import {
   recordFingerprint, assertHoldoutIndependence, computeImprovement, assembleMetrics, EVAL_REPORT_FORMAT,
 } from '../src/eval/evaluator.mjs';
-import { runEvaluationJob, assertDeliverable } from '../src/jobs/evaluate.mjs';
+import { runEvaluationJob, assertDeliverable, assertReportIntegrity } from '../src/jobs/evaluate.mjs';
+import { technicalEvidence } from '../src/eval/evidence.mjs';
 import { buildTokenizer, encodeRecords } from '../src/train/dataset.mjs';
 import builtin from '../src/train/backends/builtin-js.mjs';
 import { readJson } from '../src/core/fsx.mjs';
@@ -150,6 +151,11 @@ test('the evaluation job scores checkpoints from disk and gates both ways', asyn
   const onDisk = await readJson(reportFile);
   assert.equal(onDisk.jobId, 'test-eval-pass');
   assert.equal(onDisk.verdict.status, 'passed');
+  assertReportIntegrity(onDisk);
+  assert.deepEqual(onDisk.evidence, technicalEvidence(onDisk.metrics, onDisk.evidence.references));
+  const changed = structuredClone(onDisk);
+  changed.evidence.references.baseline.holdout.matchedRows = [];
+  assert.throws(() => assertReportIntegrity(changed), { code: 'REPORT_INVALID' });
 
   await t.test('an unreachable threshold fails the gate and blocks delivery', async () => {
     const failing = await runEvaluationJob({

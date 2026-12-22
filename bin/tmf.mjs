@@ -13,6 +13,8 @@ import {
   DEFAULT_CONFIG_FILES,
 } from '../src/config.mjs';
 import { writeJson, readJson, exists } from '../src/core/fsx.mjs';
+import { readReferenceOutputs } from '../src/eval/reference-outputs.mjs';
+import { assertJobIdConfined } from '../src/jobs/runner.mjs';
 import { VERSION } from '../src/index.mjs';
 import { startBackgroundEvaluation, backgroundEvaluationStatus } from '../src/jobs/async-evaluate.mjs';
 import { startBackgroundTraining, backgroundTrainingStatus, cancelBackgroundTraining } from '../src/jobs/async-train.mjs';
@@ -50,7 +52,7 @@ Options:
       --json             Machine-readable JSON output
       --job <id>         Job id (train/evaluate/export/status)
       --out <dir>        Output directory (synth/init: default data; export: bundle dir)
-      --report <file>    export: reuse an existing eval report instead of re-evaluating
+      --report <file>    evaluate: write here; export: reuse this report instead of re-evaluating
       --reference-outputs <file>  foreground evaluate: JSON historical answers by model side
       --max-new-tokens <n>  evaluate: generation length for exact match (default: model.maxSeqLen)
       --quality-report <file>  export: predeclared external quality evidence
@@ -311,9 +313,15 @@ async function cmdEvaluate(opts, baseDir) {
     return receipt.state === 'failed' ? 1 : 0;
   }
   if (opts.retry) throw new UsageError('--retry requires --background');
+  const jobId = opts.job ?? `train-${config.project}`;
+  // Pass the checked destination through unchanged, including the implicit path.
+  const reportFile = opts.report ? path.resolve(baseDir, opts.report)
+    : path.join(assertJobIdConfined(config.runRootAbsolute, jobId), 'eval-report.json');
+  const referenceOutputs = opts.referenceOutputs
+    ? await readReferenceOutputs(path.resolve(baseDir, opts.referenceOutputs), reportFile)
+    : undefined;
   const { artifacts, report } = await evaluate({
-    referenceOutputs: opts.referenceOutputs ? await readJson(path.resolve(baseDir, opts.referenceOutputs)) : undefined,
-    config, baseDir, jobId: opts.job ?? null, reportFile: opts.report ? path.resolve(baseDir, opts.report) : null,
+    config, baseDir, jobId, reportFile, referenceOutputs,
     maxNewTokens: opts.maxNewTokens ?? null,
   });
   const ok = report.verdict.status === 'passed';
